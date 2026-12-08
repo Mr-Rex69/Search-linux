@@ -16,6 +16,7 @@ typedef struct {
     gboolean enabled;
     guint accepted;
     guint skipped;
+    GtkWidget *row;
 } ImportedFilter;
 
 typedef struct {
@@ -1203,7 +1204,7 @@ static void filter_toggle_changed(GtkCheckButton *button, gpointer user_data) {
     }
 }
 
-typedef struct { Browser *browser; ImportedFilter *entry; } FilterRemoveContext;
+typedef struct { Browser *browser; ImportedFilter *entry; GtkWidget *button; } FilterRemoveContext;
 
 static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_data) {
     FilterRemoveContext *context = user_data;
@@ -1215,6 +1216,7 @@ static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_
         gtk_label_set_text(GTK_LABEL(browser->status),
             error ? error->message : "Could not remove compiled filter");
         g_clear_error(&error);
+        if (context->button) gtk_widget_set_sensitive(context->button, TRUE);
         g_free(context);
         return;
     }
@@ -1231,6 +1233,12 @@ static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_
             entry->filter);
     g_remove(entry->path);
     g_key_file_remove_key(browser->state, "filter-lists", entry->name, NULL);
+    if (entry->row) {
+        GtkWidget *parent = gtk_widget_get_parent(entry->row);
+        if (parent && GTK_IS_LIST_BOX(parent))
+            gtk_list_box_remove(GTK_LIST_BOX(parent), entry->row);
+        entry->row = NULL;
+    }
     g_ptr_array_remove(browser->custom_filters, entry->filter);
     g_ptr_array_remove(browser->filter_entries, entry);
     gtk_label_set_text(GTK_LABEL(browser->status), "Filter list removed");
@@ -1245,6 +1253,8 @@ static void remove_filter_clicked(GtkButton *button, gpointer user_data) {
     FilterRemoveContext *context = g_new0(FilterRemoveContext, 1);
     context->browser = browser;
     context->entry = entry;
+    context->button = GTK_WIDGET(button);
+    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
     webkit_user_content_filter_store_remove(browser->filter_store,
         entry->filter_id, NULL, filter_removed, context);
 }
@@ -1275,6 +1285,7 @@ static void show_filter_manager(GtkButton *button, Browser *browser) {
     for (guint i = 0; browser->filter_entries && i < browser->filter_entries->len; i++) {
         ImportedFilter *entry = g_ptr_array_index(browser->filter_entries, i);
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        entry->row = row;
         GtkWidget *toggle = gtk_check_button_new_with_label(entry->name);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), entry->enabled);
         g_object_set_data(G_OBJECT(toggle), "browser", browser);
