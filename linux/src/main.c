@@ -2,6 +2,7 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include <webkit/webkit.h>
+#include <libsoup/soup.h>
 #include "passwords.h"
 #include "filters.h"
 
@@ -33,6 +34,7 @@ typedef struct {
     WebKitUserContentFilterStore *filter_store;
     WebKitUserContentFilter *content_filter;
     WebKitNetworkSession *private_session;
+    SoupSession *http_session;
     GPtrArray *custom_filters;
     GPtrArray *filter_entries;
     char *filter_lists_path;
@@ -1065,9 +1067,9 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
     entry->filter_id = g_strdup(context->filter_id);
     entry->filter = filter;
     entry->enabled = g_key_file_get_boolean(browser->state, "filter-lists",
-                                              entry->name, NULL) ||
+                                              entry->filter_id, NULL) ||
                      !g_key_file_has_key(browser->state, "filter-lists",
-                                         entry->name, NULL);
+                                         entry->filter_id, NULL);
     entry->accepted = context->accepted;
     entry->skipped = context->skipped;
     g_ptr_array_add(browser->filter_entries, entry);
@@ -1135,6 +1137,108 @@ static void compile_filter_file(Browser *browser, const char *path,
     g_free(id);
 }
 
+typedef struct {
+    Browser *browser;
+    SoupMessage *message;
+    char *url;
+    char *name;
+    char *path;
+    char *filter_id;
+} RemoteFilterContext;
+
+static void remote_filter_context_free(RemoteFilterContext *context) {
+    if (!context) return;
+    g_clear_object(&context->message);
+    g_free(context->url);
+    g_free(context->name);
+    g_free(context->path);
+    g_free(context->filter_id);
+    g_free(context);
+}
+
+static void remote_filter_downloaded(GObject *source, GAsyncResult *result,
+                                     gpointer user_data) {
+    RemoteFilterContext *context = user_data;
+    Browser *browser = context->browser;
+    GError *error = NULL;
+    GBytes *bytes = soup_session_send_and_read_finish(
+        SOUP_SESSION(source), result, &error);
+    guint status = soup_message_get_status(context->message);
+    if (!bytes || !SOUP_STATUS_IS_SUCCESSFUL(status)) {
+        char *message = g_strdup_printf("Could not update %s (HTTP %u): %s",
+            context->name, status, error ? error->message : "request failed");
+        gtk_label_set_text(GTK_LABEL(browser->status), message);
+        g_free(message);
+        g_clear_error(&error);
+        if (bytes) g_bytes_unref(bytes);
+        remote_filter_context_free(context);
+        return;
+    }
+    gsize length = 0;
+    gconstpointer data = g_bytes_get_data(bytes, &length);
+    if (!g_file_set_contents(context->path, data, (gssize)length, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not save remote filter list");
+        g_clear_error(&error);
+    } else {
+        g_key_file_set_string(browser->state, "filter-sources",
+                              context->filter_id, context->url);
+        save_session(browser);
+        compile_filter_file(browser, context->path, context->name);
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Remote filter list downloaded and compiled");
+    }
+    g_bytes_unref(bytes);
+    remote_filter_context_free(context);
+}
+
+static void fetch_remote_filter_list(Browser *browser, const char *url) {
+    GError *error = NULL;
+    GUri *parsed = g_uri_parse(url, G_URI_FLAGS_NONE, &error);
+    const char *scheme = parsed ? g_uri_get_scheme(parsed) : NULL;
+    const char *host = parsed ? g_uri_get_host(parsed) : NULL;
+    if (!parsed || !host ||
+        !(g_strcmp0(scheme, "https") == 0 || g_strcmp0(scheme, "http") == 0) ||
+        g_uri_get_userinfo(parsed)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Enter a valid HTTP or HTTPS filter-list URL");
+        g_clear_error(&error);
+        if (parsed) g_uri_unref(parsed);
+        return;
+    }
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, url, -1);
+    char *filename = g_strdup_printf("remote-%.20s.txt", hash);
+    char *path = g_build_filename(browser->filter_lists_path, filename, NULL);
+    char *path_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+    char *filter_id = g_strdup_printf("abp-%s", path_hash);
+    RemoteFilterContext *context = g_new0(RemoteFilterContext, 1);
+    context->browser = browser;
+    context->url = g_strdup(url);
+    context->name = g_strdup_printf("%s (remote)", host);
+    context->path = path;
+    context->filter_id = filter_id;
+    context->message = soup_message_new("GET", url);
+    g_free(path_hash);
+    g_free(filename);
+    g_free(hash);
+    g_uri_unref(parsed);
+    if (!context->message) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Could not create HTTP request");
+        remote_filter_context_free(context);
+        return;
+    }
+    soup_session_send_and_read_async(browser->http_session, context->message,
+        G_PRIORITY_DEFAULT, NULL, remote_filter_downloaded, context);
+}
+
+static void add_remote_filter_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkWidget *entry = GTK_WIDGET(user_data);
+    Browser *browser = g_object_get_data(G_OBJECT(entry), "browser");
+    const char *url = gtk_editable_get_text(GTK_EDITABLE(entry));
+    if (browser && url && *url) fetch_remote_filter_list(browser, url);
+}
+
 static void import_filter_opened(GObject *source, GAsyncResult *result,
                                  gpointer user_data) {
     Browser *browser = user_data;
@@ -1186,7 +1290,7 @@ static void filter_toggle_changed(GtkCheckButton *button, gpointer user_data) {
     Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
     if (!browser) return;
     entry->enabled = gtk_check_button_get_active(button);
-    g_key_file_set_boolean(browser->state, "filter-lists", entry->name, entry->enabled);
+    g_key_file_set_boolean(browser->state, "filter-lists", entry->filter_id, entry->enabled);
     save_session(browser);
     int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
     for (int i = 0; i < count; i++) {
@@ -1233,7 +1337,8 @@ static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_
             webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view)),
             entry->filter);
     g_remove(entry->path);
-    g_key_file_remove_key(browser->state, "filter-lists", entry->name, NULL);
+    g_key_file_remove_key(browser->state, "filter-lists", entry->filter_id, NULL);
+    g_key_file_remove_key(browser->state, "filter-sources", entry->filter_id, NULL);
     if (entry->row) {
         GtkWidget *parent = gtk_widget_get_parent(entry->row);
         if (parent && GTK_IS_LIST_BOX(parent))
@@ -1307,8 +1412,19 @@ static void show_filter_manager(GtkButton *button, Browser *browser) {
         gtk_box_append(GTK_BOX(row), remove);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
     }
-    GtkWidget *import = gtk_button_new_with_label("Import .txt filter list");
+    GtkWidget *import = gtk_button_new_with_label("Import local .txt list");
     gtk_box_append(GTK_BOX(box), import);
+    GtkWidget *remote_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *remote_url = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(remote_url), "https://example.org/filters.txt");
+    gtk_widget_set_hexpand(remote_url, TRUE);
+    g_object_set_data(G_OBJECT(remote_url), "browser", browser);
+    GtkWidget *remote_add = gtk_button_new_with_label("Add URL");
+    gtk_box_append(GTK_BOX(remote_row), remote_url);
+    gtk_box_append(GTK_BOX(remote_row), remote_add);
+    gtk_box_append(GTK_BOX(box), remote_row);
+    g_signal_connect(remote_add, "clicked",
+                     G_CALLBACK(add_remote_filter_clicked), remote_url);
     g_signal_connect(import, "clicked",
                      G_CALLBACK(import_filter_clicked), browser);
     gtk_window_present(GTK_WINDOW(window));
@@ -1321,7 +1437,18 @@ static void load_imported_filter_lists(Browser *browser) {
     while ((entry = g_dir_read_name(directory)) != NULL) {
         if (!g_str_has_suffix(entry, ".txt")) continue;
         char *path = g_build_filename(browser->filter_lists_path, entry, NULL);
-        compile_filter_file(browser, path, entry);
+        char *path_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+        char *filter_id = g_strdup_printf("abp-%s", path_hash);
+        char *url = g_key_file_get_string(browser->state, "filter-sources",
+                                          filter_id, NULL);
+        if (url) {
+            fetch_remote_filter_list(browser, url);
+            g_free(url);
+        } else {
+            compile_filter_file(browser, path, entry);
+        }
+        g_free(filter_id);
+        g_free(path_hash);
         g_free(path);
     }
     g_dir_close(directory);
@@ -1480,6 +1607,7 @@ int main(int argc, char **argv) {
     Browser browser = {0};
     browser.custom_filters = g_ptr_array_new_with_free_func(g_object_unref);
     browser.filter_entries = g_ptr_array_new_with_free_func(imported_filter_free);
+    browser.http_session = soup_session_new();
     browser.filter_lists_path = g_build_filename(g_get_user_data_dir(),
         "search-linux", "filter-lists", NULL);
     g_mkdir_with_parents(browser.filter_lists_path, 0700);
@@ -1497,6 +1625,7 @@ int main(int argc, char **argv) {
     g_object_unref(browser.app);
     if (browser.content_filter) g_object_unref(browser.content_filter);
     if (browser.private_session) g_object_unref(browser.private_session);
+    if (browser.http_session) g_object_unref(browser.http_session);
     if (browser.filter_store) g_object_unref(browser.filter_store);
     if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
     if (browser.filter_entries) g_ptr_array_unref(browser.filter_entries);
