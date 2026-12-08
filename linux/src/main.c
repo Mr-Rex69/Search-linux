@@ -1043,8 +1043,8 @@ static void import_filter_opened(GObject *source, GAsyncResult *result,
     GFile *source_file = gtk_file_dialog_open_finish(
         GTK_FILE_DIALOG(source), result, &error);
     if (!source_file) {
-        if (error && !g_error_matches(error, GTK_DIALOG_ERROR,
-                                      GTK_DIALOG_ERROR_DISMISSED))
+        if (error && !g_error_matches(error, G_IO_ERROR,
+                                      G_IO_ERROR_CANCELLED))
             gtk_label_set_text(GTK_LABEL(browser->status), error->message);
         g_clear_error(&error);
         g_object_unref(source);
