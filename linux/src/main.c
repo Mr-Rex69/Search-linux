@@ -1348,6 +1348,7 @@ static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_
             error ? error->message : "Could not remove compiled filter");
         g_clear_error(&error);
         if (context->button) gtk_widget_set_sensitive(context->button, TRUE);
+        g_clear_object(&context->button);
         g_free(context);
         return;
     }
@@ -1375,6 +1376,7 @@ static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_
     g_ptr_array_remove(browser->custom_filters, entry->filter);
     g_ptr_array_remove(browser->filter_entries, entry);
     gtk_label_set_text(GTK_LABEL(browser->status), "Filter list removed");
+    g_clear_object(&context->button);
     g_free(context);
 }
 
@@ -1386,7 +1388,7 @@ static void remove_filter_clicked(GtkButton *button, gpointer user_data) {
     FilterRemoveContext *context = g_new0(FilterRemoveContext, 1);
     context->browser = browser;
     context->entry = entry;
-    context->button = GTK_WIDGET(button);
+    context->button = GTK_WIDGET(g_object_ref(button));
     gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
     webkit_user_content_filter_store_remove(browser->filter_store,
         entry->filter_id, NULL, filter_removed, context);
@@ -1418,6 +1420,7 @@ static void show_filter_manager(GtkButton *button, Browser *browser) {
     for (guint i = 0; browser->filter_entries && i < browser->filter_entries->len; i++) {
         ImportedFilter *entry = g_ptr_array_index(browser->filter_entries, i);
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        if (entry->row) g_object_unref(entry->row);
         entry->row = g_object_ref(row);
         GtkWidget *toggle = gtk_check_button_new_with_label(entry->name);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), entry->enabled);
