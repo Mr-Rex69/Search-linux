@@ -9,7 +9,8 @@ static const SecretSchema browser_password_schema = {
     {
         { "origin", SECRET_SCHEMA_ATTRIBUTE_STRING },
         { "username", SECRET_SCHEMA_ATTRIBUTE_STRING }
-    }
+    },
+    0
 };
 
 typedef struct {
