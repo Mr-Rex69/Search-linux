@@ -353,7 +353,7 @@ static void show_password_manager(GtkButton *button, Browser *browser) {
     (void)button;
     WebKitWebView *view = current_view(browser);
     const char *uri = view ? webkit_web_view_get_uri(view) : NULL;
-    passwords_show(GTK_WINDOW(browser->window), uri);
+    passwords_show(GTK_WINDOW(browser->window), uri, view);
 }
 
 
@@ -602,6 +602,34 @@ static void close_tab(GtkButton *button, gpointer user_data) {
     save_session(browser);
 }
 
+
+static void login_form_check_finished(GObject *object, GAsyncResult *result,
+                                      gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    if (value && jsc_value_to_boolean(value) &&
+        WEBKIT_WEB_VIEW(object) == current_view(browser))
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            "Login form detected — use the key icon to retrieve a saved login");
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+}
+
+static void page_load_changed(WebKitWebView *view, WebKitLoadEvent event,
+                              Browser *browser) {
+    if (event != WEBKIT_LOAD_FINISHED) return;
+    const char *uri = webkit_web_view_get_uri(view);
+    if (!uri || (!g_str_has_prefix(uri, "https://") &&
+                 !g_str_has_prefix(uri, "http://"))) return;
+    const char *script =
+        "(()=>Array.from(document.querySelectorAll('input[type=password]'))"
+        ".some(e=>e.offsetWidth>0&&e.offsetHeight>0&&!e.disabled))()";
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
+        login_form_check_finished, browser);
+}
+
 static void add_tab(Browser *browser, const char *uri) {
     WebKitWebView *view = WEBKIT_WEB_VIEW(webkit_web_view_new());
     WebKitUserContentManager *manager =
@@ -644,6 +672,7 @@ static void add_tab(Browser *browser, const char *uri) {
     g_signal_connect(pin, "clicked", G_CALLBACK(toggle_pin_tab), view);
     g_signal_connect(view, "notify::uri", G_CALLBACK(update_address), browser);
     g_signal_connect(view, "notify::title", G_CALLBACK(update_title), browser);
+    g_signal_connect(view, "load-changed", G_CALLBACK(page_load_changed), browser);
     webkit_web_view_load_uri(view, uri ? uri : "about:blank");
     save_session(browser);
 }

@@ -23,6 +23,7 @@ typedef struct {
     GtkWidget *username;
     GtkWidget *password;
     GtkWidget *status;
+    WebKitWebView *view;
 } PasswordDialog;
 
 static PasswordOperation *operation_new(PasswordDialog *dialog) {
@@ -200,12 +201,61 @@ static void delete_password(GtkButton *button, gpointer user_data) {
     g_free(username);
 }
 
+
+static void fill_finished(GObject *object, GAsyncResult *result,
+                          gpointer user_data) {
+    PasswordOperation *operation = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    gboolean filled = value && jsc_value_to_boolean(value);
+    operation_status(operation, filled
+        ? "Login fields filled. Review them before submitting."
+        : (error ? error->message : "No visible login fields were found."));
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+    operation_free(operation);
+}
+
+static void fill_page(GtkButton *button, gpointer user_data) {
+    (void)button;
+    PasswordDialog *dialog = user_data;
+    const char *username = gtk_editable_get_text(GTK_EDITABLE(dialog->username));
+    const char *password = gtk_editable_get_text(GTK_EDITABLE(dialog->password));
+    if (!username || !*username || !password || !*password) {
+        gtk_label_set_text(GTK_LABEL(dialog->status),
+            "Retrieve a saved login or enter both fields first.");
+        return;
+    }
+    if (!dialog->view) return;
+    char *user64 = g_base64_encode((const guchar *)username, strlen(username));
+    char *pass64 = g_base64_encode((const guchar *)password, strlen(password));
+    char *script = g_strdup_printf(
+        "(()=>{const d=s=>new TextDecoder().decode(Uint8Array.from(atob(s),c=>c.charCodeAt(0)));"
+        "const u=d('%s'),p=d('%s'),v=e=>e&&!e.disabled&&e.offsetWidth>0&&e.offsetHeight>0;"
+        "const pw=Array.from(document.querySelectorAll('input[type=password]')).find(v);"
+        "if(!pw)return false;const f=pw.form||pw.closest('form')||document;"
+        "const xs=Array.from(f.querySelectorAll('input:not([type]),input[type=text],input[type=email],input[autocomplete=username]'));"
+        "const un=xs.find(v),set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;"
+        "if(un){set.call(un,u);un.dispatchEvent(new Event('input',{bubbles:true}));un.dispatchEvent(new Event('change',{bubbles:true}));}"
+        "set.call(pw,p);pw.dispatchEvent(new Event('input',{bubbles:true}));pw.dispatchEvent(new Event('change',{bubbles:true}));return true;})()",
+        user64, pass64);
+    PasswordOperation *operation = operation_new(dialog);
+    operation_status(operation, "Filling login fields…");
+    webkit_web_view_evaluate_javascript(dialog->view, script, -1, NULL, NULL,
+        NULL, fill_finished, operation);
+    g_free(script);
+    g_free(user64);
+    g_free(pass64);
+}
+
 static void password_dialog_free(gpointer data) {
     g_free(data);
 }
 
-void passwords_show(GtkWindow *parent, const char *initial_uri) {
+void passwords_show(GtkWindow *parent, const char *initial_uri, WebKitWebView *view) {
     PasswordDialog *dialog = g_new0(PasswordDialog, 1);
+    dialog->view = view;
     dialog->window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(dialog->window), "Password manager");
     gtk_window_set_default_size(GTK_WINDOW(dialog->window), 520, 300);
@@ -220,8 +270,8 @@ void passwords_show(GtkWindow *parent, const char *initial_uri) {
     gtk_window_set_child(GTK_WINDOW(dialog->window), root);
 
     GtkWidget *explanation = gtk_label_new(
-        "Save and retrieve logins manually using your desktop's Secret Service keyring. "
-        "Credentials are not written to browser session files and are not auto-filled.");
+        "Save and retrieve logins using your desktop's Secret Service keyring. "
+        "Visible password forms are detected. Use Fill page after retrieving a login; credentials are never submitted automatically.");
     gtk_label_set_wrap(GTK_LABEL(explanation), TRUE);
     gtk_label_set_xalign(GTK_LABEL(explanation), 0.0f);
     gtk_box_append(GTK_BOX(root), explanation);
@@ -245,9 +295,11 @@ void passwords_show(GtkWindow *parent, const char *initial_uri) {
     GtkWidget *save = gtk_button_new_with_label("Save / Update");
     GtkWidget *retrieve = gtk_button_new_with_label("Retrieve");
     GtkWidget *remove = gtk_button_new_with_label("Delete");
+    GtkWidget *fill = gtk_button_new_with_label("Fill page");
     gtk_box_append(GTK_BOX(actions), save);
     gtk_box_append(GTK_BOX(actions), retrieve);
     gtk_box_append(GTK_BOX(actions), remove);
+    gtk_box_append(GTK_BOX(actions), fill);
     gtk_box_append(GTK_BOX(root), actions);
 
     dialog->status = gtk_label_new(
@@ -259,6 +311,7 @@ void passwords_show(GtkWindow *parent, const char *initial_uri) {
     g_signal_connect(save, "clicked", G_CALLBACK(save_password), dialog);
     g_signal_connect(retrieve, "clicked", G_CALLBACK(retrieve_password), dialog);
     g_signal_connect(remove, "clicked", G_CALLBACK(delete_password), dialog);
+    g_signal_connect(fill, "clicked", G_CALLBACK(fill_page), dialog);
     g_object_set_data_full(G_OBJECT(dialog->window), "password-dialog",
                             dialog, password_dialog_free);
     gtk_window_present(GTK_WINDOW(dialog->window));
