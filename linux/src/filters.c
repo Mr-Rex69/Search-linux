@@ -63,7 +63,7 @@ char *filters_convert_abp(const char *contents, FilterParseStats *stats) {
 
         char *escaped_domain = g_regex_escape_string(domain, -1);
         char *pattern = g_strdup_printf(
-            "^https?://([^/]+\\\\.)?%s([/:?#]|$)", escaped_domain);
+            "^https?://([^/]+\\.)?%s([/:?#]|$)", escaped_domain);
         char *json_pattern = g_strescape(pattern, NULL);
         if (!first) g_string_append_c(json, ',');
         g_string_append_printf(json,
