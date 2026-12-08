@@ -385,7 +385,7 @@ static void bookmark_dialog_response(GtkDialog *dialog, int response,
                                      gpointer user_data) {
     BookmarkDialogContext *context = user_data;
     if (response == GTK_RESPONSE_ACCEPT) {
-        const char *folder_name = gtk_combo_box_text_get_active_text(context->folder);
+        char *folder_name = gtk_combo_box_text_get_active_text(context->folder);
         if (folder_name && *folder_name) {
             char *group = bookmark_folder_group(folder_name);
             gsize count = 0;
@@ -412,6 +412,7 @@ static void bookmark_dialog_response(GtkDialog *dialog, int response,
             g_strfreev(old);
             g_free(group);
         }
+        g_free(folder_name);
     }
     gtk_window_destroy(GTK_WINDOW(dialog));
     bookmark_dialog_context_free(context);
@@ -429,7 +430,7 @@ static void add_bookmark(GtkButton *button, Browser *browser) {
     gtk_dialog_add_button(GTK_DIALOG(dialog), "Cancel", GTK_RESPONSE_CANCEL);
     gtk_dialog_add_button(GTK_DIALOG(dialog), "Save", GTK_RESPONSE_ACCEPT);
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-    gtk_widget_set_spacing(content, 8);
+    gtk_box_set_spacing(GTK_BOX(content), 8);
     gtk_widget_set_margin_start(content, 16);
     gtk_widget_set_margin_end(content, 16);
     gtk_widget_set_margin_top(content, 16);
