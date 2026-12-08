@@ -1262,6 +1262,17 @@ static void permission_prompt_finish(GtkButton *button, gpointer user_data) {
     g_free(context);
 }
 
+static gboolean permission_prompt_window_close(GtkWindow *window,
+                                               PermissionPromptContext *context) {
+    (void)window;
+    webkit_permission_request_deny(context->request);
+    g_object_unref(context->request);
+    g_free(context->origin);
+    g_free(context->permission_key);
+    g_free(context);
+    return FALSE;
+}
+
 static gboolean permission_request(WebKitWebView *view,
                                    WebKitPermissionRequest *request,
                                    Browser *browser) {
@@ -1339,6 +1350,8 @@ static gboolean permission_request(WebKitWebView *view,
     g_object_set_data(G_OBJECT(allow), "allow", GINT_TO_POINTER(TRUE));
     g_signal_connect(deny, "clicked", G_CALLBACK(permission_prompt_finish), context);
     g_signal_connect(allow, "clicked", G_CALLBACK(permission_prompt_finish), context);
+    g_signal_connect(window, "close-request",
+                     G_CALLBACK(permission_prompt_window_close), context);
     gtk_window_present(GTK_WINDOW(window));
     g_free(message);
     g_free(feature);
