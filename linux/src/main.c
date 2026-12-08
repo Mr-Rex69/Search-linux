@@ -20,6 +20,7 @@ typedef struct {
     gboolean restoring;
     WebKitUserContentFilterStore *filter_store;
     WebKitUserContentFilter *content_filter;
+    WebKitWebContext *private_context;
     GPtrArray *custom_filters;
     char *filter_lists_path;
     GtkWidget *split_paned;
@@ -58,31 +59,34 @@ static WebKitWebView *current_view(Browser *browser) {
 }
 
 static void navigate(Browser *browser, const char *text);
+static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab);
+static WebKitWebContext *get_private_context(Browser *browser);
+static gboolean view_is_private(WebKitWebView *view);
 static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
 
 static void save_session(Browser *browser) {
     if (!browser->state || !browser->tabs || browser->restoring) return;
-    gsize count = (gsize)gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
     GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
-    for (gsize i = 0; i < count; i++) {
-        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), (int)i);
+    GPtrArray *pinned = g_ptr_array_new_with_free_func(g_free);
+    int active_page = gtk_notebook_get_current_page(GTK_NOTEBOOK(browser->tabs));
+    int saved_active = 0;
+    for (int i = 0; i < pages; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        if (view_is_private(WEBKIT_WEB_VIEW(page))) continue;
+        if (i == active_page) saved_active = (int)uris->len;
         const char *uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(page));
         g_ptr_array_add(uris, g_strdup(uri && *uri ? uri : "about:blank"));
+        g_ptr_array_add(pinned, g_strdup(
+            GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned")) ? "true" : "false"));
     }
     g_ptr_array_add(uris, NULL);
-    g_key_file_set_string_list(browser->state, "session", "tabs",
-                               (const gchar * const *)uris->pdata, count);
-    g_key_file_set_integer(browser->state, "session", "active",
-                           gtk_notebook_get_current_page(GTK_NOTEBOOK(browser->tabs)));
-    GPtrArray *pinned = g_ptr_array_new_with_free_func(g_free);
-    for (gsize i = 0; i < count; i++) {
-        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), (int)i);
-        g_ptr_array_add(pinned, g_strdup(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned")) ? "true" : "false"));
-    }
     g_ptr_array_add(pinned, NULL);
+    g_key_file_set_string_list(browser->state, "session", "tabs",
+        (const gchar * const *)uris->pdata, uris->len - 1);
     g_key_file_set_string_list(browser->state, "session", "pinned",
-                               (const gchar * const *)pinned->pdata, count);
-    g_ptr_array_unref(pinned);
+        (const gchar * const *)pinned->pdata, pinned->len - 1);
+    g_key_file_set_integer(browser->state, "session", "active", saved_active);
     gsize length = 0;
     char *data = g_key_file_to_data(browser->state, &length, NULL);
     if (data) {
@@ -93,6 +97,7 @@ static void save_session(Browser *browser) {
         }
         g_free(data);
     }
+    g_ptr_array_unref(pinned);
     g_ptr_array_unref(uris);
 }
 
@@ -120,7 +125,7 @@ static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *brow
     const char *uri = webkit_web_view_get_uri(view);
     if (view == current_view(browser))
         gtk_editable_set_text(GTK_EDITABLE(browser->address), uri ? uri : "");
-    if (uri) record_history(browser, uri);
+    if (uri && !view_is_private(view)) record_history(browser, uri);
     save_session(browser);
 }
 
@@ -558,6 +563,7 @@ static void reload_page(GtkButton *button, Browser *browser) {
 }
 
 static void add_tab(Browser *browser, const char *uri);
+static void new_private_tab(GtkButton *button, Browser *browser);
 
 static guint pinned_tab_count(Browser *browser) {
     guint count = 0;
@@ -635,8 +641,28 @@ static void page_load_changed(WebKitWebView *view, WebKitLoadEvent event,
         login_form_check_finished, browser);
 }
 
+static WebKitWebContext *get_private_context(Browser *browser) {
+    if (!browser->private_context) {
+        browser->private_context = webkit_web_context_new_ephemeral();
+        g_signal_connect(browser->private_context, "download-started",
+                         G_CALLBACK(download_started), browser);
+    }
+    return browser->private_context;
+}
+
+static gboolean view_is_private(WebKitWebView *view) {
+    return view && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "private-tab"));
+}
+
 static void add_tab(Browser *browser, const char *uri) {
-    WebKitWebView *view = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    add_tab_full(browser, uri, FALSE);
+}
+
+static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab) {
+    WebKitWebView *view = WEBKIT_WEB_VIEW(private_tab
+        ? webkit_web_view_new_with_context(get_private_context(browser))
+        : webkit_web_view_new());
+    g_object_set_data(G_OBJECT(view), "private-tab", GINT_TO_POINTER(private_tab));
     WebKitUserContentManager *manager =
         webkit_web_view_get_user_content_manager(view);
     install_privacy_tools(manager);
@@ -688,6 +714,13 @@ static void add_tab(Browser *browser, const char *uri) {
 static void new_tab(GtkButton *button, Browser *browser) {
     (void)button;
     add_tab(browser, "about:blank");
+}
+
+static void new_private_tab(GtkButton *button, Browser *browser) {
+    (void)button;
+    add_tab_full(browser, "about:blank", TRUE);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+                       "Private tab — history and session data are not saved");
 }
 
 static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
@@ -758,6 +791,13 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
     if (ctrl && (keyval == GDK_KEY_l || keyval == GDK_KEY_L)) {
         gtk_widget_grab_focus(browser->address);
         gtk_editable_select_region(GTK_EDITABLE(browser->address), 0, -1);
+        return TRUE;
+    }
+    if (ctrl && (state & GDK_SHIFT_MASK) &&
+        (keyval == GDK_KEY_n || keyval == GDK_KEY_N)) {
+        add_tab_full(browser, "about:blank", TRUE);
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Private tab — history and session data are not saved");
         return TRUE;
     }
     if (ctrl && (keyval == GDK_KEY_t || keyval == GDK_KEY_T)) {
@@ -852,7 +892,12 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         gtk_box_remove(GTK_BOX(root), browser->tabs);
         gtk_paned_set_start_child(GTK_PANED(browser->split_paned), browser->tabs);
         g_object_unref(browser->tabs);
-        browser->split_view = webkit_web_view_new();
+        WebKitWebView *active_for_split = current_view(browser);
+        WebKitWebContext *split_context =
+            view_is_private(active_for_split) ? get_private_context(browser) : NULL;
+        browser->split_view = split_context
+            ? webkit_web_view_new_with_context(split_context)
+            : webkit_web_view_new();
         WebKitUserContentManager *manager =
             webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
         install_privacy_tools(manager);
@@ -1195,6 +1240,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *pip = gtk_button_new_from_icon_name("media-playback-start-symbolic");
     GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
     GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
+    GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
     gtk_widget_set_tooltip_text(history, "Show history");
@@ -1205,6 +1251,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_tooltip_text(pip, "Picture-in-picture");
     gtk_widget_set_tooltip_text(passwords, "Password manager (system keyring)");
     gtk_widget_set_tooltip_text(filters, "Content filter lists");
+    gtk_widget_set_tooltip_text(private_tab, "New private tab (Ctrl+Shift+N)");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -1223,6 +1270,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), pip);
     gtk_box_append(GTK_BOX(header), passwords);
     gtk_box_append(GTK_BOX(header), filters);
+    gtk_box_append(GTK_BOX(header), private_tab);
     gtk_box_append(GTK_BOX(header), add);
 
     browser->tabs = gtk_notebook_new();
@@ -1252,6 +1300,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
     g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
     g_signal_connect(filters, "clicked", G_CALLBACK(show_filter_manager), browser);
+    g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 
@@ -1285,6 +1334,7 @@ int main(int argc, char **argv) {
     save_session(&browser);
     g_object_unref(browser.app);
     if (browser.content_filter) g_object_unref(browser.content_filter);
+    if (browser.private_context) g_object_unref(browser.private_context);
     if (browser.filter_store) g_object_unref(browser.filter_store);
     if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
     g_free(browser.filter_lists_path);
