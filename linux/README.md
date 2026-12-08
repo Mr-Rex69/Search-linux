@@ -56,3 +56,8 @@ Some macOS-specific services do not have direct Linux equivalents. iCloud sync, 
 ## Privacy
 
 The Linux implementation should keep browsing data local by default. No analytics, telemetry, or remote account service is planned.
+
+
+### Userscripts
+
+Userscripts can be imported as local `.js` files and injected at document end on matching pages using `// @match` URL metadata. Private tabs intentionally do not run imported userscripts. This is a small WebKitGTK userscript facility, not a Chrome extension or full Tampermonkey-compatible runtime.
