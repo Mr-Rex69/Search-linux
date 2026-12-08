@@ -410,9 +410,9 @@ static void show_downloads(GtkButton *button, Browser *browser) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
-static void download_started(WebKitWebContext *context, WebKitDownload *download,
+static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
                              Browser *browser) {
-    (void)context;
+    (void)session;
     WebKitURIRequest *request = webkit_download_get_request(download);
     const char *download_uri = request ? webkit_uri_request_get_uri(request) : NULL;
     char *filename = download_uri ? g_path_get_basename(download_uri) : g_strdup("download");
@@ -1312,7 +1312,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(keys, "key-pressed", G_CALLBACK(key_pressed), browser);
     gtk_widget_add_controller(browser->window, keys);
 
-    g_signal_connect(webkit_web_context_get_default(), "download-started",
+    g_signal_connect(webkit_network_session_get_default(), "download-started",
                      G_CALLBACK(download_started), browser);
     initialize_filter_engine(browser);
     restore_session(browser);
