@@ -18,6 +18,7 @@ executable(
   'search-linux',
   'src/main.c',
   'src/passwords.c',
+  'src/filters.c',
   dependencies: [gtk, webkit, secret],
   install: true,
   install_dir: get_option('bindir'),
@@ -27,3 +28,12 @@ install_data(
   'data/com.mrrex.SearchLinux.desktop',
   install_dir: get_option('datadir') / 'applications',
 )
+
+
+filter_tests = executable(
+  'filter-tests',
+  'tests/filter_tests.c',
+  'src/filters.c',
+  dependencies: [dependency('glib-2.0')],
+)
+test('ABP filter subset parser', filter_tests)
