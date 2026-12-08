@@ -49,6 +49,7 @@ typedef struct {
     char *homepage;
     gboolean use_homepage_new_tabs;
     char *startup_mode;
+    char *userscripts_path;
 } Browser;
 
 typedef struct {
@@ -108,6 +109,7 @@ static WebKitNetworkSession *get_private_session(Browser *browser);
 static gboolean view_is_private(WebKitWebView *view);
 static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
 static void apply_custom_filters(Browser *browser, WebKitUserContentManager *manager);
+static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manager, gboolean private_tab);
 static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
                              Browser *browser);
 
@@ -1618,6 +1620,7 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
     if (browser->content_filter)
         webkit_user_content_manager_add_filter(manager, browser->content_filter);
     apply_custom_filters(browser, manager);
+    apply_user_scripts(browser, manager, private_tab);
     g_object_unref(manager);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
@@ -2370,6 +2373,112 @@ static void remove_filter_clicked(GtkButton *button, gpointer user_data) {
         entry->filter_id, NULL, filter_removed, context);
 }
 
+
+static char **userscript_allow_list(const char *source) {
+    GPtrArray *patterns = g_ptr_array_new_with_free_func(g_free);
+    const char *line = source;
+    while (line && *line) {
+        const char *end = strchr(line, '\\n');
+        char *entry = g_strndup(line, end ? (gsize)(end - line) : strlen(line));
+        g_strstrip(entry);
+        if (g_str_has_prefix(entry, "// @match ")) {
+            char *pattern = g_strdup(entry + 10);
+            g_strstrip(pattern);
+            if (g_str_has_prefix(pattern, "*://")) {
+                const char *host = pattern + 4;
+                g_ptr_array_add(patterns, g_strconcat("http://", host, NULL));
+                g_ptr_array_add(patterns, g_strconcat("https://", host, NULL));
+                g_free(pattern);
+            } else if (g_str_has_prefix(pattern, "http://") ||
+                       g_str_has_prefix(pattern, "https://")) {
+                g_ptr_array_add(patterns, pattern);
+            } else g_free(pattern);
+        }
+        g_free(entry);
+        line = end ? end + 1 : NULL;
+    }
+    if (!patterns->len) { g_ptr_array_unref(patterns); return NULL; }
+    g_ptr_array_add(patterns, NULL);
+    return (char **)g_ptr_array_free(patterns, FALSE);
+}
+
+static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manager,
+                               gboolean private_tab) {
+    if (private_tab || !browser->userscripts_path) return;
+    GDir *dir = g_dir_open(browser->userscripts_path, 0, NULL);
+    if (!dir) return;
+    const char *name;
+    while ((name = g_dir_read_name(dir))) {
+        if (!g_str_has_suffix(name, ".js")) continue;
+        char *path = g_build_filename(browser->userscripts_path, name, NULL);
+        char *source = NULL;
+        if (g_file_get_contents(path, &source, NULL, NULL)) {
+            char **allow = userscript_allow_list(source);
+            if (allow) {
+                WebKitUserScript *script = webkit_user_script_new(source,
+                    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, NULL,
+                    (const char * const *)allow, NULL);
+                webkit_user_content_manager_add_script(manager, script);
+                webkit_user_script_unref(script);
+                g_strfreev(allow);
+            }
+            g_free(source);
+        }
+        g_free(path);
+    }
+    g_dir_close(dir);
+}
+
+static void userscript_imported(GObject *source, GAsyncResult *result,
+                                gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (!file) {
+        if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error); g_object_unref(source); return;
+    }
+    char *name = g_file_get_basename(file);
+    char *file_path = g_file_get_path(file);
+    char *contents = NULL;
+    char *destination = name ? g_build_filename(browser->userscripts_path, name, NULL) : NULL;
+    if (!name || !g_str_has_suffix(name, ".js") ||
+        !g_file_get_contents(file_path, &contents, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Choose a readable .js userscript");
+    } else if (!strstr(contents, "// @match ")) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Userscript requires at least one // @match URL");
+    } else if (!g_file_set_contents(destination, contents, -1, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+    } else {
+        int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+        for (int i = 0; i < count; i++) {
+            GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+            WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+            if (manager) {
+                webkit_user_content_manager_remove_all_scripts(manager);
+                apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(page)));
+            }
+        }
+        if (browser->split_view) {
+            WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
+            webkit_user_content_manager_remove_all_scripts(manager);
+            apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(browser->split_view)));
+        }
+        gtk_label_set_text(GTK_LABEL(browser->status), "Userscript imported; reload matching pages to apply it");
+    }
+    g_clear_error(&error); g_free(contents); g_free(destination); g_free(file_path);
+    g_free(name); g_object_unref(file); g_object_unref(source);
+}
+
+static void import_userscript_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Import JavaScript userscript");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(browser->window), NULL, userscript_imported, browser);
+}
+
 static void show_filter_manager(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
@@ -2641,6 +2750,8 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *pip = gtk_button_new_from_icon_name("media-playback-start-symbolic");
     GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
     GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
+    GtkWidget *userscripts = gtk_button_new_from_icon_name("application-x-javascript-symbolic");
+    gtk_widget_set_tooltip_text(userscripts, "Import a JavaScript userscript");
     GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
     GtkWidget *settings = gtk_button_new_from_icon_name("emblem-system-symbolic");
@@ -2679,6 +2790,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), pip);
     gtk_box_append(GTK_BOX(header), passwords);
     gtk_box_append(GTK_BOX(header), filters);
+    gtk_box_append(GTK_BOX(header), userscripts);
     gtk_box_append(GTK_BOX(header), site_permissions);
     gtk_box_append(GTK_BOX(header), private_tab);
     gtk_box_append(GTK_BOX(header), settings);
@@ -2714,6 +2826,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
     g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
     g_signal_connect(filters, "clicked", G_CALLBACK(show_filter_manager), browser);
+    g_signal_connect(userscripts, "clicked", G_CALLBACK(import_userscript_clicked), browser);
     g_signal_connect(site_permissions, "clicked",
                      G_CALLBACK(show_site_permissions), browser);
     g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
@@ -2741,6 +2854,9 @@ int main(int argc, char **argv) {
     browser.filter_lists_path = g_build_filename(g_get_user_data_dir(),
         "search-linux", "filter-lists", NULL);
     g_mkdir_with_parents(browser.filter_lists_path, 0700);
+    browser.userscripts_path = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "userscripts", NULL);
+    g_mkdir_with_parents(browser.userscripts_path, 0700);
     browser.state = g_key_file_new();
     char *data_dir = g_build_filename(g_get_user_data_dir(), "search-linux", NULL);
     g_mkdir_with_parents(data_dir, 0700);
@@ -2777,6 +2893,7 @@ int main(int argc, char **argv) {
     g_free(browser.search_engine);
     g_free(browser.homepage);
     g_free(browser.startup_mode);
+    g_free(browser.userscripts_path);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
     return status;
