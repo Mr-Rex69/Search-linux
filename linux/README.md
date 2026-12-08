@@ -6,7 +6,7 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Current status
 
-**Early foundation / not feature complete. Estimated feature coverage: 20%.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, keyboard shortcuts (Ctrl+F in-page search; Ctrl++/Ctrl+-/Ctrl+0 zoom controls), local session restoration, and persistent bookmarks/history with search, individual removal, and clear-all controls. It also has an early built-in WebKit content filter, cosmetic hiding, a per-tab CSS selector hider, a downloads window, and a text-focused reader window. A manual password manager stores, retrieves and deletes credentials through the Linux Secret Service keyring; visible login-form detection and user-triggered autofill are implemented; automatic credential capture and automatic submission are not implemented. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
+**Early foundation / not feature complete. Estimated feature coverage: 24%.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, private tabs backed by an ephemeral WebKit context (Ctrl+Shift+N; private URLs are excluded from saved sessions and history), keyboard shortcuts (Ctrl+F in-page search; Ctrl++/Ctrl+-/Ctrl+0 zoom controls), local session restoration, and persistent bookmarks/history with search, individual removal, and clear-all controls. It also has an early built-in WebKit content filter, cosmetic hiding, a per-tab CSS selector hider, a downloads window, and a text-focused reader window. A manual password manager stores, retrieves and deletes credentials through the Linux Secret Service keyring; visible login-form detection and user-triggered autofill are implemented; automatic credential capture and automatic submission are not implemented. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
 
 ## Dependencies (Arch Linux / CachyOS)
 
@@ -43,10 +43,10 @@ File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG 
 
 ## Planned milestones
 
-1. Native GTK4 + WebKitGTK browser shell (current).
+1. Native GTK4 + WebKitGTK browser shell (implemented foundation).
 2. Persistent tabs, pinned tabs, session restore, bookmarks and history (search, per-entry removal and clear-all management are implemented).
 3. Built-in WebKit content-extension filters are being compiled and applied. A first-step ABP parser is being added for simple domain-block rules (`||domain^` and `||domain^$third-party`). Exceptions, cosmetic rules, other options, and complex ABP syntax are intentionally skipped; full ABP/uBlock compatibility and remote subscriptions are not claimed.
-4. Basic reader view and downloads window, split view, and pinned tabs are implemented. PiP depends on WebKitGTK and site support and still needs runtime validation.
+4. Basic reader view and downloads window, split view, pinned tabs, and ephemeral private tabs are implemented. PiP depends on WebKitGTK and site support and still needs runtime validation.
 5. Secret Service password storage is implemented for manual save/retrieve/delete. Automatic credential capture, automatic submission and password import/export remain future work.
 6. Extension support investigation against WebKitGTK's supported extension APIs.
 7. Arch packaging, Flatpak packaging, accessibility and automated tests.
