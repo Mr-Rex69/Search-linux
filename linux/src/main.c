@@ -1,4 +1,5 @@
 #include <gtk/gtk.h>
+#include <string.h>
 #include <webkit/webkit.h>
 
 #define APP_ID "com.mrrex.SearchLinux"
