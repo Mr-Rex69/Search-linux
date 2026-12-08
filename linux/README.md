@@ -6,7 +6,7 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Current status
 
-**Early foundation / not feature complete.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, keyboard shortcuts, local session restoration, persistent bookmarks, and a history viewer. It also has an early built-in WebKit content filter, cosmetic hiding, a per-tab CSS selector hider, a downloads window, and a text-focused reader window. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
+**Early foundation / not feature complete. Estimated feature coverage: 15%.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, keyboard shortcuts, local session restoration, persistent bookmarks, and a history viewer. It also has an early built-in WebKit content filter, cosmetic hiding, a per-tab CSS selector hider, a downloads window, and a text-focused reader window. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
 
 ## Dependencies (Arch Linux / CachyOS)
 
