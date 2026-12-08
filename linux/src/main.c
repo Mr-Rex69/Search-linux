@@ -1,4 +1,5 @@
 #include <gtk/gtk.h>
+#include <glib/gstdio.h>
 #include <string.h>
 #include <webkit/webkit.h>
 #include "passwords.h"
