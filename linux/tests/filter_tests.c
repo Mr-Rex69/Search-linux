@@ -12,6 +12,7 @@ static void test_supported_rules(void) {
     g_assert_cmpuint(stats.skipped, ==, 0);
     g_assert_nonnull(strstr(json, "url-filter"));
     g_assert_nonnull(strstr(json, "ads"));
+    g_assert_nonnull(strstr(json, "ads\\\\.example"));
     g_assert_nonnull(strstr(json, "third-party"));
     g_assert_nonnull(strstr(json, "\"type\":\"block\""));
     g_free(json);
