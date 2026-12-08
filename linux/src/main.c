@@ -1061,6 +1061,30 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
         g_free(context);
         return;
     }
+    for (guint i = 0; i < browser->filter_entries->len; i++) {
+        ImportedFilter *previous = g_ptr_array_index(browser->filter_entries, i);
+        if (g_strcmp0(previous->filter_id, context->filter_id) != 0) continue;
+        int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+        for (int page = 0; page < pages; page++) {
+            GtkWidget *tab = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), page);
+            WebKitUserContentManager *manager =
+                g_object_get_data(G_OBJECT(tab), "content-manager");
+            if (manager && previous->filter)
+                webkit_user_content_manager_remove_filter(manager, previous->filter);
+        }
+        if (browser->split_view && previous->filter)
+            webkit_user_content_manager_remove_filter(
+                webkit_web_view_get_user_content_manager(
+                    WEBKIT_WEB_VIEW(browser->split_view)), previous->filter);
+        g_ptr_array_remove(browser->custom_filters, previous->filter);
+        if (previous->row) {
+            GtkWidget *parent = gtk_widget_get_parent(previous->row);
+            if (parent && GTK_IS_LIST_BOX(parent))
+                gtk_list_box_remove(GTK_LIST_BOX(parent), previous->row);
+        }
+        g_ptr_array_remove_index(browser->filter_entries, i);
+        break;
+    }
     ImportedFilter *entry = g_new0(ImportedFilter, 1);
     entry->name = g_strdup(context->name);
     entry->path = g_strdup(context->path);
@@ -1079,7 +1103,7 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
         GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
         WebKitUserContentManager *manager =
             g_object_get_data(G_OBJECT(page), "content-manager");
-        if (manager) webkit_user_content_manager_add_filter(manager, filter);
+        if (manager) apply_custom_filters(browser, manager);
     }
     if (browser->split_view) {
         WebKitUserContentManager *manager =
@@ -1171,6 +1195,8 @@ static void remote_filter_downloaded(GObject *source, GAsyncResult *result,
         g_free(message);
         g_clear_error(&error);
         if (bytes) g_bytes_unref(bytes);
+        if (g_file_test(context->path, G_FILE_TEST_IS_REGULAR))
+            compile_filter_file(browser, context->path, context->name);
         remote_filter_context_free(context);
         return;
     }
