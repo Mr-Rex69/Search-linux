@@ -1237,10 +1237,14 @@ static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_
 }
 
 static void remove_filter_clicked(GtkButton *button, gpointer user_data) {
-    (void)button;
-    FilterRemoveContext *context = user_data;
-    ImportedFilter *entry = context->entry;
-    webkit_user_content_filter_store_remove(context->browser->filter_store,
+    (void)user_data;
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    ImportedFilter *entry = g_object_get_data(G_OBJECT(button), "filter-entry");
+    if (!browser || !entry) return;
+    FilterRemoveContext *context = g_new0(FilterRemoveContext, 1);
+    context->browser = browser;
+    context->entry = entry;
+    webkit_user_content_filter_store_remove(browser->filter_store,
         entry->filter_id, NULL, filter_removed, context);
 }
 
@@ -1281,11 +1285,9 @@ static void show_filter_manager(GtkButton *button, Browser *browser) {
         gtk_widget_set_hexpand(detail, TRUE);
         gtk_widget_set_halign(detail, GTK_ALIGN_END);
         GtkWidget *remove = gtk_button_new_with_label("Remove");
-        FilterRemoveContext *remove_context = g_new0(FilterRemoveContext, 1);
-        remove_context->browser = browser;
-        remove_context->entry = entry;
-        g_signal_connect_data(remove, "clicked", G_CALLBACK(remove_filter_clicked),
-            remove_context, (GClosureNotify)g_free, 0);
+        g_object_set_data(G_OBJECT(remove), "browser", browser);
+        g_object_set_data(G_OBJECT(remove), "filter-entry", entry);
+        g_signal_connect(remove, "clicked", G_CALLBACK(remove_filter_clicked), NULL);
         gtk_box_append(GTK_BOX(row), toggle);
         gtk_box_append(GTK_BOX(row), detail);
         gtk_box_append(GTK_BOX(row), remove);
