@@ -12,6 +12,8 @@ typedef struct {
     GtkWidget *tabs;
     GtkWidget *address;
     GtkWidget *status;
+    GtkWidget *find_bar;
+    GtkWidget *find_entry;
     char *state_path;
     GKeyFile *state;
     gboolean restoring;
@@ -695,10 +697,58 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     save_session(browser);
 }
 
+
+static void find_update(GtkEditable *editable, Browser *browser) {
+    (void)editable;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    const char *query = gtk_editable_get_text(GTK_EDITABLE(browser->find_entry));
+    WebKitFindController *controller = webkit_web_view_get_find_controller(view);
+    if (query && *query)
+        webkit_find_controller_search(controller, query,
+            WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND,
+            G_MAXUINT);
+    else
+        webkit_find_controller_search_finish(controller);
+}
+
+static void find_next_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view) webkit_find_controller_search_next(
+        webkit_web_view_get_find_controller(view));
+}
+
+static void find_previous_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view) webkit_find_controller_search_previous(
+        webkit_web_view_get_find_controller(view));
+}
+
+static void find_close_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view) webkit_find_controller_search_finish(
+        webkit_web_view_get_find_controller(view));
+    gtk_widget_set_visible(browser->find_bar, FALSE);
+    gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
+}
+
 static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
                             guint keycode, GdkModifierType state, Browser *browser) {
     (void)controller; (void)keycode;
     gboolean ctrl = (state & GDK_CONTROL_MASK) != 0;
+    if (ctrl && (keyval == GDK_KEY_f || keyval == GDK_KEY_F)) {
+        gtk_widget_set_visible(browser->find_bar, TRUE);
+        gtk_widget_grab_focus(browser->find_entry);
+        gtk_editable_select_region(GTK_EDITABLE(browser->find_entry), 0, -1);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Escape && gtk_widget_get_visible(browser->find_bar)) {
+        find_close_clicked(NULL, browser);
+        return TRUE;
+    }
     if (ctrl && (keyval == GDK_KEY_l || keyval == GDK_KEY_L)) {
         gtk_widget_grab_focus(browser->address);
         gtk_editable_select_region(GTK_EDITABLE(browser->address), 0, -1);
@@ -906,6 +956,32 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_margin_start(header, 10);
     gtk_widget_set_margin_end(header, 10);
     gtk_box_append(GTK_BOX(root), header);
+
+    browser->find_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_start(browser->find_bar, 10);
+    gtk_widget_set_margin_end(browser->find_bar, 10);
+    gtk_widget_set_margin_bottom(browser->find_bar, 6);
+    browser->find_entry = gtk_search_entry_new();
+    gtk_widget_set_hexpand(browser->find_entry, TRUE);
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(browser->find_entry),
+                                           "Find in page");
+    GtkWidget *find_previous = gtk_button_new_with_label("Previous");
+    GtkWidget *find_next = gtk_button_new_with_label("Next");
+    GtkWidget *find_close = gtk_button_new_with_label("Close");
+    gtk_box_append(GTK_BOX(browser->find_bar), browser->find_entry);
+    gtk_box_append(GTK_BOX(browser->find_bar), find_previous);
+    gtk_box_append(GTK_BOX(browser->find_bar), find_next);
+    gtk_box_append(GTK_BOX(browser->find_bar), find_close);
+    gtk_box_append(GTK_BOX(root), browser->find_bar);
+    gtk_widget_set_visible(browser->find_bar, FALSE);
+    g_signal_connect(browser->find_entry, "search-changed",
+                     G_CALLBACK(find_update), browser);
+    g_signal_connect(find_previous, "clicked",
+                     G_CALLBACK(find_previous_clicked), browser);
+    g_signal_connect(find_next, "clicked",
+                     G_CALLBACK(find_next_clicked), browser);
+    g_signal_connect(find_close, "clicked",
+                     G_CALLBACK(find_close_clicked), browser);
 
     GtkWidget *back = gtk_button_new_from_icon_name("go-previous-symbolic");
     GtkWidget *forward = gtk_button_new_from_icon_name("go-next-symbolic");
