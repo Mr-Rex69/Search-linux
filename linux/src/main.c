@@ -995,24 +995,67 @@ static void reader_finished(GObject *object, GAsyncResult *result,
     JSCValue *value = webkit_web_view_evaluate_javascript_finish(
         WEBKIT_WEB_VIEW(object), result, &error);
     char *content = value ? jsc_value_to_string(value) : NULL;
+
     GtkWidget *window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(window), "Reader");
-    gtk_window_set_default_size(GTK_WINDOW(window), 760, 820);
+    gtk_window_set_default_size(GTK_WINDOW(window), 780, 860);
     gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_margin_start(header, 28);
+    gtk_widget_set_margin_end(header, 28);
+    gtk_widget_set_margin_top(header, 22);
+    gtk_widget_set_margin_bottom(header, 14);
+
+    WebKitWebView *source_view = WEBKIT_WEB_VIEW(object);
+    const char *page_title = webkit_web_view_get_title(source_view);
+    const char *page_uri = webkit_web_view_get_uri(source_view);
+    GtkWidget *title = gtk_label_new(page_title && *page_title
+        ? page_title : "Reader view");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(title), TRUE);
+    PangoAttrList *title_attrs = pango_attr_list_new();
+    pango_attr_list_insert(title_attrs, pango_attr_scale_new(1.55f));
+    pango_attr_list_insert(title_attrs, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+    gtk_label_set_attributes(GTK_LABEL(title), title_attrs);
+    pango_attr_list_unref(title_attrs);
+    gtk_box_append(GTK_BOX(header), title);
+
+    GtkWidget *source = gtk_label_new(page_uri ? page_uri : "");
+    gtk_label_set_xalign(GTK_LABEL(source), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(source), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_selectable(GTK_LABEL(source), TRUE);
+    gtk_widget_add_css_class(source, "dim-label");
+    gtk_box_append(GTK_BOX(header), source);
+    gtk_box_append(GTK_BOX(root), header);
+
+    GtkWidget *separator = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_box_append(GTK_BOX(root), separator);
+
     GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
     GtkWidget *text = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD_CHAR);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
-    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(text), 36);
-    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(text), 36);
-    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(text), 28);
-    gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(text), 28);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(text), FALSE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(text), 34);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(text), 34);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(text), 26);
+    gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(text), 34);
+    gtk_text_view_set_pixels_above_lines(GTK_TEXT_VIEW(text), 5);
+    gtk_text_view_set_pixels_below_lines(GTK_TEXT_VIEW(text), 7);
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)),
-                             content ? content : (error ? error->message : "No readable text found."),
-                             -1);
+        content && *content ? content :
+        (error ? error->message : "No readable article text was found."), -1);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), text);
-    gtk_window_set_child(GTK_WINDOW(window), scroll);
+    gtk_box_append(GTK_BOX(root), scroll);
+    gtk_window_set_child(GTK_WINDOW(window), root);
     gtk_window_present(GTK_WINDOW(window));
+
     if (value) g_object_unref(value);
     g_free(content);
     g_clear_error(&error);
@@ -1023,8 +1066,35 @@ static void open_reader(GtkButton *button, Browser *browser) {
     WebKitWebView *view = current_view(browser);
     if (!view) return;
     const char *script =
-        "(()=>{const a=document.querySelector('article')||document.querySelector('main')||document.body;"
-        "return (a.innerText||'').trim();})()";
+        "(()=>{"
+        "const bad='nav,header,footer,aside,form,button,dialog,[role=navigation],"
+        "[role=banner],[role=contentinfo],[aria-hidden=true],. 광고,.ad,.ads,"
+        ".advert,.advertisement,.sidebar,.comments,.cookie,.newsletter,.social';"
+        "const candidates=[...document.querySelectorAll('article,main,[role=main]')];"
+        "let root=candidates.sort((a,b)=>"
+        "(b.querySelectorAll('p').length*180+b.innerText.length)-"
+        "(a.querySelectorAll('p').length*180+a.innerText.length))[0]||document.body;"
+        "root=root.cloneNode(true);"
+        "root.querySelectorAll('script,style,noscript,svg,canvas,iframe,video,audio,"
+        "nav,header,footer,aside,form,button,[role=navigation],[role=banner],"
+        "[role=contentinfo],[aria-hidden=true],.ad,.ads,.advert,.advertisement,"
+        ".sidebar,.comments,.cookie,.newsletter,.social').forEach(e=>e.remove());"
+        "const out=[];const seen=new Set();"
+        "const nodes=root.querySelectorAll('h1,h2,h3,p,blockquote,li,pre');"
+        "for(const e of nodes){"
+        "const t=(e.innerText||e.textContent||'').replace(/\\\\s+/g,' ').trim();"
+        "if(!t||t.length<2||seen.has(t))continue;seen.add(t);"
+        "if(e.matches('h1'))out.push('\\\\n'+t.toUpperCase()+'\\\\n');"
+        "else if(e.matches('h2,h3'))out.push('\\\\n'+t+'\\\\n');"
+        "else if(e.matches('li'))out.push('• '+t);"
+        "else if(e.matches('blockquote'))out.push('“'+t+'”');"
+        "else out.push(t);"
+        "if(out.join('\\\\n').length>55000)break;"
+        "}"
+        "let text=out.join('\\\\n\\\\n').replace(/\\\\n{3,}/g,'\\\\n\\\\n').trim();"
+        "if(!text)text=(root.innerText||'').trim();"
+        "return text.slice(0,60000);"
+        "})()";
     webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
                                         reader_finished, browser);
 }
