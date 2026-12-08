@@ -250,7 +250,9 @@ static void show_downloads(GtkButton *button, Browser *browser) {
 static void download_started(WebKitWebContext *context, WebKitDownload *download,
                              Browser *browser) {
     (void)context;
-    const char *filename = webkit_download_get_suggested_filename(download);
+    WebKitURIRequest *request = webkit_download_get_request(download);
+    const char *download_uri = request ? webkit_uri_request_get_uri(request) : NULL;
+    char *filename = download_uri ? g_path_get_basename(download_uri) : g_strdup("download");
     const char *downloads_dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
     if (!downloads_dir) downloads_dir = g_get_home_dir();
     char *path = g_build_filename(downloads_dir,
@@ -266,6 +268,7 @@ static void download_started(WebKitWebContext *context, WebKitDownload *download
     gtk_label_set_text(GTK_LABEL(browser->status), "Download started");
     g_free(uri);
     g_free(path);
+    g_free(filename);
 }
 
 static void reader_finished(GObject *object, GAsyncResult *result,
@@ -305,7 +308,7 @@ static void open_reader(GtkButton *button, Browser *browser) {
     const char *script =
         "(()=>{const a=document.querySelector('article')||document.querySelector('main')||document.body;"
         "return (a.innerText||'').trim();})()";
-    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL,
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
                                         reader_finished, browser);
 }
 
@@ -413,10 +416,10 @@ static void close_tab(GtkButton *button, gpointer user_data) {
 }
 
 static void add_tab(Browser *browser, const char *uri) {
-    WebKitUserContentManager *manager = webkit_user_content_manager_new();
+    WebKitWebView *view = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    WebKitUserContentManager *manager =
+        webkit_web_view_get_user_content_manager(view);
     install_privacy_tools(manager);
-    WebKitWebView *view = WEBKIT_WEB_VIEW(
-        webkit_web_view_new_with_user_content_manager(manager));
     g_object_set_data_full(G_OBJECT(view), "content-manager",
                            g_object_ref(manager), g_object_unref);
     g_object_unref(manager);
