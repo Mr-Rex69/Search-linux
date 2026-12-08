@@ -20,7 +20,7 @@ typedef struct {
     gboolean restoring;
     WebKitUserContentFilterStore *filter_store;
     WebKitUserContentFilter *content_filter;
-    WebKitWebContext *private_context;
+    WebKitNetworkSession *private_session;
     GPtrArray *custom_filters;
     char *filter_lists_path;
     GtkWidget *split_paned;
@@ -60,10 +60,10 @@ static WebKitWebView *current_view(Browser *browser) {
 
 static void navigate(Browser *browser, const char *text);
 static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab);
-static WebKitWebContext *get_private_context(Browser *browser);
+static WebKitNetworkSession *get_private_session(Browser *browser);
 static gboolean view_is_private(WebKitWebView *view);
 static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
-static void download_started(WebKitWebContext *context, WebKitDownload *download,
+static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
                              Browser *browser);
 
 static void save_session(Browser *browser) {
@@ -643,13 +643,13 @@ static void page_load_changed(WebKitWebView *view, WebKitLoadEvent event,
         login_form_check_finished, browser);
 }
 
-static WebKitWebContext *get_private_context(Browser *browser) {
-    if (!browser->private_context) {
-        browser->private_context = webkit_web_context_new_ephemeral();
-        g_signal_connect(browser->private_context, "download-started",
+static WebKitNetworkSession *get_private_session(Browser *browser) {
+    if (!browser->private_session) {
+        browser->private_session = webkit_network_session_new_ephemeral();
+        g_signal_connect(browser->private_session, "download-started",
                          G_CALLBACK(download_started), browser);
     }
-    return browser->private_context;
+    return browser->private_session;
 }
 
 static gboolean view_is_private(WebKitWebView *view) {
@@ -662,7 +662,8 @@ static void add_tab(Browser *browser, const char *uri) {
 
 static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab) {
     WebKitWebView *view = WEBKIT_WEB_VIEW(private_tab
-        ? webkit_web_view_new_with_context(get_private_context(browser))
+        ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
+                       get_private_session(browser), NULL)
         : webkit_web_view_new());
     g_object_set_data(G_OBJECT(view), "private-tab", GINT_TO_POINTER(private_tab));
     WebKitUserContentManager *manager =
@@ -895,10 +896,11 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         gtk_paned_set_start_child(GTK_PANED(browser->split_paned), browser->tabs);
         g_object_unref(browser->tabs);
         WebKitWebView *active_for_split = current_view(browser);
-        WebKitWebContext *split_context =
-            view_is_private(active_for_split) ? get_private_context(browser) : NULL;
-        browser->split_view = split_context
-            ? webkit_web_view_new_with_context(split_context)
+        WebKitNetworkSession *split_session =
+            view_is_private(active_for_split) ? get_private_session(browser) : NULL;
+        browser->split_view = split_session
+            ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
+                           split_session, NULL)
             : webkit_web_view_new();
         WebKitUserContentManager *manager =
             webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
@@ -1336,7 +1338,7 @@ int main(int argc, char **argv) {
     save_session(&browser);
     g_object_unref(browser.app);
     if (browser.content_filter) g_object_unref(browser.content_filter);
-    if (browser.private_context) g_object_unref(browser.private_context);
+    if (browser.private_session) g_object_unref(browser.private_session);
     if (browser.filter_store) g_object_unref(browser.filter_store);
     if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
     g_free(browser.filter_lists_path);
