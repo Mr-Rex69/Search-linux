@@ -87,6 +87,7 @@ static void save_session(Browser *browser) {
     int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
     GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
     GPtrArray *pinned = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *groups = g_ptr_array_new_with_free_func(g_free);
     int active_page = gtk_notebook_get_current_page(GTK_NOTEBOOK(browser->tabs));
     int saved_active = 0;
     for (int i = 0; i < pages; i++) {
@@ -97,13 +98,18 @@ static void save_session(Browser *browser) {
         g_ptr_array_add(uris, g_strdup(uri && *uri ? uri : "about:blank"));
         g_ptr_array_add(pinned, g_strdup(
             GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned")) ? "true" : "false"));
+        const char *group = g_object_get_data(G_OBJECT(page), "tab-group");
+        g_ptr_array_add(groups, g_strdup(group ? group : ""));
     }
     g_ptr_array_add(uris, NULL);
     g_ptr_array_add(pinned, NULL);
+    g_ptr_array_add(groups, NULL);
     g_key_file_set_string_list(browser->state, "session", "tabs",
         (const gchar * const *)uris->pdata, uris->len - 1);
     g_key_file_set_string_list(browser->state, "session", "pinned",
         (const gchar * const *)pinned->pdata, pinned->len - 1);
+    g_key_file_set_string_list(browser->state, "session", "groups",
+        (const gchar * const *)groups->pdata, groups->len - 1);
     g_key_file_set_integer(browser->state, "session", "active", saved_active);
     gsize length = 0;
     char *data = g_key_file_to_data(browser->state, &length, NULL);
@@ -115,6 +121,7 @@ static void save_session(Browser *browser) {
         }
         g_free(data);
     }
+    g_ptr_array_unref(groups);
     g_ptr_array_unref(pinned);
     g_ptr_array_unref(uris);
 }
@@ -150,9 +157,15 @@ static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *brow
 static void update_title(WebKitWebView *view, GParamSpec *pspec, Browser *browser) {
     (void)pspec;
     const char *title = webkit_web_view_get_title(view);
+    const char *group = g_object_get_data(G_OBJECT(view), "tab-group");
     GtkWidget *label = g_object_get_data(G_OBJECT(view), "tab-title");
-    if (label) gtk_label_set_text(GTK_LABEL(label),
-                                  title && *title ? title : "New tab");
+    if (label) {
+        char *display = group && *group
+            ? g_strdup_printf("%s · %s", group, title && *title ? title : "New tab")
+            : g_strdup(title && *title ? title : "New tab");
+        gtk_label_set_text(GTK_LABEL(label), display);
+        g_free(display);
+    }
     if (view == current_view(browser))
         gtk_window_set_title(GTK_WINDOW(browser->window),
                              title && *title ? title : "Search");
@@ -594,6 +607,97 @@ static void show_bookmarks(GtkButton *button, Browser *browser) {
 static void show_history(GtkButton *button, Browser *browser) {
     (void)button;
     show_saved_items(browser, "history", "History");
+}
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *entry;
+    WebKitWebView *view;
+} TabGroupDialogContext;
+
+static void tab_group_dialog_finish(GtkButton *button, gpointer user_data) {
+    TabGroupDialogContext *context = user_data;
+    gboolean accept = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"));
+    if (accept) {
+        const char *raw = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+        char *name = g_strdup(raw ? raw : "");
+        g_strstrip(name);
+        if (*name) {
+            gsize count = 0;
+            char **old = g_key_file_get_string_list(context->browser->state,
+                "tab-groups", "names", &count, NULL);
+            gboolean exists = FALSE;
+            for (gsize i = 0; old && i < count; i++)
+                if (g_ascii_strcasecmp(old[i], name) == 0) exists = TRUE;
+            if (!exists) {
+                GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+                for (gsize i = 0; old && i < count; i++)
+                    g_ptr_array_add(names, g_strdup(old[i]));
+                g_ptr_array_add(names, g_strdup(name));
+                g_key_file_set_string_list(context->browser->state, "tab-groups",
+                    "names", (const gchar * const *)names->pdata, names->len);
+                g_ptr_array_unref(names);
+            }
+            g_strfreev(old);
+            g_object_set_data_full(G_OBJECT(context->view), "tab-group",
+                                   g_strdup(name), g_free);
+        } else {
+            g_object_set_data_full(G_OBJECT(context->view), "tab-group", NULL, NULL);
+        }
+        update_title(context->view, NULL, context->browser);
+        save_session(context->browser);
+        gtk_label_set_text(GTK_LABEL(context->browser->status),
+            *name ? "Tab group updated" : "Tab removed from group");
+        g_free(name);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context);
+}
+
+static void show_tab_group_dialog(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (!view || view_is_private(view)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            "Private tabs cannot be saved in tab groups");
+        return;
+    }
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Tab group");
+    gtk_window_set_default_size(GTK_WINDOW(window), 360, 140);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 16);
+    gtk_widget_set_margin_end(root, 16);
+    gtk_widget_set_margin_top(root, 16);
+    gtk_widget_set_margin_bottom(root, 16);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    gtk_box_append(GTK_BOX(root), gtk_label_new(
+        "Enter a group name. Leave it empty to ungroup this tab."));
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "e.g. Work, Research, Personal");
+    const char *current = g_object_get_data(G_OBJECT(view), "tab-group");
+    if (current) gtk_editable_set_text(GTK_EDITABLE(entry), current);
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *apply = gtk_button_new_with_label("Apply");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), apply);
+    gtk_box_append(GTK_BOX(root), actions);
+    TabGroupDialogContext *context = g_new0(TabGroupDialogContext, 1);
+    context->browser = browser;
+    context->window = window;
+    context->entry = entry;
+    context->view = view;
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(apply), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(tab_group_dialog_finish), context);
+    g_signal_connect(apply, "clicked", G_CALLBACK(tab_group_dialog_finish), context);
+    gtk_window_present(GTK_WINDOW(window));
 }
 
 static void show_password_manager(GtkButton *button, Browser *browser) {
@@ -1096,6 +1200,20 @@ static void restore_session(Browser *browser) {
     browser->restoring = TRUE;
     for (gsize i = 0; i < count; i++)
         add_tab(browser, uris[i]);
+    gsize group_count = 0;
+    char **groups = g_key_file_get_string_list(browser->state, "session", "groups",
+                                                &group_count, NULL);
+    for (gsize i = 0; groups && i < count && i < group_count; i++) {
+        if (groups[i] && *groups[i]) {
+            GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), (int)i);
+            if (page) {
+                g_object_set_data_full(G_OBJECT(page), "tab-group",
+                                       g_strdup(groups[i]), g_free);
+                update_title(WEBKIT_WEB_VIEW(page), NULL, browser);
+            }
+        }
+    }
+    g_strfreev(groups);
     gsize pinned_count = 0;
     char **pinned = g_key_file_get_string_list(browser->state, "session", "pinned",
                                                 &pinned_count, NULL);
@@ -1767,6 +1885,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *reload = gtk_button_new_from_icon_name("view-refresh-symbolic");
     GtkWidget *add = gtk_button_new_from_icon_name("tab-new-symbolic");
     GtkWidget *bookmark = gtk_button_new_from_icon_name("starred-symbolic");
+    GtkWidget *tab_group = gtk_button_new_from_icon_name("view-grid-symbolic");
     GtkWidget *bookmarks = gtk_button_new_from_icon_name("user-bookmarks-symbolic");
     GtkWidget *history = gtk_button_new_from_icon_name("document-open-recent-symbolic");
     GtkWidget *downloads = gtk_button_new_from_icon_name("folder-download-symbolic");
@@ -1778,6 +1897,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
+    gtk_widget_set_tooltip_text(tab_group, "Assign current tab to a group");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
     gtk_widget_set_tooltip_text(history, "Show history");
     gtk_widget_set_tooltip_text(downloads, "Downloads");
@@ -1797,6 +1917,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_entry_set_placeholder_text(GTK_ENTRY(browser->address), "Search or enter address");
     gtk_box_append(GTK_BOX(header), browser->address);
     gtk_box_append(GTK_BOX(header), bookmark);
+    gtk_box_append(GTK_BOX(header), tab_group);
     gtk_box_append(GTK_BOX(header), bookmarks);
     gtk_box_append(GTK_BOX(header), history);
     gtk_box_append(GTK_BOX(header), downloads);
@@ -1827,6 +1948,8 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(reload, "clicked", G_CALLBACK(reload_page), browser);
     g_signal_connect(add, "clicked", G_CALLBACK(new_tab), browser);
     g_signal_connect(bookmark, "clicked", G_CALLBACK(add_bookmark), browser);
+    g_signal_connect(tab_group, "clicked",
+                     G_CALLBACK(show_tab_group_dialog), browser);
     g_signal_connect(bookmarks, "clicked", G_CALLBACK(show_bookmarks), browser);
     g_signal_connect(history, "clicked", G_CALLBACK(show_history), browser);
     g_signal_connect(downloads, "clicked", G_CALLBACK(show_downloads), browser);
