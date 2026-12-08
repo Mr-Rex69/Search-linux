@@ -665,7 +665,7 @@ static void request_pip(GtkButton *button, Browser *browser) {
     const char *script =
         "(()=>{const v=document.pictureInPictureElement||document.querySelector('video');"
         "if(!v||!v.requestPictureInPicture)return false;"
-        "return v.requestPictureInPicture().then(()=>true).catch(()=>false);})()";
+        "v.requestPictureInPicture().catch(()=>{});return true;})()";
     webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
                                         pip_finished, browser);
 }
