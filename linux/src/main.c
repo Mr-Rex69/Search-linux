@@ -757,8 +757,12 @@ static void download_item_update(DownloadItem *item) {
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(item->progress),
                                       CLAMP(fraction, 0.0, 1.0));
         if (!item->finished && !item->failed)
-            gtk_progress_bar_set_text(GTK_PROGRESS_BAR(item->progress),
-                g_strdup_printf("%.0f%%", fraction * 100.0));
+            {
+                char *progress_text = g_strdup_printf("%.0f%%", fraction * 100.0);
+                gtk_progress_bar_set_text(GTK_PROGRESS_BAR(item->progress),
+                                          progress_text);
+                g_free(progress_text);
+            }
     }
     if (item->cancel_button)
         gtk_widget_set_sensitive(item->cancel_button,
@@ -853,6 +857,13 @@ static GtkWidget *download_item_row_new(DownloadItem *item) {
     g_signal_connect(item->open_button, "clicked",
                      G_CALLBACK(open_download), item);
     item->row = row;
+    g_object_add_weak_pointer(G_OBJECT(row), (gpointer *)&item->row);
+    g_object_add_weak_pointer(G_OBJECT(item->status), (gpointer *)&item->status);
+    g_object_add_weak_pointer(G_OBJECT(item->progress), (gpointer *)&item->progress);
+    g_object_add_weak_pointer(G_OBJECT(item->cancel_button),
+                              (gpointer *)&item->cancel_button);
+    g_object_add_weak_pointer(G_OBJECT(item->open_button),
+                              (gpointer *)&item->open_button);
     download_item_update(item);
     return row;
 }
@@ -934,7 +945,9 @@ static void download_started(WebKitNetworkSession *session, WebKitDownload *down
         ? webkit_uri_response_get_suggested_filename(response) : NULL;
     char *fallback = download_uri ? g_path_get_basename(download_uri)
                                   : g_strdup("download");
-    char *filename = g_strdup(suggested && *suggested ? suggested : fallback);
+    char *raw_filename = g_strdup(suggested && *suggested ? suggested : fallback);
+    char *filename = g_path_get_basename(raw_filename);
+    g_free(raw_filename);
     g_free(fallback);
     if (!*filename || g_str_equal(filename, ".") || g_str_equal(filename, "/")) {
         g_free(filename);
