@@ -1659,6 +1659,15 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
     save_session(browser);
 }
 
+static void go_home(GtkButton *button, Browser *browser) {
+    (void)button;
+    if (browser->homepage && *browser->homepage)
+        navigate(browser, browser->homepage);
+    else
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Set a homepage in Browser settings first");
+}
+
 static void new_tab(GtkButton *button, Browser *browser) {
     (void)button;
     add_tab(browser, "about:blank");
@@ -2582,6 +2591,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
                      G_CALLBACK(find_close_clicked), browser);
 
     GtkWidget *back = gtk_button_new_from_icon_name("go-previous-symbolic");
+    GtkWidget *home = gtk_button_new_from_icon_name("go-home-symbolic");
     GtkWidget *forward = gtk_button_new_from_icon_name("go-next-symbolic");
     GtkWidget *reload = gtk_button_new_from_icon_name("view-refresh-symbolic");
     GtkWidget *add = gtk_button_new_from_icon_name("tab-new-symbolic");
@@ -2599,6 +2609,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
     GtkWidget *settings = gtk_button_new_from_icon_name("emblem-system-symbolic");
+    gtk_widget_set_tooltip_text(home, "Open homepage");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(tab_group, "Assign current tab to a group");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
@@ -2616,6 +2627,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
+    gtk_box_append(GTK_BOX(header), home);
 
     browser->address = gtk_entry_new();
     gtk_widget_set_hexpand(browser->address, TRUE);
@@ -2653,6 +2665,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(back, "clicked", G_CALLBACK(go_back), browser);
     g_signal_connect(forward, "clicked", G_CALLBACK(go_forward), browser);
     g_signal_connect(reload, "clicked", G_CALLBACK(reload_page), browser);
+    g_signal_connect(home, "clicked", G_CALLBACK(go_home), browser);
     g_signal_connect(add, "clicked", G_CALLBACK(new_tab), browser);
     g_signal_connect(bookmark, "clicked", G_CALLBACK(add_bookmark), browser);
     g_signal_connect(tab_group, "clicked",
