@@ -144,6 +144,8 @@ static void reload_page(GtkButton *button, Browser *browser) {
     if (view) webkit_web_view_reload(view);
 }
 
+static void add_tab(Browser *browser, const char *uri);
+
 static void close_tab(GtkButton *button, gpointer user_data) {
     (void)button;
     WebKitWebView *view = WEBKIT_WEB_VIEW(user_data);
