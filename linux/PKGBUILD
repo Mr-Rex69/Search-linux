@@ -6,12 +6,12 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/Mr-Rex69/Search-linux'
 license=('MIT')
 depends=('gtk4' 'webkitgtk-6.0')
-makedepends=('meson' 'ninja' 'pkgconf')
-source=()
-sha256sums=()
+makedepends=('git' 'meson' 'ninja' 'pkgconf')
+source=("search-linux::git+https://github.com/Mr-Rex69/Search-linux.git#branch=linux/arch-hyprland-port")
+sha256sums=('SKIP')
 
 build() {
-  arch-meson "$srcdir/build" "$srcdir/../linux"
+  meson setup "$srcdir/build" "$srcdir/search-linux/linux"
   meson compile -C "$srcdir/build"
 }
 
