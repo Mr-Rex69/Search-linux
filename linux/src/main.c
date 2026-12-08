@@ -2476,7 +2476,6 @@ static void browser_settings_save(GtkButton *button, gpointer user_data) {
     gtk_label_set_text(GTK_LABEL(browser->status), "Browser settings saved");
     GtkWindow *window = g_object_get_data(G_OBJECT(button), "settings-window");
     if (window) gtk_window_destroy(window);
-    g_free(data);
 }
 
 static void show_browser_settings(GtkButton *button, Browser *browser) {
@@ -2528,6 +2527,7 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     GtkWidget *save = gtk_button_new_with_label("Save settings");
     gpointer *data = g_new0(gpointer, 4);
     data[0] = browser; data[1] = engine; data[2] = homepage; data[3] = new_tabs;
+    g_object_set_data_full(G_OBJECT(window), "settings-data", data, g_free);
     g_object_set_data(G_OBJECT(save), "settings-window", window);
     g_signal_connect(save, "clicked", G_CALLBACK(browser_settings_save), data);
     gtk_box_append(GTK_BOX(root), save);
