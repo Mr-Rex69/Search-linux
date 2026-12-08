@@ -14,6 +14,11 @@ typedef struct {
     char *state_path;
     GKeyFile *state;
     gboolean restoring;
+    WebKitUserContentFilterStore *filter_store;
+    WebKitUserContentFilter *content_filter;
+    GtkWidget *split_paned;
+    GtkWidget *split_view;
+    gboolean split_enabled;
 } Browser;
 
 static char *normalise_address(const char *input) {
@@ -47,6 +52,7 @@ static WebKitWebView *current_view(Browser *browser) {
 }
 
 static void navigate(Browser *browser, const char *text);
+static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
 
 static void save_session(Browser *browser) {
     if (!browser->state || !browser->tabs || browser->restoring) return;
@@ -62,6 +68,15 @@ static void save_session(Browser *browser) {
                                (const gchar * const *)uris->pdata, count);
     g_key_file_set_integer(browser->state, "session", "active",
                            gtk_notebook_get_current_page(GTK_NOTEBOOK(browser->tabs)));
+    GPtrArray *pinned = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), (int)i);
+        g_ptr_array_add(pinned, g_strdup(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned")) ? "true" : "false"));
+    }
+    g_ptr_array_add(pinned, NULL);
+    g_key_file_set_string_list(browser->state, "session", "pinned",
+                               (const gchar * const *)pinned->pdata, count);
+    g_ptr_array_unref(pinned);
     gsize length = 0;
     char *data = g_key_file_to_data(browser->state, &length, NULL);
     if (data) {
@@ -403,6 +418,42 @@ static void reload_page(GtkButton *button, Browser *browser) {
 
 static void add_tab(Browser *browser, const char *uri);
 
+static guint pinned_tab_count(Browser *browser) {
+    guint count = 0;
+    int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < pages; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned"))) count++;
+    }
+    return count;
+}
+
+static void set_tab_pinned(WebKitWebView *view, gboolean pinned) {
+    Browser *browser = g_object_get_data(G_OBJECT(view), "browser");
+    if (!browser) return;
+    g_object_set_data(G_OBJECT(view), "pinned", GINT_TO_POINTER(pinned));
+    GtkWidget *button = g_object_get_data(G_OBJECT(view), "pin-button");
+    if (button) {
+        gtk_button_set_icon_name(GTK_BUTTON(button),
+                                 pinned ? "view-pin-symbolic" : "pin-symbolic");
+        gtk_widget_set_tooltip_text(button, pinned ? "Unpin tab" : "Pin tab");
+    }
+    int page = gtk_notebook_page_num(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view));
+    if (page >= 0) {
+        guint pinned_count = pinned_tab_count(browser);
+        int target = pinned ? (int)pinned_count - 1 : (int)pinned_count;
+        gtk_notebook_reorder_child(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view), target);
+    }
+    save_session(browser);
+}
+
+static void toggle_pin_tab(GtkButton *button, gpointer user_data) {
+    (void)button;
+    WebKitWebView *view = WEBKIT_WEB_VIEW(user_data);
+    gboolean pinned = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "pinned"));
+    set_tab_pinned(view, !pinned);
+}
+
 static void close_tab(GtkButton *button, gpointer user_data) {
     (void)button;
     WebKitWebView *view = WEBKIT_WEB_VIEW(user_data);
@@ -422,6 +473,8 @@ static void add_tab(Browser *browser, const char *uri) {
     install_privacy_tools(manager);
     g_object_set_data_full(G_OBJECT(view), "content-manager",
                            g_object_ref(manager), g_object_unref);
+    if (browser->content_filter)
+        webkit_user_content_manager_add_filter(manager, browser->content_filter);
     g_object_unref(manager);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
@@ -431,11 +484,16 @@ static void add_tab(Browser *browser, const char *uri) {
     GtkWidget *title = gtk_label_new("Loading…");
     gtk_widget_set_size_request(title, 90, -1);
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+    GtkWidget *pin = gtk_button_new_from_icon_name("pin-symbolic");
+    gtk_widget_add_css_class(pin, "flat");
+    gtk_widget_set_focusable(pin, FALSE);
+    gtk_widget_set_tooltip_text(pin, "Pin tab");
     GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic");
     gtk_widget_add_css_class(close, "flat");
     gtk_widget_set_focusable(close, FALSE);
     gtk_widget_set_tooltip_text(close, "Close tab");
     gtk_box_append(GTK_BOX(tab_box), title);
+    gtk_box_append(GTK_BOX(tab_box), pin);
     gtk_box_append(GTK_BOX(tab_box), close);
 
     int page = gtk_notebook_append_page(GTK_NOTEBOOK(browser->tabs),
@@ -444,8 +502,10 @@ static void add_tab(Browser *browser, const char *uri) {
                                      GTK_WIDGET(view), TRUE);
     gtk_notebook_set_current_page(GTK_NOTEBOOK(browser->tabs), page);
     g_object_set_data(G_OBJECT(view), "tab-title", title);
+    g_object_set_data(G_OBJECT(view), "pin-button", pin);
 
     g_signal_connect(close, "clicked", G_CALLBACK(close_tab), view);
+    g_signal_connect(pin, "clicked", G_CALLBACK(toggle_pin_tab), view);
     g_signal_connect(view, "notify::uri", G_CALLBACK(update_address), browser);
     g_signal_connect(view, "notify::title", G_CALLBACK(update_title), browser);
     webkit_web_view_load_uri(view, uri ? uri : "about:blank");
@@ -521,11 +581,86 @@ static void restore_session(Browser *browser) {
     browser->restoring = TRUE;
     for (gsize i = 0; i < count; i++)
         add_tab(browser, uris[i]);
+    gsize pinned_count = 0;
+    char **pinned = g_key_file_get_string_list(browser->state, "session", "pinned",
+                                                &pinned_count, NULL);
+    for (gsize i = count; i > 0; i--) {
+        gsize index = i - 1;
+        if (pinned && index < pinned_count && g_strcmp0(pinned[index], "true") == 0) {
+            GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), (int)index);
+            if (page) set_tab_pinned(WEBKIT_WEB_VIEW(page), TRUE);
+        }
+    }
+    g_strfreev(pinned);
     browser->restoring = FALSE;
     int active = g_key_file_get_integer(browser->state, "session", "active", NULL);
     if (active >= 0 && active < (int)count)
         gtk_notebook_set_current_page(GTK_NOTEBOOK(browser->tabs), active);
     g_strfreev(uris);
+}
+
+static void split_toggle(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *root = gtk_widget_get_parent(browser->tabs);
+    if (!browser->split_enabled) {
+        if (!root) return;
+        browser->split_paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_widget_set_vexpand(browser->split_paned, TRUE);
+        gtk_paned_set_wide_handle(GTK_PANED(browser->split_paned), TRUE);
+        g_object_ref(browser->tabs);
+        gtk_box_remove(GTK_BOX(root), browser->tabs);
+        gtk_paned_set_start_child(GTK_PANED(browser->split_paned), browser->tabs);
+        browser->split_view = webkit_web_view_new();
+        WebKitUserContentManager *manager =
+            webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
+        install_privacy_tools(manager);
+        if (browser->content_filter)
+            webkit_user_content_manager_add_filter(manager, browser->content_filter);
+        gtk_widget_set_hexpand(browser->split_view, TRUE);
+        gtk_widget_set_vexpand(browser->split_view, TRUE);
+        gtk_paned_set_end_child(GTK_PANED(browser->split_paned), browser->split_view);
+        gtk_paned_set_resize_start_child(GTK_PANED(browser->split_paned), TRUE);
+        gtk_paned_set_resize_end_child(GTK_PANED(browser->split_paned), TRUE);
+        gtk_box_append(GTK_BOX(root), browser->split_paned);
+        WebKitWebView *active = current_view(browser);
+        const char *uri = active ? webkit_web_view_get_uri(active) : "about:blank";
+        if (uri) webkit_web_view_load_uri(WEBKIT_WEB_VIEW(browser->split_view), uri);
+        browser->split_enabled = TRUE;
+    } else {
+        GtkWidget *paned_parent = gtk_widget_get_parent(browser->split_paned);
+        if (paned_parent) gtk_box_remove(GTK_BOX(paned_parent), browser->split_paned);
+        gtk_paned_set_start_child(GTK_PANED(browser->split_paned), NULL);
+        gtk_paned_set_end_child(GTK_PANED(browser->split_paned), NULL);
+        gtk_box_append(GTK_BOX(root), browser->tabs);
+        browser->split_view = NULL;
+        browser->split_paned = NULL;
+        browser->split_enabled = FALSE;
+    }
+}
+
+static void pip_finished(GObject *object, GAsyncResult *result, gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    gboolean ok = value && jsc_value_to_boolean(value);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+        ok ? "Picture-in-picture requested" :
+        (error ? error->message : "Picture-in-picture is unavailable for this video"));
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+}
+
+static void request_pip(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    const char *script =
+        "(()=>{const v=document.pictureInPictureElement||document.querySelector('video');"
+        "if(!v||!v.requestPictureInPicture)return false;"
+        "return v.requestPictureInPicture().then(()=>true).catch(()=>false);})()";
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
+                                        pip_finished, browser);
 }
 
 static void activate(GtkApplication *app, gpointer user_data) {
@@ -559,12 +694,16 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *downloads = gtk_button_new_from_icon_name("folder-download-symbolic");
     GtkWidget *reader = gtk_button_new_from_icon_name("view-readermode-symbolic");
     GtkWidget *hide_element = gtk_button_new_from_icon_name("view-reveal-symbolic");
+    GtkWidget *split = gtk_button_new_from_icon_name("view-dual-symbolic");
+    GtkWidget *pip = gtk_button_new_from_icon_name("media-playback-start-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
     gtk_widget_set_tooltip_text(history, "Show history");
     gtk_widget_set_tooltip_text(downloads, "Downloads");
     gtk_widget_set_tooltip_text(reader, "Reader mode");
     gtk_widget_set_tooltip_text(hide_element, "Hide an element");
+    gtk_widget_set_tooltip_text(split, "Toggle split view");
+    gtk_widget_set_tooltip_text(pip, "Picture-in-picture");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -579,6 +718,8 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), downloads);
     gtk_box_append(GTK_BOX(header), reader);
     gtk_box_append(GTK_BOX(header), hide_element);
+    gtk_box_append(GTK_BOX(header), split);
+    gtk_box_append(GTK_BOX(header), pip);
     gtk_box_append(GTK_BOX(header), add);
 
     browser->tabs = gtk_notebook_new();
@@ -604,6 +745,8 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(downloads, "clicked", G_CALLBACK(show_downloads), browser);
     g_signal_connect(reader, "clicked", G_CALLBACK(open_reader), browser);
     g_signal_connect(hide_element, "clicked", G_CALLBACK(show_element_hider), browser);
+    g_signal_connect(split, "clicked", G_CALLBACK(split_toggle), browser);
+    g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 
