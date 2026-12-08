@@ -13,13 +13,14 @@ project(
 gtk = dependency('gtk4', version: '>=4.12')
 webkit = dependency('webkitgtk-6.0', version: '>=2.42')
 secret = dependency('libsecret-1', version: '>=0.20')
+soup = dependency('libsoup-3.0', version: '>=3.0')
 
 executable(
   'search-linux',
   'src/main.c',
   'src/passwords.c',
   'src/filters.c',
-  dependencies: [gtk, webkit, secret],
+  dependencies: [gtk, webkit, secret, soup],
   install: true,
   install_dir: get_option('bindir'),
 )
