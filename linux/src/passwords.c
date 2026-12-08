@@ -4,13 +4,12 @@
 #include <string.h>
 
 static const SecretSchema browser_password_schema = {
-    "com.mrrex.SearchLinux.Password",
-    SECRET_SCHEMA_NONE,
-    {
-        { "origin", SECRET_SCHEMA_ATTRIBUTE_STRING },
-        { "username", SECRET_SCHEMA_ATTRIBUTE_STRING }
-    },
-    0
+    .name = "com.mrrex.SearchLinux.Password",
+    .flags = SECRET_SCHEMA_NONE,
+    .attributes = {
+        [0] = { "origin", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        [1] = { "username", SECRET_SCHEMA_ATTRIBUTE_STRING }
+    }
 };
 
 typedef struct {
