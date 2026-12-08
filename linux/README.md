@@ -6,7 +6,7 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Current status
 
-**Early foundation / not feature complete.** The first milestone is a native, buildable browser shell with tabs, navigation, address/search, and WebKitGTK rendering. More advanced browser features will be added in subsequent milestones.
+**Early foundation / not feature complete.** The native browser shell now includes WebKitGTK rendering, address/search, back/forward/reload, closable tabs, tab titles, keyboard shortcuts, and local session restoration. Bookmark/history interfaces and advanced browser features remain in progress.
 
 ## Dependencies (Arch Linux / CachyOS)
 
