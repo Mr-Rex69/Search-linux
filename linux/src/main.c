@@ -1,6 +1,7 @@
 #include <gtk/gtk.h>
 #include <string.h>
 #include <webkit/webkit.h>
+#include "passwords.h"
 
 #define APP_ID "com.mrrex.SearchLinux"
 #define SEARCH_URL "https://duckduckgo.com/?q="
@@ -346,6 +347,13 @@ static void show_bookmarks(GtkButton *button, Browser *browser) {
 static void show_history(GtkButton *button, Browser *browser) {
     (void)button;
     show_saved_items(browser, "history", "History");
+}
+
+static void show_password_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    const char *uri = view ? webkit_web_view_get_uri(view) : NULL;
+    passwords_show(GTK_WINDOW(browser->window), uri);
 }
 
 
@@ -882,6 +890,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *hide_element = gtk_button_new_from_icon_name("view-reveal-symbolic");
     GtkWidget *split = gtk_button_new_from_icon_name("view-dual-symbolic");
     GtkWidget *pip = gtk_button_new_from_icon_name("media-playback-start-symbolic");
+    GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
     gtk_widget_set_tooltip_text(history, "Show history");
@@ -890,6 +899,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_tooltip_text(hide_element, "Hide an element");
     gtk_widget_set_tooltip_text(split, "Toggle split view");
     gtk_widget_set_tooltip_text(pip, "Picture-in-picture");
+    gtk_widget_set_tooltip_text(passwords, "Password manager (system keyring)");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -906,6 +916,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), hide_element);
     gtk_box_append(GTK_BOX(header), split);
     gtk_box_append(GTK_BOX(header), pip);
+    gtk_box_append(GTK_BOX(header), passwords);
     gtk_box_append(GTK_BOX(header), add);
 
     browser->tabs = gtk_notebook_new();
@@ -933,6 +944,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(hide_element, "clicked", G_CALLBACK(show_element_hider), browser);
     g_signal_connect(split, "clicked", G_CALLBACK(split_toggle), browser);
     g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
+    g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 

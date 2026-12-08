@@ -6,12 +6,12 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Current status
 
-**Early foundation / not feature complete. Estimated feature coverage: 17%.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, keyboard shortcuts, local session restoration, and persistent bookmarks/history with search, individual removal, and clear-all controls. It also has an early built-in WebKit content filter, cosmetic hiding, a per-tab CSS selector hider, a downloads window, and a text-focused reader window. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
+**Early foundation / not feature complete. Estimated feature coverage: 19%.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, keyboard shortcuts, local session restoration, and persistent bookmarks/history with search, individual removal, and clear-all controls. It also has an early built-in WebKit content filter, cosmetic hiding, a per-tab CSS selector hider, a downloads window, and a text-focused reader window. A manual password manager stores, retrieves and deletes credentials through the Linux Secret Service keyring; automatic form detection and autofill are not implemented. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
 
 ## Dependencies (Arch Linux / CachyOS)
 
 ```sh
-sudo pacman -S --needed base-devel meson ninja pkgconf gtk4 webkitgtk-6.0
+sudo pacman -S --needed base-devel meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret
 ```
 
 ## Build and run
@@ -47,7 +47,7 @@ File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG 
 2. Persistent tabs, pinned tabs, session restore, bookmarks and history (search, per-entry removal and clear-all management are implemented).
 3. Built-in WebKit content-extension filters are being compiled and applied. ABP/uBlock filter syntax, remote list subscriptions, filter management UI, and persistent per-site element hiding remain future work.
 4. Basic reader view and downloads window, split view, and pinned tabs are implemented. PiP depends on WebKitGTK and site support and still needs runtime validation.
-5. Secret Service password storage and import/export.
+5. Secret Service password storage is implemented for manual save/retrieve/delete. Automatic form detection, autofill and password import/export remain future work.
 6. Extension support investigation against WebKitGTK's supported extension APIs.
 7. Arch packaging, Flatpak packaging, accessibility and automated tests.
 

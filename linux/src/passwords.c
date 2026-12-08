@@ -1,0 +1,265 @@
+#include "passwords.h"
+
+#include <libsecret/secret.h>
+#include <string.h>
+
+static const SecretSchema browser_password_schema = {
+    "com.mrrex.SearchLinux.Password",
+    SECRET_SCHEMA_NONE,
+    {
+        { "origin", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        { "username", SECRET_SCHEMA_ATTRIBUTE_STRING }
+    }
+};
+
+typedef struct {
+    GtkWidget *status;
+    GtkWidget *password;
+} PasswordOperation;
+
+typedef struct {
+    GtkWidget *window;
+    GtkWidget *origin;
+    GtkWidget *username;
+    GtkWidget *password;
+    GtkWidget *status;
+} PasswordDialog;
+
+static PasswordOperation *operation_new(PasswordDialog *dialog) {
+    PasswordOperation *operation = g_new0(PasswordOperation, 1);
+    operation->status = g_object_ref(dialog->status);
+    operation->password = g_object_ref(dialog->password);
+    return operation;
+}
+
+static void operation_free(PasswordOperation *operation) {
+    if (!operation) return;
+    g_object_unref(operation->status);
+    g_object_unref(operation->password);
+    g_free(operation);
+}
+
+static void operation_status(PasswordOperation *operation, const char *message) {
+    gtk_label_set_text(GTK_LABEL(operation->status), message);
+}
+
+static char *normalise_origin(const char *input, GError **error) {
+    char *value = g_strdup(input ? input : "");
+    g_strstrip(value);
+    if (!*value) {
+        g_set_error_literal(error, G_URI_ERROR, G_URI_ERROR_FAILED,
+                            "Enter a website address first.");
+        g_free(value);
+        return NULL;
+    }
+    if (!strstr(value, "://")) {
+        char *with_scheme = g_strconcat("https://", value, NULL);
+        g_free(value);
+        value = with_scheme;
+    }
+    GUri *uri = g_uri_parse(value, G_URI_FLAGS_NONE, error);
+    g_free(value);
+    if (!uri) return NULL;
+    const char *scheme = g_uri_get_scheme(uri);
+    const char *host = g_uri_get_host(uri);
+    if (!scheme || !host ||
+        (g_ascii_strcasecmp(scheme, "https") != 0 &&
+         g_ascii_strcasecmp(scheme, "http") != 0)) {
+        g_set_error_literal(error, G_URI_ERROR, G_URI_ERROR_BAD_SCHEME,
+                            "Only HTTP and HTTPS website addresses are supported.");
+        g_uri_unref(uri);
+        return NULL;
+    }
+    int port = g_uri_get_port(uri);
+    char *origin = port < 0
+        ? g_strdup_printf("%s://%s", scheme, host)
+        : g_strdup_printf("%s://%s:%d", scheme, host, port);
+    g_uri_unref(uri);
+    return origin;
+}
+
+static gboolean read_fields(PasswordDialog *dialog, char **origin,
+                            char **username, gboolean require_password) {
+    GError *error = NULL;
+    *origin = normalise_origin(
+        gtk_editable_get_text(GTK_EDITABLE(dialog->origin)), &error);
+    if (!*origin) {
+        gtk_label_set_text(GTK_LABEL(dialog->status),
+                           error ? error->message : "Invalid website address.");
+        g_clear_error(&error);
+        return FALSE;
+    }
+    *username = g_strdup(gtk_editable_get_text(GTK_EDITABLE(dialog->username)));
+    g_strstrip(*username);
+    if (!**username) {
+        gtk_label_set_text(GTK_LABEL(dialog->status), "Enter a username.");
+        g_free(*origin);
+        g_free(*username);
+        *origin = NULL;
+        *username = NULL;
+        return FALSE;
+    }
+    if (require_password &&
+        !*gtk_editable_get_text(GTK_EDITABLE(dialog->password))) {
+        gtk_label_set_text(GTK_LABEL(dialog->status), "Enter a password to save.");
+        g_free(*origin);
+        g_free(*username);
+        *origin = NULL;
+        *username = NULL;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void store_finished(GObject *source, GAsyncResult *result,
+                           gpointer user_data) {
+    (void)source;
+    PasswordOperation *operation = user_data;
+    GError *error = NULL;
+    if (secret_password_store_finish(result, &error))
+        operation_status(operation, "Login saved in your system keyring.");
+    else
+        operation_status(operation, error ? error->message :
+                         "Could not save this login.");
+    g_clear_error(&error);
+    operation_free(operation);
+}
+
+static void save_password(GtkButton *button, gpointer user_data) {
+    (void)button;
+    PasswordDialog *dialog = user_data;
+    char *origin = NULL, *username = NULL;
+    if (!read_fields(dialog, &origin, &username, TRUE)) return;
+    const char *password =
+        gtk_editable_get_text(GTK_EDITABLE(dialog->password));
+    char *label = g_strdup_printf("Search Linux — %s (%s)", origin, username);
+    PasswordOperation *operation = operation_new(dialog);
+    operation_status(operation, "Saving to the system keyring…");
+    secret_password_store(&browser_password_schema, SECRET_COLLECTION_DEFAULT,
+        label, password, NULL, store_finished, operation,
+        "origin", origin, "username", username, NULL);
+    g_free(label);
+    g_free(origin);
+    g_free(username);
+}
+
+static void lookup_finished(GObject *source, GAsyncResult *result,
+                            gpointer user_data) {
+    (void)source;
+    PasswordOperation *operation = user_data;
+    GError *error = NULL;
+    char *password = secret_password_lookup_finish(result, &error);
+    if (password) {
+        gtk_editable_set_text(GTK_EDITABLE(operation->password), password);
+        operation_status(operation, "Login retrieved from your system keyring.");
+        secret_password_free(password);
+    } else {
+        operation_status(operation, error ? error->message :
+                         "No saved login matched this website and username.");
+    }
+    g_clear_error(&error);
+    operation_free(operation);
+}
+
+static void retrieve_password(GtkButton *button, gpointer user_data) {
+    (void)button;
+    PasswordDialog *dialog = user_data;
+    char *origin = NULL, *username = NULL;
+    if (!read_fields(dialog, &origin, &username, FALSE)) return;
+    PasswordOperation *operation = operation_new(dialog);
+    operation_status(operation, "Looking in the system keyring…");
+    secret_password_lookup(&browser_password_schema, NULL, lookup_finished,
+        operation, "origin", origin, "username", username, NULL);
+    g_free(origin);
+    g_free(username);
+}
+
+static void clear_finished(GObject *source, GAsyncResult *result,
+                           gpointer user_data) {
+    (void)source;
+    PasswordOperation *operation = user_data;
+    GError *error = NULL;
+    gboolean removed = secret_password_clear_finish(result, &error);
+    operation_status(operation, removed
+        ? "Matching login removed from your system keyring."
+        : (error ? error->message : "No matching login was removed."));
+    g_clear_error(&error);
+    operation_free(operation);
+}
+
+static void delete_password(GtkButton *button, gpointer user_data) {
+    (void)button;
+    PasswordDialog *dialog = user_data;
+    char *origin = NULL, *username = NULL;
+    if (!read_fields(dialog, &origin, &username, FALSE)) return;
+    PasswordOperation *operation = operation_new(dialog);
+    operation_status(operation, "Removing from the system keyring…");
+    secret_password_clear(&browser_password_schema, NULL, clear_finished,
+        operation, "origin", origin, "username", username, NULL);
+    g_free(origin);
+    g_free(username);
+}
+
+static void password_dialog_free(gpointer data) {
+    g_free(data);
+}
+
+void passwords_show(GtkWindow *parent, const char *initial_uri) {
+    PasswordDialog *dialog = g_new0(PasswordDialog, 1);
+    dialog->window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog->window), "Password manager");
+    gtk_window_set_default_size(GTK_WINDOW(dialog->window), 520, 300);
+    if (parent)
+        gtk_window_set_transient_for(GTK_WINDOW(dialog->window), parent);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 16);
+    gtk_widget_set_margin_end(root, 16);
+    gtk_widget_set_margin_top(root, 16);
+    gtk_widget_set_margin_bottom(root, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog->window), root);
+
+    GtkWidget *explanation = gtk_label_new(
+        "Save and retrieve logins manually using your desktop's Secret Service keyring. "
+        "Credentials are not written to browser session files and are not auto-filled.");
+    gtk_label_set_wrap(GTK_LABEL(explanation), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(explanation), 0.0f);
+    gtk_box_append(GTK_BOX(root), explanation);
+
+    dialog->origin = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(dialog->origin), "Website (https://example.com)");
+    gtk_editable_set_text(GTK_EDITABLE(dialog->origin), initial_uri ? initial_uri : "");
+    gtk_box_append(GTK_BOX(root), dialog->origin);
+
+    dialog->username = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(dialog->username), "Username");
+    gtk_box_append(GTK_BOX(root), dialog->username);
+
+    dialog->password = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(dialog->password), FALSE);
+    gtk_entry_set_input_purpose(GTK_ENTRY(dialog->password), GTK_INPUT_PURPOSE_PASSWORD);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(dialog->password), "Password");
+    gtk_box_append(GTK_BOX(root), dialog->password);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *save = gtk_button_new_with_label("Save / Update");
+    GtkWidget *retrieve = gtk_button_new_with_label("Retrieve");
+    GtkWidget *remove = gtk_button_new_with_label("Delete");
+    gtk_box_append(GTK_BOX(actions), save);
+    gtk_box_append(GTK_BOX(actions), retrieve);
+    gtk_box_append(GTK_BOX(actions), remove);
+    gtk_box_append(GTK_BOX(root), actions);
+
+    dialog->status = gtk_label_new(
+        "Requires a Secret Service provider such as GNOME Keyring or KWallet.");
+    gtk_label_set_wrap(GTK_LABEL(dialog->status), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(dialog->status), 0.0f);
+    gtk_box_append(GTK_BOX(root), dialog->status);
+
+    g_signal_connect(save, "clicked", G_CALLBACK(save_password), dialog);
+    g_signal_connect(retrieve, "clicked", G_CALLBACK(retrieve_password), dialog);
+    g_signal_connect(remove, "clicked", G_CALLBACK(delete_password), dialog);
+    g_object_set_data_full(G_OBJECT(dialog->window), "password-dialog",
+                            dialog, password_dialog_free);
+    gtk_window_present(GTK_WINDOW(dialog->window));
+}
