@@ -45,6 +45,9 @@ typedef struct {
     GtkWidget *downloads_window;
     GtkWidget *downloads_list;
     gboolean allow_popups;
+    char *search_engine;
+    char *homepage;
+    gboolean use_homepage_new_tabs;
 } Browser;
 
 typedef struct {
@@ -62,7 +65,7 @@ typedef struct {
     GtkWidget *open_button;
 } DownloadItem;
 
-static char *normalise_address(const char *input) {
+static char *normalise_address(Browser *browser, const char *input) {
     char *value = g_strdup(input ? input : "");
     g_strstrip(value);
     if (!*value) {
@@ -76,7 +79,13 @@ static char *normalise_address(const char *input) {
 
     if (strchr(value, ' ') || !strchr(value, '.')) {
         char *escaped = g_uri_escape_string(value, NULL, FALSE);
-        char *url = g_strconcat(SEARCH_URL, escaped, NULL);
+        const char *engine = browser->search_engine ? browser->search_engine : "DuckDuckGo";
+        const char *template = g_str_equal(engine, "Google")
+            ? "https://www.google.com/search?q="
+            : g_str_equal(engine, "Brave")
+                ? "https://search.brave.com/search?q="
+                : SEARCH_URL;
+        char *url = g_strconcat(template, escaped, NULL);
         g_free(escaped);
         g_free(value);
         return url;
@@ -1159,7 +1168,7 @@ static void install_privacy_tools(WebKitUserContentManager *manager) {
 static void navigate(Browser *browser, const char *text) {
     WebKitWebView *view = current_view(browser);
     if (!view) return;
-    char *uri = normalise_address(text);
+    char *uri = normalise_address(browser, text);
     webkit_web_view_load_uri(view, uri);
     g_free(uri);
 }
@@ -1235,7 +1244,8 @@ static void close_tab(GtkButton *button, gpointer user_data) {
     int page = gtk_notebook_page_num(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view));
     if (page >= 0) gtk_notebook_remove_page(GTK_NOTEBOOK(browser->tabs), page);
     if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs)) == 0)
-        add_tab(browser, "about:blank");
+        add_tab(browser, browser->use_homepage_new_tabs && browser->homepage && *browser->homepage
+        ? browser->homepage : "about:blank");
     save_session(browser);
 }
 
@@ -2440,6 +2450,90 @@ static void initialize_filter_engine(Browser *browser) {
     load_imported_filter_lists(browser);
 }
 
+static void browser_settings_save(GtkButton *button, gpointer user_data) {
+    (void)button;
+    gpointer *data = user_data;
+    Browser *browser = data[0];
+    GtkWidget *engine = data[1];
+    GtkWidget *homepage = data[2];
+    GtkWidget *new_tabs = data[3];
+    const char *engines[] = {"DuckDuckGo", "Google", "Brave"};
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(engine));
+    g_free(browser->search_engine);
+    browser->search_engine = g_strdup(engines[selected < 3 ? selected : 0]);
+    g_free(browser->homepage);
+    browser->homepage = g_strdup(gtk_editable_get_text(GTK_EDITABLE(homepage)));
+    g_strstrip(browser->homepage);
+    browser->use_homepage_new_tabs =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(new_tabs));
+    g_key_file_set_string(browser->state, "settings", "search-engine",
+                          browser->search_engine);
+    g_key_file_set_string(browser->state, "settings", "homepage",
+                          browser->homepage);
+    g_key_file_set_boolean(browser->state, "settings", "homepage-new-tabs",
+                           browser->use_homepage_new_tabs);
+    save_session(browser);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Browser settings saved");
+    GtkWindow *window = g_object_get_data(G_OBJECT(button), "settings-window");
+    if (window) gtk_window_destroy(window);
+    g_free(data);
+}
+
+static void show_browser_settings(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Browser settings");
+    gtk_window_set_default_size(GTK_WINDOW(window), 520, 340);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_start(root, 18);
+    gtk_widget_set_margin_end(root, 18);
+    gtk_widget_set_margin_top(root, 18);
+    gtk_widget_set_margin_bottom(root, 18);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    GtkWidget *engine_label = gtk_label_new("Default search engine");
+    gtk_label_set_xalign(GTK_LABEL(engine_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), engine_label);
+    const char *engines[] = {"DuckDuckGo", "Google", "Brave", NULL};
+    GtkStringList *engine_model = gtk_string_list_new(engines);
+    GtkWidget *engine = gtk_drop_down_new(G_LIST_MODEL(engine_model), NULL);
+    guint selected = g_str_equal(browser->search_engine, "Google") ? 1
+        : g_str_equal(browser->search_engine, "Brave") ? 2 : 0;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(engine), selected);
+    gtk_box_append(GTK_BOX(root), engine);
+
+    GtkWidget *home_label = gtk_label_new("Homepage URL");
+    gtk_label_set_xalign(GTK_LABEL(home_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), home_label);
+    GtkWidget *homepage = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(homepage), "https://example.com");
+    gtk_editable_set_text(GTK_EDITABLE(homepage),
+                          browser->homepage ? browser->homepage : "");
+    gtk_box_append(GTK_BOX(root), homepage);
+
+    GtkWidget *new_tabs = gtk_check_button_new_with_label(
+        "Open the homepage when creating a new tab");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(new_tabs),
+                                browser->use_homepage_new_tabs);
+    gtk_box_append(GTK_BOX(root), new_tabs);
+    GtkWidget *note = gtk_label_new(
+        "Search engine changes apply to searches entered in the address bar. "
+        "Leave the homepage empty to use a blank new tab.");
+    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+    gtk_widget_add_css_class(note, "dim-label");
+    gtk_box_append(GTK_BOX(root), note);
+
+    GtkWidget *save = gtk_button_new_with_label("Save settings");
+    gpointer *data = g_new0(gpointer, 4);
+    data[0] = browser; data[1] = engine; data[2] = homepage; data[3] = new_tabs;
+    g_object_set_data(G_OBJECT(save), "settings-window", window);
+    g_signal_connect(save, "clicked", G_CALLBACK(browser_settings_save), data);
+    gtk_box_append(GTK_BOX(root), save);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
 static void activate(GtkApplication *app, gpointer user_data) {
     Browser *browser = user_data;
     if (browser->window) {
@@ -2504,6 +2598,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
     GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
+    GtkWidget *settings = gtk_button_new_from_icon_name("emblem-system-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(tab_group, "Assign current tab to a group");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
@@ -2517,6 +2612,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_tooltip_text(filters, "Content filter lists");
     gtk_widget_set_tooltip_text(site_permissions, "Site permissions and pop-up controls");
     gtk_widget_set_tooltip_text(private_tab, "New private tab (Ctrl+Shift+N)");
+    gtk_widget_set_tooltip_text(settings, "Browser settings");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -2538,6 +2634,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), filters);
     gtk_box_append(GTK_BOX(header), site_permissions);
     gtk_box_append(GTK_BOX(header), private_tab);
+    gtk_box_append(GTK_BOX(header), settings);
     gtk_box_append(GTK_BOX(header), add);
 
     browser->tabs = gtk_notebook_new();
@@ -2572,6 +2669,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(site_permissions, "clicked",
                      G_CALLBACK(show_site_permissions), browser);
     g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
+    g_signal_connect(settings, "clicked", G_CALLBACK(show_browser_settings), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 
@@ -2602,6 +2700,14 @@ int main(int argc, char **argv) {
     g_key_file_load_from_file(browser.state, browser.state_path, G_KEY_FILE_KEEP_COMMENTS, NULL);
     browser.allow_popups = g_key_file_get_boolean(browser.state,
         "settings", "allow-popups", NULL);
+    browser.search_engine = g_key_file_get_string(browser.state,
+        "settings", "search-engine", NULL);
+    if (!browser.search_engine) browser.search_engine = g_strdup("DuckDuckGo");
+    browser.homepage = g_key_file_get_string(browser.state,
+        "settings", "homepage", NULL);
+    if (!browser.homepage) browser.homepage = g_strdup("");
+    browser.use_homepage_new_tabs = g_key_file_get_boolean(browser.state,
+        "settings", "homepage-new-tabs", NULL);
     g_free(data_dir);
 
     browser.app = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
@@ -2617,6 +2723,8 @@ int main(int argc, char **argv) {
     if (browser.filter_entries) g_ptr_array_unref(browser.filter_entries);
     if (browser.downloads) g_ptr_array_unref(browser.downloads);
     g_free(browser.filter_lists_path);
+    g_free(browser.search_engine);
+    g_free(browser.homepage);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
     return status;
