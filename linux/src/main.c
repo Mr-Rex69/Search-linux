@@ -2379,7 +2379,7 @@ static char **userscript_allow_list(const char *source) {
     GPtrArray *patterns = g_ptr_array_new_with_free_func(g_free);
     const char *line = source;
     while (line && *line) {
-        const char *end = strchr(line, '\\n');
+        const char *end = strchr(line, '\n');
         char *entry = g_strndup(line, end ? (gsize)(end - line) : strlen(line));
         g_strstrip(entry);
         if (g_str_has_prefix(entry, "// @match ")) {
@@ -2419,7 +2419,7 @@ static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manag
                 WebKitUserScript *script = webkit_user_script_new(source,
                     WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
                     WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, NULL,
-                    (const char * const *)allow, NULL);
+                    (const char * const *)allow);
                 webkit_user_content_manager_add_script(manager, script);
                 webkit_user_script_unref(script);
                 g_strfreev(allow);
