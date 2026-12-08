@@ -34,6 +34,7 @@ filter_tests = executable(
   'filter-tests',
   'tests/filter_tests.c',
   'src/filters.c',
+  include_directories: include_directories('src'),
   dependencies: [dependency('glib-2.0')],
 )
 test('ABP filter subset parser', filter_tests)
