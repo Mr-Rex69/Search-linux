@@ -371,21 +371,18 @@ static char *bookmark_folder_group(const char *name) {
 
 typedef struct {
     Browser *browser;
+    GtkWidget *window;
     char *uri;
-    GtkComboBoxText *folder;
+    GtkDropDown *folder;
 } BookmarkDialogContext;
 
-static void bookmark_dialog_context_free(BookmarkDialogContext *context) {
-    if (!context) return;
-    g_free(context->uri);
-    g_free(context);
-}
-
-static void bookmark_dialog_response(GtkDialog *dialog, int response,
-                                     gpointer user_data) {
+static void bookmark_dialog_finish(GtkButton *button, gpointer user_data) {
     BookmarkDialogContext *context = user_data;
-    if (response == GTK_RESPONSE_ACCEPT) {
-        char *folder_name = gtk_combo_box_text_get_active_text(context->folder);
+    gboolean accept = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"));
+    if (accept) {
+        GObject *selected = gtk_drop_down_get_selected_item(context->folder);
+        const char *folder_name = selected
+            ? gtk_string_object_get_string(GTK_STRING_OBJECT(selected)) : NULL;
         if (folder_name && *folder_name) {
             char *group = bookmark_folder_group(folder_name);
             gsize count = 0;
@@ -412,10 +409,10 @@ static void bookmark_dialog_response(GtkDialog *dialog, int response,
             g_strfreev(old);
             g_free(group);
         }
-        g_free(folder_name);
     }
-    gtk_window_destroy(GTK_WINDOW(dialog));
-    bookmark_dialog_context_free(context);
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context->uri);
+    g_free(context);
 }
 
 static void add_bookmark(GtkButton *button, Browser *browser) {
@@ -424,33 +421,44 @@ static void add_bookmark(GtkButton *button, Browser *browser) {
     const char *uri = view ? webkit_web_view_get_uri(view) : NULL;
     if (!uri || !*uri || g_str_has_prefix(uri, "about:")) return;
 
-    GtkWidget *dialog = gtk_dialog_new();
+    GtkWidget *dialog = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(dialog), "Save bookmark");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 360, 150);
     gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
-    gtk_dialog_add_button(GTK_DIALOG(dialog), "Cancel", GTK_RESPONSE_CANCEL);
-    gtk_dialog_add_button(GTK_DIALOG(dialog), "Save", GTK_RESPONSE_ACCEPT);
-    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-    gtk_box_set_spacing(GTK_BOX(content), 8);
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_set_margin_start(content, 16);
     gtk_widget_set_margin_end(content, 16);
     gtk_widget_set_margin_top(content, 16);
     gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
     gtk_box_append(GTK_BOX(content), gtk_label_new("Save this page in:"));
-    GtkWidget *combo = gtk_combo_box_text_new();
+
     gsize count = 0;
     char **folders = bookmark_folders_load(browser, &count);
-    for (gsize i = 0; folders && i < count; i++)
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), folders[i]);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(combo), 0);
+    GtkStringList *model = gtk_string_list_new((const char * const *)folders);
+    GtkWidget *dropdown = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(dropdown), 0);
+    gtk_box_append(GTK_BOX(content), dropdown);
     g_strfreev(folders);
-    gtk_box_append(GTK_BOX(content), combo);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *save = gtk_button_new_with_label("Save");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), save);
+    gtk_box_append(GTK_BOX(content), actions);
 
     BookmarkDialogContext *context = g_new0(BookmarkDialogContext, 1);
     context->browser = browser;
+    context->window = dialog;
     context->uri = g_strdup(uri);
-    context->folder = GTK_COMBO_BOX_TEXT(combo);
-    g_signal_connect(dialog, "response",
-                     G_CALLBACK(bookmark_dialog_response), context);
+    context->folder = GTK_DROP_DOWN(dropdown);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(save), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(bookmark_dialog_finish), context);
+    g_signal_connect(save, "clicked", G_CALLBACK(bookmark_dialog_finish), context);
     gtk_window_present(GTK_WINDOW(dialog));
 }
 
@@ -460,10 +468,10 @@ typedef struct {
     GtkWidget *entry;
 } BookmarkFolderDialogContext;
 
-static void bookmark_folder_dialog_response(GtkDialog *dialog, int response,
-                                             gpointer user_data) {
+static void bookmark_folder_dialog_finish(GtkButton *button, gpointer user_data) {
     BookmarkFolderDialogContext *context = user_data;
-    if (response == GTK_RESPONSE_ACCEPT) {
+    gboolean accept = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"));
+    if (accept) {
         const char *name = gtk_editable_get_text(GTK_EDITABLE(context->entry));
         char *clean = g_strdup(name ? name : "");
         g_strstrip(clean);
@@ -493,30 +501,44 @@ static void bookmark_folder_dialog_response(GtkDialog *dialog, int response,
         }
         g_free(clean);
     }
-    gtk_window_destroy(GTK_WINDOW(dialog));
+    gtk_window_destroy(GTK_WINDOW(context->window));
     g_free(context);
 }
 
 static void create_bookmark_folder(GtkButton *button, Browser *browser) {
     (void)button;
-    GtkWidget *dialog = gtk_dialog_new();
+    GtkWidget *dialog = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(dialog), "New bookmark folder");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 360, 130);
     gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
-    gtk_dialog_add_button(GTK_DIALOG(dialog), "Cancel", GTK_RESPONSE_CANCEL);
-    gtk_dialog_add_button(GTK_DIALOG(dialog), "Create", GTK_RESPONSE_ACCEPT);
-    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_set_margin_start(content, 16);
     gtk_widget_set_margin_end(content, 16);
     gtk_widget_set_margin_top(content, 16);
     gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
     GtkWidget *entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Folder name");
     gtk_box_append(GTK_BOX(content), entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *create = gtk_button_new_with_label("Create");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), create);
+    gtk_box_append(GTK_BOX(content), actions);
+
     BookmarkFolderDialogContext *context = g_new0(BookmarkFolderDialogContext, 1);
     context->browser = browser;
+    context->window = dialog;
     context->entry = entry;
-    g_signal_connect(dialog, "response",
-        G_CALLBACK(bookmark_folder_dialog_response), context);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(create), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked",
+        G_CALLBACK(bookmark_folder_dialog_finish), context);
+    g_signal_connect(create, "clicked",
+        G_CALLBACK(bookmark_folder_dialog_finish), context);
     gtk_window_present(GTK_WINDOW(dialog));
 }
 
