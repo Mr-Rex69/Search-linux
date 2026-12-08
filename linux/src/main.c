@@ -601,15 +601,18 @@ static void restore_session(Browser *browser) {
 
 static void split_toggle(GtkButton *button, Browser *browser) {
     (void)button;
-    GtkWidget *root = gtk_widget_get_parent(browser->tabs);
+    GtkWidget *root = browser->split_enabled
+        ? gtk_widget_get_parent(browser->split_paned)
+        : gtk_widget_get_parent(browser->tabs);
+    if (!root) return;
     if (!browser->split_enabled) {
-        if (!root) return;
         browser->split_paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
         gtk_widget_set_vexpand(browser->split_paned, TRUE);
         gtk_paned_set_wide_handle(GTK_PANED(browser->split_paned), TRUE);
         g_object_ref(browser->tabs);
         gtk_box_remove(GTK_BOX(root), browser->tabs);
         gtk_paned_set_start_child(GTK_PANED(browser->split_paned), browser->tabs);
+        g_object_unref(browser->tabs);
         browser->split_view = webkit_web_view_new();
         WebKitUserContentManager *manager =
             webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
@@ -627,11 +630,15 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         if (uri) webkit_web_view_load_uri(WEBKIT_WEB_VIEW(browser->split_view), uri);
         browser->split_enabled = TRUE;
     } else {
-        GtkWidget *paned_parent = gtk_widget_get_parent(browser->split_paned);
-        if (paned_parent) gtk_box_remove(GTK_BOX(paned_parent), browser->split_paned);
-        gtk_paned_set_start_child(GTK_PANED(browser->split_paned), NULL);
-        gtk_paned_set_end_child(GTK_PANED(browser->split_paned), NULL);
+        GtkWidget *paned = browser->split_paned;
+        g_object_ref(paned);
+        g_object_ref(browser->tabs);
+        gtk_box_remove(GTK_BOX(root), paned);
+        gtk_paned_set_start_child(GTK_PANED(paned), NULL);
+        gtk_paned_set_end_child(GTK_PANED(paned), NULL);
         gtk_box_append(GTK_BOX(root), browser->tabs);
+        g_object_unref(browser->tabs);
+        g_object_unref(paned);
         browser->split_view = NULL;
         browser->split_paned = NULL;
         browser->split_enabled = FALSE;
@@ -661,6 +668,57 @@ static void request_pip(GtkButton *button, Browser *browser) {
         "return v.requestPictureInPicture().then(()=>true).catch(()=>false);})()";
     webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
                                         pip_finished, browser);
+}
+
+
+static const char *builtin_filter_json =
+"[{\"trigger\":{\"url-filter\":\"doubleclick\\\\.net\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"googlesyndication\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"google-analytics\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"googletagmanager\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"adservice\\\\.google\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"connect\\\\.facebook\\\\.net\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"amazon-adsystem\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"taboola\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"outbrain\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"scorecardresearch\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"hotjar\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\",\"selector\":\".adsbygoogle, [id*=google_ads], [class*=ad-slot], [class*=advertisement]\"}}]";
+
+static void filter_saved(GObject *source, GAsyncResult *result, gpointer user_data) {
+    (void)source;
+    Browser *browser = user_data;
+    GError *error = NULL;
+    WebKitUserContentFilter *filter =
+        webkit_user_content_filter_store_save_finish(browser->filter_store, result, &error);
+    if (!filter) {
+        g_warning("Could not compile built-in content filters: %s",
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        return;
+    }
+    if (browser->content_filter) g_object_unref(browser->content_filter);
+    browser->content_filter = filter;
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager =
+            g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager) webkit_user_content_manager_add_filter(manager, filter);
+    }
+    gtk_label_set_text(GTK_LABEL(browser->status), "Tracking protection enabled");
+}
+
+static void initialize_filter_engine(Browser *browser) {
+    char *path = g_build_filename(g_get_user_data_dir(), "search-linux",
+                                  "compiled-filters", NULL);
+    browser->filter_store = webkit_user_content_filter_store_new(path);
+    GBytes *bytes = g_bytes_new_static(builtin_filter_json,
+                                       strlen(builtin_filter_json));
+    webkit_user_content_filter_store_save(browser->filter_store,
+        "builtin-tracking-protection", bytes, NULL, filter_saved, browser);
+    g_bytes_unref(bytes);
+    g_free(path);
 }
 
 static void activate(GtkApplication *app, gpointer user_data) {
@@ -756,6 +814,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
 
     g_signal_connect(webkit_web_context_get_default(), "download-started",
                      G_CALLBACK(download_started), browser);
+    initialize_filter_engine(browser);
     restore_session(browser);
     gtk_window_present(GTK_WINDOW(browser->window));
 }
@@ -774,6 +833,8 @@ int main(int argc, char **argv) {
     int status = g_application_run(G_APPLICATION(browser.app), argc, argv);
     save_session(&browser);
     g_object_unref(browser.app);
+    if (browser.content_filter) g_object_unref(browser.content_filter);
+    if (browser.filter_store) g_object_unref(browser.filter_store);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
     return status;
