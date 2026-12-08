@@ -1901,6 +1901,7 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         if (browser->content_filter)
             webkit_user_content_manager_add_filter(manager, browser->content_filter);
         apply_custom_filters(browser, manager);
+        apply_user_scripts(browser, manager, view_is_private(active_for_split));
         gtk_widget_set_hexpand(browser->split_view, TRUE);
         gtk_widget_set_vexpand(browser->split_view, TRUE);
         gtk_paned_set_end_child(GTK_PANED(browser->split_paned), browser->split_view);
