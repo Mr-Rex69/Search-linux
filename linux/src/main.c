@@ -2,6 +2,7 @@
 #include <string.h>
 #include <webkit/webkit.h>
 #include "passwords.h"
+#include "filters.h"
 
 #define APP_ID "com.mrrex.SearchLinux"
 #define SEARCH_URL "https://duckduckgo.com/?q="
@@ -19,6 +20,8 @@ typedef struct {
     gboolean restoring;
     WebKitUserContentFilterStore *filter_store;
     WebKitUserContentFilter *content_filter;
+    GPtrArray *custom_filters;
+    char *filter_lists_path;
     GtkWidget *split_paned;
     GtkWidget *split_view;
     gboolean split_enabled;
@@ -641,6 +644,9 @@ static void add_tab(Browser *browser, const char *uri) {
                            g_object_ref(manager), g_object_unref);
     if (browser->content_filter)
         webkit_user_content_manager_add_filter(manager, browser->content_filter);
+    for (guint i = 0; browser->custom_filters && i < browser->custom_filters->len; i++)
+        webkit_user_content_manager_add_filter(manager,
+            g_ptr_array_index(browser->custom_filters, i));
     g_object_unref(manager);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
@@ -852,6 +858,9 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         install_privacy_tools(manager);
         if (browser->content_filter)
             webkit_user_content_manager_add_filter(manager, browser->content_filter);
+        for (guint i = 0; browser->custom_filters && i < browser->custom_filters->len; i++)
+            webkit_user_content_manager_add_filter(manager,
+                g_ptr_array_index(browser->custom_filters, i));
         gtk_widget_set_hexpand(browser->split_view, TRUE);
         gtk_widget_set_vexpand(browser->split_view, TRUE);
         gtk_paned_set_end_child(GTK_PANED(browser->split_paned), browser->split_view);
@@ -942,6 +951,175 @@ static void filter_saved(GObject *source, GAsyncResult *result, gpointer user_da
     gtk_label_set_text(GTK_LABEL(browser->status), "Tracking protection enabled");
 }
 
+
+typedef struct {
+    Browser *browser;
+    char *name;
+    guint accepted;
+    guint skipped;
+} ImportedFilterContext;
+
+static void imported_filter_saved(GObject *source, GAsyncResult *result,
+                                  gpointer user_data) {
+    (void)source;
+    ImportedFilterContext *context = user_data;
+    Browser *browser = context->browser;
+    GError *error = NULL;
+    WebKitUserContentFilter *filter =
+        webkit_user_content_filter_store_save_finish(browser->filter_store,
+                                                       result, &error);
+    if (!filter) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not compile imported filter list");
+        g_clear_error(&error);
+        g_free(context->name);
+        g_free(context);
+        return;
+    }
+    g_ptr_array_add(browser->custom_filters, filter);
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager =
+            g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager) webkit_user_content_manager_add_filter(manager, filter);
+    }
+    if (browser->split_view) {
+        WebKitUserContentManager *manager =
+            webkit_web_view_get_user_content_manager(
+                WEBKIT_WEB_VIEW(browser->split_view));
+        webkit_user_content_manager_add_filter(manager, filter);
+    }
+    char *message = g_strdup_printf(
+        "Imported %s: %u supported rules; %u lines skipped",
+        context->name, context->accepted, context->skipped);
+    gtk_label_set_text(GTK_LABEL(browser->status), message);
+    g_free(message);
+    g_free(context->name);
+    g_free(context);
+}
+
+static void compile_filter_file(Browser *browser, const char *path,
+                                const char *name) {
+    char *contents = NULL;
+    GError *error = NULL;
+    if (!g_file_get_contents(path, &contents, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not read filter list");
+        g_clear_error(&error);
+        return;
+    }
+    FilterParseStats stats;
+    char *json = filters_convert_abp(contents, &stats);
+    g_free(contents);
+    if (stats.accepted == 0) {
+        char *message = g_strdup_printf(
+            "%s: no supported rules found (%u lines skipped)",
+            name, stats.skipped);
+        gtk_label_set_text(GTK_LABEL(browser->status), message);
+        g_free(message);
+        g_free(json);
+        return;
+    }
+    char *id = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+    char *filter_id = g_strdup_printf("abp-%s", id);
+    ImportedFilterContext *context = g_new0(ImportedFilterContext, 1);
+    context->browser = browser;
+    context->name = g_strdup(name);
+    context->accepted = stats.accepted;
+    context->skipped = stats.skipped;
+    GBytes *bytes = g_bytes_new_take(json, strlen(json));
+    webkit_user_content_filter_store_save(browser->filter_store, filter_id,
+        bytes, NULL, imported_filter_saved, context);
+    g_bytes_unref(bytes);
+    g_free(filter_id);
+    g_free(id);
+}
+
+static void import_filter_response(GtkNativeDialog *dialog, int response,
+                                   gpointer user_data) {
+    Browser *browser = user_data;
+    if (response == GTK_RESPONSE_ACCEPT) {
+        GFile *source_file =
+            gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dialog));
+        char *source_path = source_file ? g_file_get_path(source_file) : NULL;
+        char *name = source_path ? g_path_get_basename(source_path) : NULL;
+        if (source_file && name) {
+            char *destination = g_build_filename(browser->filter_lists_path,
+                                                  name, NULL);
+            GFile *destination_file = g_file_new_for_path(destination);
+            GError *error = NULL;
+            if (g_file_copy(source_file, destination_file,
+                            G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &error)) {
+                compile_filter_file(browser, destination, name);
+            } else {
+                gtk_label_set_text(GTK_LABEL(browser->status),
+                    error ? error->message : "Could not import filter list");
+                g_clear_error(&error);
+            }
+            g_object_unref(destination_file);
+            g_free(destination);
+        }
+        g_free(name);
+        g_free(source_path);
+        if (source_file) g_object_unref(source_file);
+    }
+    g_object_unref(dialog);
+}
+
+static void import_filter_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileChooserNative *chooser = gtk_file_chooser_native_new(
+        "Import ABP-style filter list", GTK_WINDOW(browser->window),
+        GTK_FILE_CHOOSER_ACTION_OPEN, "Import", "Cancel");
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Text filter lists (*.txt)");
+    gtk_file_filter_add_pattern(filter, "*.txt");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(chooser), filter);
+    g_signal_connect(chooser, "response",
+                     G_CALLBACK(import_filter_response), browser);
+    gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
+}
+
+static void show_filter_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Content filters");
+    gtk_window_set_default_size(GTK_WINDOW(window), 520, 230);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(box, 16);
+    gtk_widget_set_margin_end(box, 16);
+    gtk_widget_set_margin_top(box, 16);
+    gtk_widget_set_margin_bottom(box, 16);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    GtkWidget *description = gtk_label_new(
+        "Import local ABP-style .txt lists. Supported rules: ||domain^ and "
+        "||domain^$third-party. Exceptions, cosmetic rules, and other options "
+        "are skipped. Imported lists are saved and reloaded at startup.");
+    gtk_label_set_wrap(GTK_LABEL(description), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
+    gtk_box_append(GTK_BOX(box), description);
+    GtkWidget *import = gtk_button_new_with_label("Import .txt filter list");
+    gtk_box_append(GTK_BOX(box), import);
+    g_signal_connect(import, "clicked",
+                     G_CALLBACK(import_filter_clicked), browser);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void load_imported_filter_lists(Browser *browser) {
+    GDir *directory = g_dir_open(browser->filter_lists_path, 0, NULL);
+    if (!directory) return;
+    const char *entry;
+    while ((entry = g_dir_read_name(directory)) != NULL) {
+        if (!g_str_has_suffix(entry, ".txt")) continue;
+        char *path = g_build_filename(browser->filter_lists_path, entry, NULL);
+        compile_filter_file(browser, path, entry);
+        g_free(path);
+    }
+    g_dir_close(directory);
+}
+
 static void initialize_filter_engine(Browser *browser) {
     char *path = g_build_filename(g_get_user_data_dir(), "search-linux",
                                   "compiled-filters", NULL);
@@ -952,6 +1130,7 @@ static void initialize_filter_engine(Browser *browser) {
         "builtin-tracking-protection", bytes, NULL, filter_saved, browser);
     g_bytes_unref(bytes);
     g_free(path);
+    load_imported_filter_lists(browser);
 }
 
 static void activate(GtkApplication *app, gpointer user_data) {
@@ -1014,6 +1193,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *split = gtk_button_new_from_icon_name("view-dual-symbolic");
     GtkWidget *pip = gtk_button_new_from_icon_name("media-playback-start-symbolic");
     GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
+    GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
     gtk_widget_set_tooltip_text(history, "Show history");
@@ -1023,6 +1203,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_tooltip_text(split, "Toggle split view");
     gtk_widget_set_tooltip_text(pip, "Picture-in-picture");
     gtk_widget_set_tooltip_text(passwords, "Password manager (system keyring)");
+    gtk_widget_set_tooltip_text(filters, "Content filter lists");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -1040,6 +1221,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), split);
     gtk_box_append(GTK_BOX(header), pip);
     gtk_box_append(GTK_BOX(header), passwords);
+    gtk_box_append(GTK_BOX(header), filters);
     gtk_box_append(GTK_BOX(header), add);
 
     browser->tabs = gtk_notebook_new();
@@ -1068,6 +1250,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(split, "clicked", G_CALLBACK(split_toggle), browser);
     g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
     g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
+    g_signal_connect(filters, "clicked", G_CALLBACK(show_filter_manager), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 
@@ -1084,6 +1267,10 @@ static void activate(GtkApplication *app, gpointer user_data) {
 
 int main(int argc, char **argv) {
     Browser browser = {0};
+    browser.custom_filters = g_ptr_array_new_with_free_func(g_object_unref);
+    browser.filter_lists_path = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "filter-lists", NULL);
+    g_mkdir_with_parents(browser.filter_lists_path, 0700);
     browser.state = g_key_file_new();
     char *data_dir = g_build_filename(g_get_user_data_dir(), "search-linux", NULL);
     g_mkdir_with_parents(data_dir, 0700);
@@ -1098,6 +1285,8 @@ int main(int argc, char **argv) {
     g_object_unref(browser.app);
     if (browser.content_filter) g_object_unref(browser.content_filter);
     if (browser.filter_store) g_object_unref(browser.filter_store);
+    if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
+    g_free(browser.filter_lists_path);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
     return status;
