@@ -1385,11 +1385,11 @@ static void forget_site_permissions(GtkButton *button, gpointer user_data) {
     SitePermissionRowContext *context = user_data;
     g_key_file_remove_group(context->browser->state, context->group, NULL);
     save_session(context->browser);
+    gtk_label_set_text(GTK_LABEL(context->browser->status),
+                       "Saved permissions forgotten for this site");
     GtkWidget *parent = gtk_widget_get_parent(context->row);
     if (parent && GTK_IS_LIST_BOX(parent))
         gtk_list_box_remove(GTK_LIST_BOX(parent), context->row);
-    gtk_label_set_text(GTK_LABEL(context->browser->status),
-                       "Saved permissions forgotten for this site");
 }
 
 static void clear_site_permissions(GtkButton *button, Browser *browser) {
