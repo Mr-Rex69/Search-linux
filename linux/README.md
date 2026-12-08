@@ -45,8 +45,8 @@ File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG 
 
 1. Native GTK4 + WebKitGTK browser shell (current).
 2. Persistent tabs, pinned tabs, session restore, bookmarks and history (basic session/bookmark/history foundations are implemented).
-3. Per-site content blocking and element hiding.
-4. Reading mode, downloads, picture-in-picture and split view.
+3. Stronger network-level content filtering, filter-list subscriptions, and persistent per-site element hiding.
+4. Reader view and a basic downloads window are implemented; picture-in-picture and split view remain planned.
 5. Secret Service password storage and import/export.
 6. Extension support investigation against WebKitGTK's supported extension APIs.
 7. Arch packaging, Flatpak packaging, accessibility and automated tests.
