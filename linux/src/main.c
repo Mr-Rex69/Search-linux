@@ -1036,49 +1036,50 @@ static void compile_filter_file(Browser *browser, const char *path,
     g_free(id);
 }
 
-static void import_filter_response(GtkNativeDialog *dialog, int response,
-                                   gpointer user_data) {
+static void import_filter_opened(GObject *source, GAsyncResult *result,
+                                 gpointer user_data) {
     Browser *browser = user_data;
-    if (response == GTK_RESPONSE_ACCEPT) {
-        GFile *source_file =
-            gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dialog));
-        char *source_path = source_file ? g_file_get_path(source_file) : NULL;
-        char *name = source_path ? g_path_get_basename(source_path) : NULL;
-        if (source_file && name) {
-            char *destination = g_build_filename(browser->filter_lists_path,
-                                                  name, NULL);
-            GFile *destination_file = g_file_new_for_path(destination);
-            GError *error = NULL;
-            if (g_file_copy(source_file, destination_file,
-                            G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &error)) {
-                compile_filter_file(browser, destination, name);
-            } else {
-                gtk_label_set_text(GTK_LABEL(browser->status),
-                    error ? error->message : "Could not import filter list");
-                g_clear_error(&error);
-            }
-            g_object_unref(destination_file);
-            g_free(destination);
-        }
-        g_free(name);
-        g_free(source_path);
-        if (source_file) g_object_unref(source_file);
+    GError *error = NULL;
+    GFile *source_file = gtk_file_dialog_open_finish(
+        GTK_FILE_DIALOG(source), result, &error);
+    if (!source_file) {
+        if (error && !g_error_matches(error, GTK_DIALOG_ERROR,
+                                      GTK_DIALOG_ERROR_DISMISSED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error);
+        g_object_unref(source);
+        return;
     }
-    g_object_unref(dialog);
+    char *name = g_file_get_basename(source_file);
+    if (name && g_str_has_suffix(name, ".txt")) {
+        char *destination = g_build_filename(browser->filter_lists_path,
+                                              name, NULL);
+        GFile *destination_file = g_file_new_for_path(destination);
+        if (g_file_copy(source_file, destination_file, G_FILE_COPY_OVERWRITE,
+                        NULL, NULL, NULL, &error)) {
+            compile_filter_file(browser, destination, name);
+        } else {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                error ? error->message : "Could not import filter list");
+            g_clear_error(&error);
+        }
+        g_object_unref(destination_file);
+        g_free(destination);
+    } else {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Choose a .txt filter-list file");
+    }
+    g_free(name);
+    g_object_unref(source_file);
+    g_object_unref(source);
 }
 
 static void import_filter_clicked(GtkButton *button, Browser *browser) {
     (void)button;
-    GtkFileChooserNative *chooser = gtk_file_chooser_native_new(
-        "Import ABP-style filter list", GTK_WINDOW(browser->window),
-        GTK_FILE_CHOOSER_ACTION_OPEN, "Import", "Cancel");
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Text filter lists (*.txt)");
-    gtk_file_filter_add_pattern(filter, "*.txt");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(chooser), filter);
-    g_signal_connect(chooser, "response",
-                     G_CALLBACK(import_filter_response), browser);
-    gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Import ABP-style filter list");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(browser->window), NULL,
+                         import_filter_opened, browser);
 }
 
 static void show_filter_manager(GtkButton *button, Browser *browser) {
