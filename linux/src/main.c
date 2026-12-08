@@ -1367,6 +1367,31 @@ static void popup_setting_toggled(GtkCheckButton *button, Browser *browser) {
         ? "Pop-ups are allowed in new tabs" : "Pop-ups are blocked");
 }
 
+typedef struct {
+    Browser *browser;
+    char *group;
+    GtkWidget *row;
+} SitePermissionRowContext;
+
+static void site_permission_row_context_free(gpointer data) {
+    SitePermissionRowContext *context = data;
+    if (!context) return;
+    g_free(context->group);
+    g_free(context);
+}
+
+static void forget_site_permissions(GtkButton *button, gpointer user_data) {
+    (void)button;
+    SitePermissionRowContext *context = user_data;
+    g_key_file_remove_group(context->browser->state, context->group, NULL);
+    save_session(context->browser);
+    GtkWidget *parent = gtk_widget_get_parent(context->row);
+    if (parent && GTK_IS_LIST_BOX(parent))
+        gtk_list_box_remove(GTK_LIST_BOX(parent), context->row);
+    gtk_label_set_text(GTK_LABEL(context->browser->status),
+                       "Saved permissions forgotten for this site");
+}
+
 static void clear_site_permissions(GtkButton *button, Browser *browser) {
     (void)button;
     gsize count = 0;
@@ -1435,7 +1460,20 @@ static void show_site_permissions(GtkButton *button, Browser *browser) {
         gtk_label_set_wrap(GTK_LABEL(details), TRUE);
         gtk_box_append(GTK_BOX(row), site);
         gtk_box_append(GTK_BOX(row), details);
+        GtkWidget *row_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget *forget = gtk_button_new_with_label("Forget site");
+        gtk_widget_set_halign(row_actions, GTK_ALIGN_END);
+        gtk_box_append(GTK_BOX(row_actions), forget);
+        gtk_box_append(GTK_BOX(row), row_actions);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
+        SitePermissionRowContext *row_context = g_new0(SitePermissionRowContext, 1);
+        row_context->browser = browser;
+        row_context->group = g_strdup(groups[i]);
+        row_context->row = row;
+        g_object_set_data_full(G_OBJECT(forget), "site-permission-context",
+                               row_context, site_permission_row_context_free);
+        g_signal_connect(forget, "clicked",
+                         G_CALLBACK(forget_site_permissions), row_context);
         g_string_free(summary, TRUE);
         g_strfreev(keys);
         g_free(origin);
