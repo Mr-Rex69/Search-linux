@@ -1671,7 +1671,10 @@ static void go_home(GtkButton *button, Browser *browser) {
 
 static void new_tab(GtkButton *button, Browser *browser) {
     (void)button;
-    add_tab(browser, "about:blank");
+    const char *uri = browser->use_homepage_new_tabs &&
+        browser->homepage && *browser->homepage
+        ? browser->homepage : "about:blank";
+    add_tab(browser, uri);
 }
 
 static void new_private_tab(GtkButton *button, Browser *browser) {
