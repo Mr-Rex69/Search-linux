@@ -63,6 +63,8 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
 static WebKitWebContext *get_private_context(Browser *browser);
 static gboolean view_is_private(WebKitWebView *view);
 static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
+static void download_started(WebKitWebContext *context, WebKitDownload *download,
+                             Browser *browser);
 
 static void save_session(Browser *browser) {
     if (!browser->state || !browser->tabs || browser->restoring) return;
