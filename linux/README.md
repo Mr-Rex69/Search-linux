@@ -45,7 +45,7 @@ File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG 
 
 1. Native GTK4 + WebKitGTK browser shell (current).
 2. Persistent tabs, pinned tabs, session restore, bookmarks and history (search, per-entry removal and clear-all management are implemented).
-3. Built-in WebKit content-extension filters are being compiled and applied. ABP/uBlock filter syntax, remote list subscriptions, filter management UI, and persistent per-site element hiding remain future work.
+3. Built-in WebKit content-extension filters are being compiled and applied. A first-step ABP parser is being added for simple domain-block rules (`||domain^` and `||domain^$third-party`). Exceptions, cosmetic rules, other options, and complex ABP syntax are intentionally skipped; full ABP/uBlock compatibility and remote subscriptions are not claimed.
 4. Basic reader view and downloads window, split view, and pinned tabs are implemented. PiP depends on WebKitGTK and site support and still needs runtime validation.
 5. Secret Service password storage is implemented for manual save/retrieve/delete. Automatic credential capture, automatic submission and password import/export remain future work.
 6. Extension support investigation against WebKitGTK's supported extension APIs.
