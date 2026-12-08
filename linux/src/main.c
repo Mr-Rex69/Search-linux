@@ -8,6 +8,16 @@
 #define SEARCH_URL "https://duckduckgo.com/?q="
 
 typedef struct {
+    char *name;
+    char *path;
+    char *filter_id;
+    WebKitUserContentFilter *filter;
+    gboolean enabled;
+    guint accepted;
+    guint skipped;
+} ImportedFilter;
+
+typedef struct {
     GtkApplication *app;
     GtkWidget *window;
     GtkWidget *tabs;
@@ -22,6 +32,7 @@ typedef struct {
     WebKitUserContentFilter *content_filter;
     WebKitNetworkSession *private_session;
     GPtrArray *custom_filters;
+    GPtrArray *filter_entries;
     char *filter_lists_path;
     GtkWidget *split_paned;
     GtkWidget *split_view;
@@ -63,6 +74,7 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
 static WebKitNetworkSession *get_private_session(Browser *browser);
 static gboolean view_is_private(WebKitWebView *view);
 static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
+static void apply_custom_filters(Browser *browser, WebKitUserContentManager *manager);
 static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
                              Browser *browser);
 
@@ -673,9 +685,7 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
                            g_object_ref(manager), g_object_unref);
     if (browser->content_filter)
         webkit_user_content_manager_add_filter(manager, browser->content_filter);
-    for (guint i = 0; browser->custom_filters && i < browser->custom_filters->len; i++)
-        webkit_user_content_manager_add_filter(manager,
-            g_ptr_array_index(browser->custom_filters, i));
+    apply_custom_filters(browser, manager);
     g_object_unref(manager);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
@@ -907,9 +917,7 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         install_privacy_tools(manager);
         if (browser->content_filter)
             webkit_user_content_manager_add_filter(manager, browser->content_filter);
-        for (guint i = 0; browser->custom_filters && i < browser->custom_filters->len; i++)
-            webkit_user_content_manager_add_filter(manager,
-                g_ptr_array_index(browser->custom_filters, i));
+        apply_custom_filters(browser, manager);
         gtk_widget_set_hexpand(browser->split_view, TRUE);
         gtk_widget_set_vexpand(browser->split_view, TRUE);
         gtk_paned_set_end_child(GTK_PANED(browser->split_paned), browser->split_view);
@@ -995,7 +1003,7 @@ static void filter_saved(GObject *source, GAsyncResult *result, gpointer user_da
         GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
         WebKitUserContentManager *manager =
             g_object_get_data(G_OBJECT(page), "content-manager");
-        if (manager) webkit_user_content_manager_add_filter(manager, filter);
+        if (manager) apply_custom_filters(browser, manager);
     }
     gtk_label_set_text(GTK_LABEL(browser->status), "Tracking protection enabled");
 }
@@ -1004,9 +1012,30 @@ static void filter_saved(GObject *source, GAsyncResult *result, gpointer user_da
 typedef struct {
     Browser *browser;
     char *name;
+    char *path;
+    char *filter_id;
     guint accepted;
     guint skipped;
 } ImportedFilterContext;
+
+static void imported_filter_free(gpointer data) {
+    ImportedFilter *entry = data;
+    if (!entry) return;
+    g_free(entry->name);
+    g_free(entry->path);
+    g_free(entry->filter_id);
+    if (entry->filter) g_object_unref(entry->filter);
+    g_free(entry);
+}
+
+static void apply_custom_filters(Browser *browser, WebKitUserContentManager *manager) {
+    if (!manager) return;
+    for (guint i = 0; browser->filter_entries && i < browser->filter_entries->len; i++) {
+        ImportedFilter *entry = g_ptr_array_index(browser->filter_entries, i);
+        if (entry->enabled && entry->filter)
+            webkit_user_content_manager_add_filter(manager, entry->filter);
+    }
+}
 
 static void imported_filter_saved(GObject *source, GAsyncResult *result,
                                   gpointer user_data) {
@@ -1022,10 +1051,24 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
             error ? error->message : "Could not compile imported filter list");
         g_clear_error(&error);
         g_free(context->name);
+        g_free(context->path);
+        g_free(context->filter_id);
         g_free(context);
         return;
     }
-    g_ptr_array_add(browser->custom_filters, filter);
+    ImportedFilter *entry = g_new0(ImportedFilter, 1);
+    entry->name = g_strdup(context->name);
+    entry->path = g_strdup(context->path);
+    entry->filter_id = g_strdup(context->filter_id);
+    entry->filter = filter;
+    entry->enabled = g_key_file_get_boolean(browser->state, "filter-lists",
+                                              entry->name, NULL) ||
+                     !g_key_file_has_key(browser->state, "filter-lists",
+                                         entry->name, NULL);
+    entry->accepted = context->accepted;
+    entry->skipped = context->skipped;
+    g_ptr_array_add(browser->filter_entries, entry);
+    g_ptr_array_add(browser->custom_filters, g_object_ref(filter));
     int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
     for (int i = 0; i < count; i++) {
         GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
@@ -1037,7 +1080,7 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
         WebKitUserContentManager *manager =
             webkit_web_view_get_user_content_manager(
                 WEBKIT_WEB_VIEW(browser->split_view));
-        webkit_user_content_manager_add_filter(manager, filter);
+        apply_custom_filters(browser, manager);
     }
     char *message = g_strdup_printf(
         "Imported %s: %u supported rules; %u lines skipped",
@@ -1045,6 +1088,8 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
     gtk_label_set_text(GTK_LABEL(browser->status), message);
     g_free(message);
     g_free(context->name);
+    g_free(context->path);
+    g_free(context->filter_id);
     g_free(context);
 }
 
@@ -1075,6 +1120,8 @@ static void compile_filter_file(Browser *browser, const char *path,
     ImportedFilterContext *context = g_new0(ImportedFilterContext, 1);
     context->browser = browser;
     context->name = g_strdup(name);
+    context->path = g_strdup(path);
+    context->filter_id = g_strdup(filter_id);
     context->accepted = stats.accepted;
     context->skipped = stats.skipped;
     GBytes *bytes = g_bytes_new_take(json, strlen(json));
@@ -1131,11 +1178,77 @@ static void import_filter_clicked(GtkButton *button, Browser *browser) {
                          import_filter_opened, browser);
 }
 
+static void filter_toggle_changed(GtkCheckButton *button, gpointer user_data) {
+    ImportedFilter *entry = user_data;
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    if (!browser) return;
+    entry->enabled = gtk_check_button_get_active(button);
+    g_key_file_set_boolean(browser->state, "filter-lists", entry->name, entry->enabled);
+    save_session(browser);
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager && entry->filter) {
+            webkit_user_content_manager_remove_filter(manager, entry->filter);
+            if (entry->enabled) webkit_user_content_manager_add_filter(manager, entry->filter);
+        }
+    }
+    if (browser->split_view && entry->filter) {
+        WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(
+            WEBKIT_WEB_VIEW(browser->split_view));
+        webkit_user_content_manager_remove_filter(manager, entry->filter);
+        if (entry->enabled) webkit_user_content_manager_add_filter(manager, entry->filter);
+    }
+}
+
+typedef struct { Browser *browser; ImportedFilter *entry; } FilterRemoveContext;
+
+static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_data) {
+    FilterRemoveContext *context = user_data;
+    Browser *browser = context->browser;
+    GError *error = NULL;
+    gboolean ok = webkit_user_content_filter_store_remove_finish(
+        WEBKIT_USER_CONTENT_FILTER_STORE(source), result, &error);
+    if (!ok) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not remove compiled filter");
+        g_clear_error(&error);
+        g_free(context);
+        return;
+    }
+    ImportedFilter *entry = context->entry;
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager && entry->filter) webkit_user_content_manager_remove_filter(manager, entry->filter);
+    }
+    if (browser->split_view && entry->filter)
+        webkit_user_content_manager_remove_filter(
+            webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view)),
+            entry->filter);
+    g_remove(entry->path);
+    g_key_file_remove_key(browser->state, "filter-lists", entry->name, NULL);
+    g_ptr_array_remove(browser->custom_filters, entry->filter);
+    g_ptr_array_remove(browser->filter_entries, entry);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Filter list removed");
+    g_free(context);
+}
+
+static void remove_filter_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    FilterRemoveContext *context = user_data;
+    ImportedFilter *entry = context->entry;
+    webkit_user_content_filter_store_remove(context->browser->filter_store,
+        entry->filter_id, NULL, filter_removed, context);
+}
+
 static void show_filter_manager(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(window), "Content filters");
-    gtk_window_set_default_size(GTK_WINDOW(window), 520, 230);
+    gtk_window_set_default_size(GTK_WINDOW(window), 560, 420);
     gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_set_margin_start(box, 16);
@@ -1150,6 +1263,34 @@ static void show_filter_manager(GtkButton *button, Browser *browser) {
     gtk_label_set_wrap(GTK_LABEL(description), TRUE);
     gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
     gtk_box_append(GTK_BOX(box), description);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_widget_set_vexpand(list, TRUE);
+    gtk_box_append(GTK_BOX(box), list);
+    for (guint i = 0; browser->filter_entries && i < browser->filter_entries->len; i++) {
+        ImportedFilter *entry = g_ptr_array_index(browser->filter_entries, i);
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *toggle = gtk_check_button_new_with_label(entry->name);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), entry->enabled);
+        g_object_set_data(G_OBJECT(toggle), "browser", browser);
+        g_signal_connect(toggle, "toggled", G_CALLBACK(filter_toggle_changed), entry);
+        GtkWidget *detail = gtk_label_new(NULL);
+        char *summary = g_strdup_printf("%u rules · %u skipped", entry->accepted, entry->skipped);
+        gtk_label_set_text(GTK_LABEL(detail), summary);
+        g_free(summary);
+        gtk_widget_set_hexpand(detail, TRUE);
+        gtk_widget_set_halign(detail, GTK_ALIGN_END);
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        FilterRemoveContext *remove_context = g_new0(FilterRemoveContext, 1);
+        remove_context->browser = browser;
+        remove_context->entry = entry;
+        g_signal_connect_data(remove, "clicked", G_CALLBACK(remove_filter_clicked),
+            remove_context, (GClosureNotify)g_free, 0);
+        gtk_box_append(GTK_BOX(row), toggle);
+        gtk_box_append(GTK_BOX(row), detail);
+        gtk_box_append(GTK_BOX(row), remove);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
     GtkWidget *import = gtk_button_new_with_label("Import .txt filter list");
     gtk_box_append(GTK_BOX(box), import);
     g_signal_connect(import, "clicked",
@@ -1322,6 +1463,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
 int main(int argc, char **argv) {
     Browser browser = {0};
     browser.custom_filters = g_ptr_array_new_with_free_func(g_object_unref);
+    browser.filter_entries = g_ptr_array_new_with_free_func(imported_filter_free);
     browser.filter_lists_path = g_build_filename(g_get_user_data_dir(),
         "search-linux", "filter-lists", NULL);
     g_mkdir_with_parents(browser.filter_lists_path, 0700);
@@ -1341,6 +1483,7 @@ int main(int argc, char **argv) {
     if (browser.private_session) g_object_unref(browser.private_session);
     if (browser.filter_store) g_object_unref(browser.filter_store);
     if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
+    if (browser.filter_entries) g_ptr_array_unref(browser.filter_entries);
     g_free(browser.filter_lists_path);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
