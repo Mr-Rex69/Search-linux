@@ -843,7 +843,6 @@ static GtkWidget *download_item_row_new(DownloadItem *item) {
     gtk_label_set_xalign(GTK_LABEL(item->status), 0.0f);
     item->progress = gtk_progress_bar_new();
     gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(item->progress), TRUE);
-    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     item->cancel_button = gtk_button_new_with_label("Cancel");
     item->open_button = gtk_button_new_with_label("Open");
     gtk_box_append(GTK_BOX(heading), name);
