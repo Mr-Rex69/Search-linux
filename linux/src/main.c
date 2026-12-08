@@ -41,7 +41,25 @@ typedef struct {
     GtkWidget *split_paned;
     GtkWidget *split_view;
     gboolean split_enabled;
+    GPtrArray *downloads;
+    GtkWidget *downloads_window;
+    GtkWidget *downloads_list;
 } Browser;
+
+typedef struct {
+    Browser *browser;
+    WebKitDownload *download;
+    char *path;
+    char *filename;
+    char *error;
+    gboolean finished;
+    gboolean failed;
+    GtkWidget *row;
+    GtkWidget *status;
+    GtkWidget *progress;
+    GtkWidget *cancel_button;
+    GtkWidget *open_button;
+} DownloadItem;
 
 static char *normalise_address(const char *input) {
     char *value = g_strdup(input ? input : "");
@@ -719,11 +737,138 @@ static const char *privacy_script =
 "const s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);"
 "})();";
 
+static void download_item_update(DownloadItem *item) {
+    if (!item) return;
+    if (item->status) {
+        char *text = NULL;
+        if (item->failed)
+            text = g_strdup_printf("Failed: %s", item->error ? item->error : "Download failed");
+        else if (item->finished)
+            text = g_strdup("Completed");
+        else
+            text = g_strdup_printf("Downloading · %.0f%%",
+                webkit_download_get_estimated_progress(item->download) * 100.0);
+        gtk_label_set_text(GTK_LABEL(item->status), text);
+        g_free(text);
+    }
+    if (item->progress) {
+        double fraction = item->finished ? 1.0 :
+            (item->failed ? 0.0 : webkit_download_get_estimated_progress(item->download));
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(item->progress),
+                                      CLAMP(fraction, 0.0, 1.0));
+        if (!item->finished && !item->failed)
+            gtk_progress_bar_set_text(GTK_PROGRESS_BAR(item->progress),
+                g_strdup_printf("%.0f%%", fraction * 100.0));
+    }
+    if (item->cancel_button)
+        gtk_widget_set_sensitive(item->cancel_button,
+                                 !item->finished && !item->failed);
+    if (item->open_button)
+        gtk_widget_set_sensitive(item->open_button,
+                                 item->finished && item->path &&
+                                 g_file_test(item->path, G_FILE_TEST_EXISTS));
+}
+
+static void download_item_free(gpointer data) {
+    DownloadItem *item = data;
+    if (!item) return;
+    g_clear_object(&item->download);
+    g_free(item->path);
+    g_free(item->filename);
+    g_free(item->error);
+    g_free(item);
+}
+
+static void download_received_data(WebKitDownload *download, guint64 data_length,
+                                   DownloadItem *item) {
+    (void)download;
+    (void)data_length;
+    download_item_update(item);
+}
+
+static void download_finished(WebKitDownload *download, DownloadItem *item) {
+    (void)download;
+    item->finished = TRUE;
+    download_item_update(item);
+    gtk_label_set_text(GTK_LABEL(item->browser->status), "Download completed");
+}
+
+static gboolean download_failed(WebKitDownload *download, GError *error,
+                                DownloadItem *item) {
+    (void)download;
+    item->failed = TRUE;
+    g_free(item->error);
+    item->error = g_strdup(error ? error->message : "Unknown error");
+    download_item_update(item);
+    gtk_label_set_text(GTK_LABEL(item->browser->status),
+                       error ? error->message : "Download failed");
+    return FALSE;
+}
+
+static void cancel_download(GtkButton *button, gpointer user_data) {
+    (void)button;
+    DownloadItem *item = user_data;
+    if (item && !item->finished && !item->failed)
+        webkit_download_cancel(item->download);
+}
+
+static void open_download(GtkButton *button, gpointer user_data) {
+    (void)button;
+    DownloadItem *item = user_data;
+    if (!item || !item->path || !g_file_test(item->path, G_FILE_TEST_EXISTS)) return;
+    char *uri = g_filename_to_uri(item->path, NULL, NULL);
+    if (uri) {
+        GError *error = NULL;
+        if (!g_app_info_launch_default_for_uri(uri, NULL, &error)) {
+            gtk_label_set_text(GTK_LABEL(item->browser->status),
+                error ? error->message : "Could not open downloaded file");
+            g_clear_error(&error);
+        }
+        g_free(uri);
+    }
+}
+
+static GtkWidget *download_item_row_new(DownloadItem *item) {
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    GtkWidget *heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *name = gtk_label_new(item->filename ? item->filename : "Download");
+    gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_hexpand(name, TRUE);
+    item->status = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(item->status), 0.0f);
+    item->progress = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(item->progress), TRUE);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    item->cancel_button = gtk_button_new_with_label("Cancel");
+    item->open_button = gtk_button_new_with_label("Open");
+    gtk_box_append(GTK_BOX(heading), name);
+    gtk_box_append(GTK_BOX(heading), item->cancel_button);
+    gtk_box_append(GTK_BOX(heading), item->open_button);
+    gtk_box_append(GTK_BOX(row), heading);
+    gtk_box_append(GTK_BOX(row), item->status);
+    gtk_box_append(GTK_BOX(row), item->progress);
+    g_signal_connect(item->cancel_button, "clicked",
+                     G_CALLBACK(cancel_download), item);
+    g_signal_connect(item->open_button, "clicked",
+                     G_CALLBACK(open_download), item);
+    item->row = row;
+    download_item_update(item);
+    return row;
+}
+
 static void show_downloads(GtkButton *button, Browser *browser) {
     (void)button;
+    if (browser->downloads_window) {
+        gtk_window_present(GTK_WINDOW(browser->downloads_window));
+        return;
+    }
     GtkWidget *window = gtk_window_new();
+    browser->downloads_window = window;
+    g_object_add_weak_pointer(G_OBJECT(window),
+                              (gpointer *)&browser->downloads_window);
     gtk_window_set_title(GTK_WINDOW(window), "Downloads");
-    gtk_window_set_default_size(GTK_WINDOW(window), 560, 360);
+    gtk_window_set_default_size(GTK_WINDOW(window), 620, 440);
     gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_margin_start(box, 12);
@@ -731,47 +876,104 @@ static void show_downloads(GtkButton *button, Browser *browser) {
     gtk_widget_set_margin_top(box, 12);
     gtk_widget_set_margin_bottom(box, 12);
     gtk_window_set_child(GTK_WINDOW(window), box);
-    GtkWidget *label = gtk_label_new("Downloads are saved in your Downloads folder.");
-    gtk_box_append(GTK_BOX(box), label);
+    gtk_box_append(GTK_BOX(box), gtk_label_new(
+        "Downloads are saved in your Downloads folder."));
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(scroll, TRUE);
     GtkWidget *list = gtk_list_box_new();
-    gtk_widget_set_vexpand(list, TRUE);
-    gtk_box_append(GTK_BOX(box), list);
-    GList *downloads = g_object_get_data(G_OBJECT(browser->app), "downloads");
-    for (GList *it = downloads; it; it = it->next) {
-        WebKitDownload *download = WEBKIT_DOWNLOAD(it->data);
-        const char *dest = webkit_download_get_destination(download);
-        char *name = dest ? g_filename_from_uri(dest, NULL, NULL) : NULL;
-        GtkWidget *row = gtk_label_new(name ? name : "Download in progress");
-        gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(box), scroll);
+    browser->downloads_list = list;
+    g_object_add_weak_pointer(G_OBJECT(list),
+                              (gpointer *)&browser->downloads_list);
+    for (guint i = 0; browser->downloads && i < browser->downloads->len; i++) {
+        DownloadItem *item = g_ptr_array_index(browser->downloads, i);
+        GtkWidget *row = download_item_row_new(item);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
-        g_free(name);
     }
     gtk_window_present(GTK_WINDOW(window));
 }
 
+static char *download_unique_path(const char *directory, const char *filename) {
+    char *candidate = g_build_filename(directory, filename, NULL);
+    if (!g_file_test(candidate, G_FILE_TEST_EXISTS)) return candidate;
+    char *base = g_path_get_basename(filename);
+    char *dot = strrchr(base, '.');
+    char *extension = NULL;
+    if (dot && dot != base) {
+        extension = g_strdup(dot);
+        *dot = '\0';
+    }
+    for (guint i = 1; i < 10000; i++) {
+        char *name = extension
+            ? g_strdup_printf("%s (%u)%s", base, i, extension)
+            : g_strdup_printf("%s (%u)", base, i);
+        char *path = g_build_filename(directory, name, NULL);
+        g_free(name);
+        if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
+            g_free(candidate);
+            g_free(base);
+            g_free(extension);
+            return path;
+        }
+        g_free(path);
+    }
+    g_free(base);
+    g_free(extension);
+    return candidate;
+}
+
 static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
-                             Browser *browser) {
+                              Browser *browser) {
     (void)session;
     WebKitURIRequest *request = webkit_download_get_request(download);
     const char *download_uri = request ? webkit_uri_request_get_uri(request) : NULL;
-    char *filename = download_uri ? g_path_get_basename(download_uri) : g_strdup("download");
+    WebKitURIResponse *response = webkit_download_get_response(download);
+    const char *suggested = response
+        ? webkit_uri_response_get_suggested_filename(response) : NULL;
+    char *fallback = download_uri ? g_path_get_basename(download_uri)
+                                  : g_strdup("download");
+    char *filename = g_strdup(suggested && *suggested ? suggested : fallback);
+    g_free(fallback);
+    if (!*filename || g_str_equal(filename, ".") || g_str_equal(filename, "/")) {
+        g_free(filename);
+        filename = g_strdup("download");
+    }
     const char *downloads_dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
     if (!downloads_dir) downloads_dir = g_get_home_dir();
-    char *path = g_build_filename(downloads_dir,
-                                  filename ? filename : "download", NULL);
+    g_mkdir_with_parents(downloads_dir, 0700);
+    char *path = download_unique_path(downloads_dir, filename);
     char *uri = g_filename_to_uri(path, NULL, NULL);
-    if (uri) {
-        webkit_download_set_allow_overwrite(download, TRUE);
-        webkit_download_set_destination(download, uri);
+    if (!uri) {
+        g_free(path);
+        g_free(filename);
+        webkit_download_cancel(download);
+        return;
     }
-    GList *items = g_object_get_data(G_OBJECT(browser->app), "downloads");
-    items = g_list_append(items, g_object_ref(download));
-    g_object_set_data(G_OBJECT(browser->app), "downloads", items);
+    webkit_download_set_allow_overwrite(download, FALSE);
+    webkit_download_set_destination(download, uri);
+
+    DownloadItem *item = g_new0(DownloadItem, 1);
+    item->browser = browser;
+    item->download = g_object_ref(download);
+    item->path = path;
+    item->filename = filename;
+    if (!browser->downloads)
+        browser->downloads = g_ptr_array_new_with_free_func(download_item_free);
+    g_ptr_array_add(browser->downloads, item);
+    g_signal_connect(download, "received-data",
+                     G_CALLBACK(download_received_data), item);
+    g_signal_connect(download, "finished", G_CALLBACK(download_finished), item);
+    g_signal_connect(download, "failed", G_CALLBACK(download_failed), item);
+    if (browser->downloads_list) {
+        GtkWidget *row = download_item_row_new(item);
+        gtk_list_box_append(GTK_LIST_BOX(browser->downloads_list), row);
+    }
     gtk_label_set_text(GTK_LABEL(browser->status), "Download started");
     g_free(uri);
-    g_free(path);
-    g_free(filename);
 }
+
 
 static void reader_finished(GObject *object, GAsyncResult *result,
                             gpointer user_data) {
@@ -1978,6 +2180,7 @@ int main(int argc, char **argv) {
     Browser browser = {0};
     browser.custom_filters = g_ptr_array_new_with_free_func(g_object_unref);
     browser.filter_entries = g_ptr_array_new_with_free_func(imported_filter_free);
+    browser.downloads = g_ptr_array_new_with_free_func(download_item_free);
     browser.http_session = soup_session_new();
     browser.filter_lists_path = g_build_filename(g_get_user_data_dir(),
         "search-linux", "filter-lists", NULL);
@@ -2000,6 +2203,7 @@ int main(int argc, char **argv) {
     if (browser.filter_store) g_object_unref(browser.filter_store);
     if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
     if (browser.filter_entries) g_ptr_array_unref(browser.filter_entries);
+    if (browser.downloads) g_ptr_array_unref(browser.downloads);
     g_free(browser.filter_lists_path);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
