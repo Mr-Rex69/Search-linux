@@ -46,6 +46,8 @@ static WebKitWebView *current_view(Browser *browser) {
     return page ? WEBKIT_WEB_VIEW(page) : NULL;
 }
 
+static void navigate(Browser *browser, const char *text);
+
 static void save_session(Browser *browser) {
     if (!browser->state || !browser->tabs || browser->restoring) return;
     gsize count = (gsize)gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
@@ -110,6 +112,97 @@ static void update_title(WebKitWebView *view, GParamSpec *pspec, Browser *browse
     if (view == current_view(browser))
         gtk_window_set_title(GTK_WINDOW(browser->window),
                              title && *title ? title : "Search");
+}
+
+
+static void saved_row_activated(GtkListBox *list, GtkListBoxRow *row,
+                                Browser *browser) {
+    (void)list;
+    GtkWidget *label = gtk_list_box_row_get_child(row);
+    const char *uri = gtk_label_get_text(GTK_LABEL(label));
+    navigate(browser, uri);
+    gtk_widget_grab_focus(browser->address);
+}
+
+static void show_saved_items(Browser *browser, const char *group,
+                             const char *title) {
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), title);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 560, 480);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), FALSE);
+
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_SINGLE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_window_set_child(GTK_WINDOW(dialog), scroll);
+
+    gsize count = 0;
+    GError *error = NULL;
+    char **items = g_key_file_get_string_list(browser->state, group, "items",
+                                               &count, &error);
+    g_clear_error(&error);
+    for (gsize i = 0; items && i < count; i++) {
+        GtkWidget *row = gtk_list_box_row_new();
+        GtkWidget *label = gtk_label_new(items[i]);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_margin_start(label, 12);
+        gtk_widget_set_margin_end(label, 12);
+        gtk_widget_set_margin_top(label, 10);
+        gtk_widget_set_margin_bottom(label, 10);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), label);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    g_strfreev(items);
+    g_signal_connect(list, "row-activated",
+                     G_CALLBACK(saved_row_activated), browser);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void add_bookmark(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    const char *uri = view ? webkit_web_view_get_uri(view) : NULL;
+    if (!uri || !*uri || g_str_has_prefix(uri, "about:")) return;
+
+    gsize count = 0;
+    GError *error = NULL;
+    char **old = g_key_file_get_string_list(browser->state, "bookmarks",
+                                             "items", &count, &error);
+    g_clear_error(&error);
+    for (gsize i = 0; old && i < count; i++) {
+        if (g_strcmp0(old[i], uri) == 0) {
+            g_strfreev(old);
+            gtk_label_set_text(GTK_LABEL(browser->status), "Already bookmarked");
+            return;
+        }
+    }
+    GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(items, g_strdup(uri));
+    for (gsize i = 0; old && old[i]; i++)
+        g_ptr_array_add(items, g_strdup(old[i]));
+    g_ptr_array_add(items, NULL);
+    g_key_file_set_string_list(browser->state, "bookmarks", "items",
+                               (const gchar * const *)items->pdata,
+                               items->len - 1);
+    g_strfreev(old);
+    g_ptr_array_unref(items);
+    save_session(browser);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Bookmark saved");
+}
+
+static void show_bookmarks(GtkButton *button, Browser *browser) {
+    (void)button;
+    show_saved_items(browser, "bookmarks", "Bookmarks");
+}
+
+static void show_history(GtkButton *button, Browser *browser) {
+    (void)button;
+    show_saved_items(browser, "history", "History");
 }
 
 static void navigate(Browser *browser, const char *text) {
@@ -290,6 +383,12 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *forward = gtk_button_new_from_icon_name("go-next-symbolic");
     GtkWidget *reload = gtk_button_new_from_icon_name("view-refresh-symbolic");
     GtkWidget *add = gtk_button_new_from_icon_name("tab-new-symbolic");
+    GtkWidget *bookmark = gtk_button_new_from_icon_name("starred-symbolic");
+    GtkWidget *bookmarks = gtk_button_new_from_icon_name("user-bookmarks-symbolic");
+    GtkWidget *history = gtk_button_new_from_icon_name("document-open-recent-symbolic");
+    gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
+    gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
+    gtk_widget_set_tooltip_text(history, "Show history");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -298,6 +397,9 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_hexpand(browser->address, TRUE);
     gtk_entry_set_placeholder_text(GTK_ENTRY(browser->address), "Search or enter address");
     gtk_box_append(GTK_BOX(header), browser->address);
+    gtk_box_append(GTK_BOX(header), bookmark);
+    gtk_box_append(GTK_BOX(header), bookmarks);
+    gtk_box_append(GTK_BOX(header), history);
     gtk_box_append(GTK_BOX(header), add);
 
     browser->tabs = gtk_notebook_new();
@@ -317,6 +419,9 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(forward, "clicked", G_CALLBACK(go_forward), browser);
     g_signal_connect(reload, "clicked", G_CALLBACK(reload_page), browser);
     g_signal_connect(add, "clicked", G_CALLBACK(new_tab), browser);
+    g_signal_connect(bookmark, "clicked", G_CALLBACK(add_bookmark), browser);
+    g_signal_connect(bookmarks, "clicked", G_CALLBACK(show_bookmarks), browser);
+    g_signal_connect(history, "clicked", G_CALLBACK(show_history), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 
