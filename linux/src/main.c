@@ -773,6 +773,24 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
         if (view) webkit_web_view_reload(view);
         return TRUE;
     }
+    if (ctrl && (keyval == GDK_KEY_plus || keyval == GDK_KEY_equal ||
+                 keyval == GDK_KEY_KP_Add)) {
+        WebKitWebView *view = current_view(browser);
+        if (view) webkit_web_view_set_zoom_level(view,
+            MIN(webkit_web_view_get_zoom_level(view) + 0.1, 3.0));
+        return TRUE;
+    }
+    if (ctrl && (keyval == GDK_KEY_minus || keyval == GDK_KEY_KP_Subtract)) {
+        WebKitWebView *view = current_view(browser);
+        if (view) webkit_web_view_set_zoom_level(view,
+            MAX(webkit_web_view_get_zoom_level(view) - 0.1, 0.3));
+        return TRUE;
+    }
+    if (ctrl && (keyval == GDK_KEY_0 || keyval == GDK_KEY_KP_0)) {
+        WebKitWebView *view = current_view(browser);
+        if (view) webkit_web_view_set_zoom_level(view, 1.0);
+        return TRUE;
+    }
     return FALSE;
 }
 
