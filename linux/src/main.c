@@ -205,6 +205,171 @@ static void show_history(GtkButton *button, Browser *browser) {
     show_saved_items(browser, "history", "History");
 }
 
+
+
+static const char *privacy_script =
+"(function(){"
+"const rules=['doubleclick.net','googlesyndication.com','adservice.google.com','googletagmanager.com','google-analytics.com','connect.facebook.net','pixel.facebook.com'];"
+"const blocked=u=>{try{const h=new URL(u,location.href).hostname;return rules.some(r=>h===r||h.endsWith('.'+r));}catch(e){return false;}};"
+"const oldFetch=window.fetch;window.fetch=function(input,init){const u=typeof input==='string'?input:input.url;if(blocked(u))return Promise.resolve(new Response('',{status:204}));return oldFetch.apply(this,arguments);};"
+"const oldOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(blocked(u)){this.__searchBlocked=true;return oldOpen.call(this,m,'data:text/plain,');}return oldOpen.apply(this,arguments);};"
+"const css='[id*=ad-container],[id*=google_ads],[class*=ad-slot],[class*=advertisement],[aria-label*=advertisement i],.adsbygoogle,iframe[src*=doubleclick] {display:none!important;visibility:hidden!important}';"
+"const s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);"
+"})();";
+
+static void show_downloads(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Downloads");
+    gtk_window_set_default_size(GTK_WINDOW(window), 560, 360);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    GtkWidget *label = gtk_label_new("Downloads are saved in your Downloads folder.");
+    gtk_box_append(GTK_BOX(box), label);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_widget_set_vexpand(list, TRUE);
+    gtk_box_append(GTK_BOX(box), list);
+    GList *downloads = g_object_get_data(G_OBJECT(browser->app), "downloads");
+    for (GList *it = downloads; it; it = it->next) {
+        WebKitDownload *download = WEBKIT_DOWNLOAD(it->data);
+        const char *dest = webkit_download_get_destination(download);
+        char *name = dest ? g_filename_from_uri(dest, NULL, NULL) : NULL;
+        GtkWidget *row = gtk_label_new(name ? name : "Download in progress");
+        gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+        g_free(name);
+    }
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void download_started(WebKitWebContext *context, WebKitDownload *download,
+                             Browser *browser) {
+    (void)context;
+    const char *filename = webkit_download_get_suggested_filename(download);
+    const char *downloads_dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    if (!downloads_dir) downloads_dir = g_get_home_dir();
+    char *path = g_build_filename(downloads_dir,
+                                  filename ? filename : "download", NULL);
+    char *uri = g_filename_to_uri(path, NULL, NULL);
+    if (uri) {
+        webkit_download_set_allow_overwrite(download, TRUE);
+        webkit_download_set_destination(download, uri);
+    }
+    GList *items = g_object_get_data(G_OBJECT(browser->app), "downloads");
+    items = g_list_append(items, g_object_ref(download));
+    g_object_set_data(G_OBJECT(browser->app), "downloads", items);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Download started");
+    g_free(uri);
+    g_free(path);
+}
+
+static void reader_finished(GObject *object, GAsyncResult *result,
+                            gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    char *content = value ? jsc_value_to_string(value) : NULL;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Reader");
+    gtk_window_set_default_size(GTK_WINDOW(window), 760, 820);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    GtkWidget *text = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(text), 36);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(text), 36);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(text), 28);
+    gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(text), 28);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)),
+                             content ? content : (error ? error->message : "No readable text found."),
+                             -1);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), text);
+    gtk_window_set_child(GTK_WINDOW(window), scroll);
+    gtk_window_present(GTK_WINDOW(window));
+    if (value) g_object_unref(value);
+    g_free(content);
+    g_clear_error(&error);
+}
+
+static void open_reader(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    const char *script =
+        "(()=>{const a=document.querySelector('article')||document.querySelector('main')||document.body;"
+        "return (a.innerText||'').trim();})()";
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL,
+                                        reader_finished, browser);
+}
+
+static void apply_element_rule(GtkButton *button, gpointer user_data) {
+    (void)button;
+    gpointer *data = user_data;
+    Browser *browser = data[0];
+    GtkWidget *entry = data[1];
+    const char *selector = gtk_editable_get_text(GTK_EDITABLE(entry));
+    if (!selector || !*selector || strlen(selector) > 512) return;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    WebKitUserContentManager *manager =
+        g_object_get_data(G_OBJECT(view), "content-manager");
+    if (!manager) return;
+    char *css = g_strdup_printf("%s { display:none !important; visibility:hidden !important; }", selector);
+    WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new(
+        css, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+    webkit_user_content_manager_add_style_sheet(manager, sheet);
+    webkit_user_style_sheet_unref(sheet);
+    g_free(css);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Element hiding rule applied to this tab");
+}
+
+static void show_element_hider(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Hide page element");
+    gtk_window_set_default_size(GTK_WINDOW(window), 460, 120);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "CSS selector, e.g. .sidebar");
+    GtkWidget *apply = gtk_button_new_with_label("Hide");
+    gpointer *data = g_new(gpointer, 2);
+    data[0] = browser;
+    data[1] = entry;
+    g_object_set_data_full(G_OBJECT(apply), "rule-data", data, g_free);
+    g_signal_connect(apply, "clicked", G_CALLBACK(apply_element_rule), data);
+    gtk_box_append(GTK_BOX(box), entry);
+    gtk_box_append(GTK_BOX(box), apply);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void install_privacy_tools(WebKitWebView *view) {
+    WebKitUserContentManager *manager = webkit_user_content_manager_new();
+    WebKitUserScript *script = webkit_user_script_new(
+        privacy_script, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(manager, script);
+    webkit_user_script_unref(script);
+    g_object_set_data_full(G_OBJECT(view), "content-manager",
+                           g_object_ref(manager), g_object_unref);
+    g_object_unref(manager);
+    webkit_web_view_set_user_content_manager(view, manager);
+}
+
 static void navigate(Browser *browser, const char *text) {
     WebKitWebView *view = current_view(browser);
     if (!view) return;
@@ -253,6 +418,7 @@ static void close_tab(GtkButton *button, gpointer user_data) {
 
 static void add_tab(Browser *browser, const char *uri) {
     WebKitWebView *view = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    install_privacy_tools(view);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
     g_object_set_data(G_OBJECT(view), "browser", browser);
@@ -386,9 +552,15 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *bookmark = gtk_button_new_from_icon_name("starred-symbolic");
     GtkWidget *bookmarks = gtk_button_new_from_icon_name("user-bookmarks-symbolic");
     GtkWidget *history = gtk_button_new_from_icon_name("document-open-recent-symbolic");
+    GtkWidget *downloads = gtk_button_new_from_icon_name("folder-download-symbolic");
+    GtkWidget *reader = gtk_button_new_from_icon_name("view-readermode-symbolic");
+    GtkWidget *hide_element = gtk_button_new_from_icon_name("view-reveal-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
     gtk_widget_set_tooltip_text(history, "Show history");
+    gtk_widget_set_tooltip_text(downloads, "Downloads");
+    gtk_widget_set_tooltip_text(reader, "Reader mode");
+    gtk_widget_set_tooltip_text(hide_element, "Hide an element");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -400,6 +572,9 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), bookmark);
     gtk_box_append(GTK_BOX(header), bookmarks);
     gtk_box_append(GTK_BOX(header), history);
+    gtk_box_append(GTK_BOX(header), downloads);
+    gtk_box_append(GTK_BOX(header), reader);
+    gtk_box_append(GTK_BOX(header), hide_element);
     gtk_box_append(GTK_BOX(header), add);
 
     browser->tabs = gtk_notebook_new();
@@ -422,6 +597,9 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(bookmark, "clicked", G_CALLBACK(add_bookmark), browser);
     g_signal_connect(bookmarks, "clicked", G_CALLBACK(show_bookmarks), browser);
     g_signal_connect(history, "clicked", G_CALLBACK(show_history), browser);
+    g_signal_connect(downloads, "clicked", G_CALLBACK(show_downloads), browser);
+    g_signal_connect(reader, "clicked", G_CALLBACK(open_reader), browser);
+    g_signal_connect(hide_element, "clicked", G_CALLBACK(show_element_hider), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 
@@ -429,6 +607,8 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(keys, "key-pressed", G_CALLBACK(key_pressed), browser);
     gtk_widget_add_controller(browser->window, keys);
 
+    g_signal_connect(webkit_web_context_get_default(), "download-started",
+                     G_CALLBACK(download_started), browser);
     restore_session(browser);
     gtk_window_present(GTK_WINDOW(browser->window));
 }
