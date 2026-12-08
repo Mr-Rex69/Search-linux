@@ -44,6 +44,7 @@ typedef struct {
     GPtrArray *downloads;
     GtkWidget *downloads_window;
     GtkWidget *downloads_list;
+    gboolean allow_popups;
 } Browser;
 
 typedef struct {
@@ -1213,6 +1214,238 @@ static void add_tab(Browser *browser, const char *uri) {
     add_tab_full(browser, uri, FALSE);
 }
 
+typedef struct {
+    Browser *browser;
+    WebKitPermissionRequest *request;
+    GtkWidget *window;
+    char *origin;
+    char *permission_key;
+    gboolean private_tab;
+} PermissionPromptContext;
+
+static char *permission_group_for_origin(const char *origin) {
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, origin, -1);
+    char *group = g_strdup_printf("site-permissions-%s", hash);
+    g_free(hash);
+    return group;
+}
+
+static char *permission_display_name(const char *type_name) {
+    if (g_strrstr(type_name, "Geolocation")) return g_strdup("Location");
+    if (g_strrstr(type_name, "Notification")) return g_strdup("Notifications");
+    if (g_strrstr(type_name, "UserMedia")) return g_strdup("Camera / microphone");
+    if (g_strrstr(type_name, "Clipboard")) return g_strdup("Clipboard access");
+    if (g_strrstr(type_name, "DeviceInfo")) return g_strdup("Device information");
+    if (g_strrstr(type_name, "PointerLock")) return g_strdup("Pointer lock");
+    return g_strdup("Browser feature");
+}
+
+static void permission_prompt_finish(GtkButton *button, gpointer user_data) {
+    PermissionPromptContext *context = user_data;
+    gboolean allow = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "allow"));
+    if (allow) webkit_permission_request_allow(context->request);
+    else webkit_permission_request_deny(context->request);
+
+    if (!context->private_tab) {
+        char *group = permission_group_for_origin(context->origin);
+        g_key_file_set_string(context->browser->state, group, "origin",
+                              context->origin);
+        g_key_file_set_boolean(context->browser->state, group,
+                               context->permission_key, allow);
+        save_session(context->browser);
+        g_free(group);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_object_unref(context->request);
+    g_free(context->origin);
+    g_free(context->permission_key);
+    g_free(context);
+}
+
+static gboolean permission_request(WebKitWebView *view,
+                                   WebKitPermissionRequest *request,
+                                   Browser *browser) {
+    const char *uri = webkit_web_view_get_uri(view);
+    GError *error = NULL;
+    GUri *parsed = uri ? g_uri_parse(uri, G_URI_FLAGS_PARSE_RELAXED, &error) : NULL;
+    const char *scheme = parsed ? g_uri_get_scheme(parsed) : NULL;
+    const char *host = parsed ? g_uri_get_host(parsed) : NULL;
+    if (!scheme || !host || !*host) {
+        webkit_permission_request_deny(request);
+        if (parsed) g_uri_unref(parsed);
+        g_clear_error(&error);
+        return TRUE;
+    }
+    char *origin = g_strdup_printf("%s://%s%s%d",
+        scheme, host, g_uri_get_port(parsed) > 0 ? ":" : "",
+        g_uri_get_port(parsed) > 0 ? g_uri_get_port(parsed) : 0);
+    if (g_uri_get_port(parsed) <= 0) {
+        g_free(origin);
+        origin = g_strdup_printf("%s://%s", scheme, host);
+    }
+    g_uri_unref(parsed);
+    g_clear_error(&error);
+
+    const char *type_name = G_OBJECT_TYPE_NAME(request);
+    char *group = permission_group_for_origin(origin);
+    gboolean private_tab = view_is_private(view);
+    if (!private_tab && g_key_file_has_key(browser->state, group, type_name, NULL)) {
+        gboolean allowed = g_key_file_get_boolean(browser->state, group,
+                                                   type_name, NULL);
+        if (allowed) webkit_permission_request_allow(request);
+        else webkit_permission_request_deny(request);
+        g_free(group);
+        g_free(origin);
+        return TRUE;
+    }
+    g_free(group);
+
+    char *feature = permission_display_name(type_name);
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Site permission request");
+    gtk_window_set_default_size(GTK_WINDOW(window), 420, 190);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 16);
+    gtk_widget_set_margin_end(root, 16);
+    gtk_widget_set_margin_top(root, 16);
+    gtk_widget_set_margin_bottom(root, 16);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    char *message = g_strdup_printf("%s is requesting %s.", origin, feature);
+    GtkWidget *label = gtk_label_new(message);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(root), label);
+    GtkWidget *hint = gtk_label_new(private_tab
+        ? "This decision will not be saved in private browsing."
+        : "Your choice will be remembered for this site.");
+    gtk_box_append(GTK_BOX(root), hint);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *deny = gtk_button_new_with_label("Deny");
+    GtkWidget *allow = gtk_button_new_with_label("Allow");
+    gtk_box_append(GTK_BOX(actions), deny);
+    gtk_box_append(GTK_BOX(actions), allow);
+    gtk_box_append(GTK_BOX(root), actions);
+
+    PermissionPromptContext *context = g_new0(PermissionPromptContext, 1);
+    context->browser = browser;
+    context->request = g_object_ref(request);
+    context->window = window;
+    context->origin = origin;
+    context->permission_key = g_strdup(type_name);
+    context->private_tab = private_tab;
+    g_object_set_data(G_OBJECT(deny), "allow", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(allow), "allow", GINT_TO_POINTER(TRUE));
+    g_signal_connect(deny, "clicked", G_CALLBACK(permission_prompt_finish), context);
+    g_signal_connect(allow, "clicked", G_CALLBACK(permission_prompt_finish), context);
+    gtk_window_present(GTK_WINDOW(window));
+    g_free(message);
+    g_free(feature);
+    return TRUE;
+}
+
+static void popup_setting_toggled(GtkCheckButton *button, Browser *browser) {
+    browser->allow_popups = gtk_check_button_get_active(button);
+    g_key_file_set_boolean(browser->state, "settings", "allow-popups",
+                           browser->allow_popups);
+    save_session(browser);
+    gtk_label_set_text(GTK_LABEL(browser->status), browser->allow_popups
+        ? "Pop-ups are allowed in new tabs" : "Pop-ups are blocked");
+}
+
+static void clear_site_permissions(GtkButton *button, Browser *browser) {
+    (void)button;
+    gsize count = 0;
+    char **groups = g_key_file_get_groups(browser->state, &count);
+    for (gsize i = 0; groups && i < count; i++)
+        if (g_str_has_prefix(groups[i], "site-permissions-"))
+            g_key_file_remove_group(browser->state, groups[i], NULL);
+    g_strfreev(groups);
+    save_session(browser);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Saved site permissions cleared");
+}
+
+static void show_site_permissions(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Site permissions");
+    gtk_window_set_default_size(GTK_WINDOW(window), 560, 460);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    GtkWidget *popups = gtk_check_button_new_with_label(
+        "Allow websites to open pop-ups in new tabs");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(popups), browser->allow_popups);
+    g_signal_connect(popups, "toggled", G_CALLBACK(popup_setting_toggled), browser);
+    gtk_box_append(GTK_BOX(root), popups);
+    gtk_box_append(GTK_BOX(root), gtk_label_new(
+        "Stored site permissions (location, notifications, camera and microphone, and other WebKit requests):"));
+
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(root), scroll);
+
+    gsize count = 0;
+    char **groups = g_key_file_get_groups(browser->state, &count);
+    for (gsize i = 0; groups && i < count; i++) {
+        if (!g_str_has_prefix(groups[i], "site-permissions-")) continue;
+        char *origin = g_key_file_get_string(browser->state, groups[i], "origin", NULL);
+        if (!origin) continue;
+        gsize keys_count = 0;
+        char **keys = g_key_file_get_keys(browser->state, groups[i], &keys_count, NULL);
+        GString *summary = g_string_new(NULL);
+        for (gsize k = 0; keys && k < keys_count; k++) {
+            if (g_str_equal(keys[k], "origin")) continue;
+            gboolean allowed = g_key_file_get_boolean(browser->state,
+                groups[i], keys[k], NULL);
+            char *feature = permission_display_name(keys[k]);
+            if (summary->len) g_string_append(summary, " · ");
+            g_string_append_printf(summary, "%s: %s", feature,
+                                   allowed ? "Allowed" : "Denied");
+            g_free(feature);
+        }
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        GtkWidget *site = gtk_label_new(origin);
+        gtk_label_set_xalign(GTK_LABEL(site), 0.0f);
+        gtk_widget_add_css_class(site, "heading");
+        GtkWidget *details = gtk_label_new(summary->str);
+        gtk_label_set_xalign(GTK_LABEL(details), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(details), TRUE);
+        gtk_box_append(GTK_BOX(row), site);
+        gtk_box_append(GTK_BOX(row), details);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+        g_string_free(summary, TRUE);
+        g_strfreev(keys);
+        g_free(origin);
+    }
+    g_strfreev(groups);
+    GtkWidget *clear = gtk_button_new_with_label("Clear saved site permissions");
+    gtk_box_append(GTK_BOX(root), clear);
+    g_signal_connect(clear, "clicked", G_CALLBACK(clear_site_permissions), browser);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static WebKitWebView *create_popup(WebKitWebView *parent, WebKitNavigationAction *action,
+                                   Browser *browser) {
+    (void)action;
+    if (!browser->allow_popups) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Pop-up blocked");
+        return NULL;
+    }
+    gboolean private_tab = view_is_private(parent);
+    add_tab_full(browser, "about:blank", private_tab);
+    return current_view(browser);
+}
+
 static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab) {
     WebKitWebView *view = WEBKIT_WEB_VIEW(private_tab
         ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
@@ -1261,6 +1494,9 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
     g_signal_connect(view, "notify::uri", G_CALLBACK(update_address), browser);
     g_signal_connect(view, "notify::title", G_CALLBACK(update_title), browser);
     g_signal_connect(view, "load-changed", G_CALLBACK(page_load_changed), browser);
+    g_signal_connect(view, "permission-request",
+                     G_CALLBACK(permission_request), browser);
+    g_signal_connect(view, "create", G_CALLBACK(create_popup), browser);
     webkit_web_view_load_uri(view, uri ? uri : "about:blank");
     save_session(browser);
 }
@@ -2109,6 +2345,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *pip = gtk_button_new_from_icon_name("media-playback-start-symbolic");
     GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
     GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
+    GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(tab_group, "Assign current tab to a group");
@@ -2121,6 +2358,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_tooltip_text(pip, "Picture-in-picture");
     gtk_widget_set_tooltip_text(passwords, "Password manager (system keyring)");
     gtk_widget_set_tooltip_text(filters, "Content filter lists");
+    gtk_widget_set_tooltip_text(site_permissions, "Site permissions and pop-up controls");
     gtk_widget_set_tooltip_text(private_tab, "New private tab (Ctrl+Shift+N)");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
@@ -2141,6 +2379,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), pip);
     gtk_box_append(GTK_BOX(header), passwords);
     gtk_box_append(GTK_BOX(header), filters);
+    gtk_box_append(GTK_BOX(header), site_permissions);
     gtk_box_append(GTK_BOX(header), private_tab);
     gtk_box_append(GTK_BOX(header), add);
 
@@ -2173,6 +2412,8 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
     g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
     g_signal_connect(filters, "clicked", G_CALLBACK(show_filter_manager), browser);
+    g_signal_connect(site_permissions, "clicked",
+                     G_CALLBACK(show_site_permissions), browser);
     g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
@@ -2202,6 +2443,8 @@ int main(int argc, char **argv) {
     g_mkdir_with_parents(data_dir, 0700);
     browser.state_path = g_build_filename(data_dir, "state.ini", NULL);
     g_key_file_load_from_file(browser.state, browser.state_path, G_KEY_FILE_KEEP_COMMENTS, NULL);
+    browser.allow_popups = g_key_file_get_boolean(browser.state,
+        "settings", "allow-popups", NULL);
     g_free(data_dir);
 
     browser.app = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
