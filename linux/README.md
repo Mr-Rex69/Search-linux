@@ -6,7 +6,7 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Current status
 
-**Early foundation / not feature complete.** The native browser shell now includes WebKitGTK rendering, address/search, back/forward/reload, closable tabs, tab titles, keyboard shortcuts, and local session restoration. Bookmark/history interfaces and advanced browser features remain in progress.
+**Early foundation / not feature complete.** The native browser shell now includes WebKitGTK rendering, address/search, back/forward/reload, closable tabs, tab titles, keyboard shortcuts, local session restoration, persistent bookmarks, and a history viewer. Advanced browser features remain in progress.
 
 ## Dependencies (Arch Linux / CachyOS)
 
@@ -44,7 +44,7 @@ File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG 
 ## Planned milestones
 
 1. Native GTK4 + WebKitGTK browser shell (current).
-2. Persistent tabs, pinned tabs, session restore, bookmarks and history.
+2. Persistent tabs, pinned tabs, session restore, bookmarks and history (basic session/bookmark/history foundations are implemented).
 3. Per-site content blocking and element hiding.
 4. Reading mode, downloads, picture-in-picture and split view.
 5. Secret Service password storage and import/export.
