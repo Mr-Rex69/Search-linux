@@ -61,18 +61,22 @@ char *filters_convert_abp(const char *contents, FilterParseStats *stats) {
             continue;
         }
 
-        char *escaped = g_regex_escape_string(domain, -1);
+        char *escaped_domain = g_regex_escape_string(domain, -1);
+        char *pattern = g_strdup_printf(
+            "^https?://([^/]+\\\\.)?%s([/:?#]|$)", escaped_domain);
+        char *json_pattern = g_strescape(pattern, NULL);
         if (!first) g_string_append_c(json, ',');
         g_string_append_printf(json,
-            "{\"trigger\":{\"url-filter\":\"^https?://([^/]+\\\\.)?%s([/:?#]|$)\"",
-            escaped);
+            "{\"trigger\":{\"url-filter\":\"%s\"", json_pattern);
         if (third_party)
             g_string_append(json, ",\"load-type\":[\"third-party\"]");
         g_string_append(json,
             "},\"action\":{\"type\":\"block\"}}");
         first = FALSE;
         stats->accepted++;
-        g_free(escaped);
+        g_free(json_pattern);
+        g_free(pattern);
+        g_free(escaped_domain);
         g_free(domain);
     }
     g_string_append_c(json, ']');
