@@ -48,6 +48,7 @@ typedef struct {
     char *search_engine;
     char *homepage;
     gboolean use_homepage_new_tabs;
+    char *startup_mode;
 } Browser;
 
 typedef struct {
@@ -1804,6 +1805,15 @@ static gboolean window_close(GtkWindow *window, Browser *browser) {
 }
 
 static void restore_session(Browser *browser) {
+    if (g_strcmp0(browser->startup_mode, "homepage") == 0) {
+        add_tab(browser, browser->homepage && *browser->homepage
+            ? browser->homepage : "about:blank");
+        return;
+    }
+    if (g_strcmp0(browser->startup_mode, "blank") == 0) {
+        add_tab(browser, "about:blank");
+        return;
+    }
     GError *error = NULL;
     gsize count = 0;
     char **uris = g_key_file_get_string_list(browser->state, "session", "tabs",
@@ -2466,6 +2476,7 @@ static void browser_settings_save(GtkButton *button, gpointer user_data) {
     GtkWidget *engine = data[1];
     GtkWidget *homepage = data[2];
     GtkWidget *new_tabs = data[3];
+    GtkWidget *startup = data[4];
     const char *engines[] = {"DuckDuckGo", "Google", "Brave"};
     guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(engine));
     g_free(browser->search_engine);
@@ -2475,12 +2486,19 @@ static void browser_settings_save(GtkButton *button, gpointer user_data) {
     g_strstrip(browser->homepage);
     browser->use_homepage_new_tabs =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(new_tabs));
+    const char *startup_modes[] = {"restore", "homepage", "blank"};
+    guint startup_selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(startup));
+    g_free(browser->startup_mode);
+    browser->startup_mode = g_strdup(startup_modes[startup_selected < 3
+        ? startup_selected : 0]);
     g_key_file_set_string(browser->state, "settings", "search-engine",
                           browser->search_engine);
     g_key_file_set_string(browser->state, "settings", "homepage",
                           browser->homepage);
     g_key_file_set_boolean(browser->state, "settings", "homepage-new-tabs",
                            browser->use_homepage_new_tabs);
+    g_key_file_set_string(browser->state, "settings", "startup-mode",
+                          browser->startup_mode);
     save_session(browser);
     gtk_label_set_text(GTK_LABEL(browser->status), "Browser settings saved");
     GtkWindow *window = g_object_get_data(G_OBJECT(button), "settings-window");
@@ -2525,6 +2543,19 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_check_button_set_active(GTK_CHECK_BUTTON(new_tabs),
                                 browser->use_homepage_new_tabs);
     gtk_box_append(GTK_BOX(root), new_tabs);
+    GtkWidget *startup_label = gtk_label_new("When the browser starts");
+    gtk_label_set_xalign(GTK_LABEL(startup_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), startup_label);
+    const char *startup_options[] = {
+        "Restore previous session", "Open homepage", "Open a blank page", NULL
+    };
+    GtkStringList *startup_model = gtk_string_list_new(startup_options);
+    GtkWidget *startup = gtk_drop_down_new(G_LIST_MODEL(startup_model), NULL);
+    guint startup_selected = g_strcmp0(browser->startup_mode, "homepage") == 0 ? 1
+        : g_strcmp0(browser->startup_mode, "blank") == 0 ? 2 : 0;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(startup), startup_selected);
+    gtk_box_append(GTK_BOX(root), startup);
+
     GtkWidget *note = gtk_label_new(
         "Search engine changes apply to searches entered in the address bar. "
         "Leave the homepage empty to use a blank new tab.");
@@ -2534,8 +2565,9 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_box_append(GTK_BOX(root), note);
 
     GtkWidget *save = gtk_button_new_with_label("Save settings");
-    gpointer *data = g_new0(gpointer, 4);
-    data[0] = browser; data[1] = engine; data[2] = homepage; data[3] = new_tabs;
+    gpointer *data = g_new0(gpointer, 5);
+    data[0] = browser; data[1] = engine; data[2] = homepage;
+    data[3] = new_tabs; data[4] = startup;
     g_object_set_data_full(G_OBJECT(window), "settings-data", data, g_free);
     g_object_set_data(G_OBJECT(save), "settings-window", window);
     g_signal_connect(save, "clicked", G_CALLBACK(browser_settings_save), data);
@@ -2721,6 +2753,9 @@ int main(int argc, char **argv) {
     if (!browser.homepage) browser.homepage = g_strdup("");
     browser.use_homepage_new_tabs = g_key_file_get_boolean(browser.state,
         "settings", "homepage-new-tabs", NULL);
+    browser.startup_mode = g_key_file_get_string(browser.state,
+        "settings", "startup-mode", NULL);
+    if (!browser.startup_mode) browser.startup_mode = g_strdup("restore");
     g_free(data_dir);
 
     browser.app = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
@@ -2738,6 +2773,7 @@ int main(int argc, char **argv) {
     g_free(browser.filter_lists_path);
     g_free(browser.search_engine);
     g_free(browser.homepage);
+    g_free(browser.startup_mode);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
     return status;
