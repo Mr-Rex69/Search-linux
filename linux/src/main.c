@@ -1703,6 +1703,13 @@ static void split_toggle(GtkButton *button, Browser *browser) {
             ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
                            split_session, NULL)
             : webkit_web_view_new();
+        g_object_set_data(G_OBJECT(browser->split_view), "private-tab",
+                          GINT_TO_POINTER(view_is_private(active_for_split)));
+        g_object_set_data(G_OBJECT(browser->split_view), "browser", browser);
+        g_signal_connect(browser->split_view, "permission-request",
+                         G_CALLBACK(permission_request), browser);
+        g_signal_connect(browser->split_view, "create",
+                         G_CALLBACK(create_popup), browser);
         WebKitUserContentManager *manager =
             webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
         install_privacy_tools(manager);
