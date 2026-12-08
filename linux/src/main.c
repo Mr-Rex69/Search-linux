@@ -357,17 +357,13 @@ static void show_element_hider(GtkButton *button, Browser *browser) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
-static void install_privacy_tools(WebKitWebView *view) {
-    WebKitUserContentManager *manager = webkit_user_content_manager_new();
+static void install_privacy_tools(WebKitUserContentManager *manager) {
     WebKitUserScript *script = webkit_user_script_new(
         privacy_script, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
     webkit_user_content_manager_add_script(manager, script);
     webkit_user_script_unref(script);
-    g_object_set_data_full(G_OBJECT(view), "content-manager",
-                           g_object_ref(manager), g_object_unref);
-    g_object_unref(manager);
-    webkit_web_view_set_user_content_manager(view, manager);
+
 }
 
 static void navigate(Browser *browser, const char *text) {
@@ -417,8 +413,13 @@ static void close_tab(GtkButton *button, gpointer user_data) {
 }
 
 static void add_tab(Browser *browser, const char *uri) {
-    WebKitWebView *view = WEBKIT_WEB_VIEW(webkit_web_view_new());
-    install_privacy_tools(view);
+    WebKitUserContentManager *manager = webkit_user_content_manager_new();
+    install_privacy_tools(manager);
+    WebKitWebView *view = WEBKIT_WEB_VIEW(
+        webkit_web_view_new_with_user_content_manager(manager));
+    g_object_set_data_full(G_OBJECT(view), "content-manager",
+                           g_object_ref(manager), g_object_unref);
+    g_object_unref(manager);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
     g_object_set_data(G_OBJECT(view), "browser", browser);
