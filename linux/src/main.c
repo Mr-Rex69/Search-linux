@@ -130,47 +130,175 @@ static void update_title(WebKitWebView *view, GParamSpec *pspec, Browser *browse
 }
 
 
+typedef struct {
+    Browser *browser;
+    char *group;
+} SavedListContext;
+
+static void remove_saved_uri(SavedListContext *context, const char *uri) {
+    gsize count = 0;
+    char **items = g_key_file_get_string_list(context->browser->state,
+        context->group, "items", &count, NULL);
+    GPtrArray *kept = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; items && i < count; i++) {
+        if (g_strcmp0(items[i], uri) != 0)
+            g_ptr_array_add(kept, g_strdup(items[i]));
+    }
+    g_ptr_array_add(kept, NULL);
+    if (kept->len > 1) {
+        g_key_file_set_string_list(context->browser->state, context->group,
+            "items", (const gchar * const *)kept->pdata, kept->len - 1);
+    } else {
+        g_key_file_remove_key(context->browser->state, context->group, "items", NULL);
+    }
+    g_strfreev(items);
+    g_ptr_array_unref(kept);
+    save_session(context->browser);
+}
+
+static gboolean saved_row_filter(GtkListBoxRow *row, gpointer user_data) {
+    SavedListContext *context = user_data;
+    GtkWidget *box = gtk_list_box_row_get_child(row);
+    GtkWidget *label = box ? gtk_widget_get_first_child(box) : NULL;
+    const char *uri = label ? gtk_label_get_text(GTK_LABEL(label)) : "";
+    GtkWidget *list = gtk_widget_get_parent(GTK_WIDGET(row));
+    GtkWidget *search = list ? g_object_get_data(G_OBJECT(list), "saved-search") : NULL;
+    const char *query = search
+        ? gtk_editable_get_text(GTK_EDITABLE(search)) : "";
+    if (!query || !*query) return TRUE;
+    char *folded_uri = g_utf8_casefold(uri, -1);
+    char *folded_query = g_utf8_casefold(query, -1);
+    gboolean visible = strstr(folded_uri, folded_query) != NULL;
+    g_free(folded_uri);
+    g_free(folded_query);
+    (void)context;
+    return visible;
+}
+
+static void saved_search_changed(GtkSearchEntry *entry, GtkListBox *list) {
+    (void)entry;
+    gtk_list_box_invalidate_filter(list);
+}
+
+static void saved_remove_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkListBoxRow *row = GTK_LIST_BOX_ROW(user_data);
+    GtkWidget *list = gtk_widget_get_parent(GTK_WIDGET(row));
+    SavedListContext *context = list
+        ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *uri = g_object_get_data(G_OBJECT(row), "saved-uri");
+    if (!context || !uri) return;
+    char *uri_copy = g_strdup(uri);
+    remove_saved_uri(context, uri_copy);
+    gtk_list_box_remove(GTK_LIST_BOX(list), GTK_WIDGET(row));
+    g_free(uri_copy);
+}
+
 static void saved_row_activated(GtkListBox *list, GtkListBoxRow *row,
                                 Browser *browser) {
     (void)list;
-    GtkWidget *label = gtk_list_box_row_get_child(row);
-    const char *uri = gtk_label_get_text(GTK_LABEL(label));
+    const char *uri = g_object_get_data(G_OBJECT(row), "saved-uri");
+    if (!uri) return;
     navigate(browser, uri);
     gtk_widget_grab_focus(browser->address);
+}
+
+static void clear_saved_items(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkListBox *list = GTK_LIST_BOX(user_data);
+    SavedListContext *context =
+        g_object_get_data(G_OBJECT(list), "saved-context");
+    if (!context) return;
+    g_key_file_remove_key(context->browser->state, context->group, "items", NULL);
+    save_session(context->browser);
+    GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(list));
+    while (child) {
+        GtkWidget *next = gtk_widget_get_next_sibling(child);
+        gtk_list_box_remove(list, child);
+        child = next;
+    }
+    gtk_label_set_text(GTK_LABEL(context->browser->status),
+        g_strcmp0(context->group, "history") == 0
+            ? "Browsing history cleared" : "Bookmarks cleared");
+}
+
+static void saved_context_free(gpointer data) {
+    SavedListContext *context = data;
+    if (!context) return;
+    g_free(context->group);
+    g_free(context);
 }
 
 static void show_saved_items(Browser *browser, const char *group,
                              const char *title) {
     GtkWidget *dialog = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(dialog), title);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 560, 480);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 620, 520);
     gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
     gtk_window_set_modal(GTK_WINDOW(dialog), FALSE);
 
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+    gtk_window_set_child(GTK_WINDOW(dialog), root);
+
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *search = gtk_search_entry_new();
+    gtk_widget_set_hexpand(search, TRUE);
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(search),
+                                           "Search saved addresses");
+    GtkWidget *clear = gtk_button_new_with_label("Clear all");
+    gtk_box_append(GTK_BOX(toolbar), search);
+    gtk_box_append(GTK_BOX(toolbar), clear);
+    gtk_box_append(GTK_BOX(root), toolbar);
+
     GtkWidget *scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
-                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
     GtkWidget *list = gtk_list_box_new();
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_SINGLE);
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
-    gtk_window_set_child(GTK_WINDOW(dialog), scroll);
+    gtk_box_append(GTK_BOX(root), scroll);
+
+    SavedListContext *context = g_new0(SavedListContext, 1);
+    context->browser = browser;
+    context->group = g_strdup(group);
+    g_object_set_data_full(G_OBJECT(list), "saved-context",
+                           context, saved_context_free);
+    g_object_set_data(G_OBJECT(list), "saved-search", search);
+    gtk_list_box_set_filter_func(GTK_LIST_BOX(list), saved_row_filter,
+                                 context, NULL);
+    g_signal_connect(search, "search-changed",
+                     G_CALLBACK(saved_search_changed), list);
+    g_signal_connect(clear, "clicked",
+                     G_CALLBACK(clear_saved_items), list);
 
     gsize count = 0;
-    GError *error = NULL;
     char **items = g_key_file_get_string_list(browser->state, group, "items",
-                                               &count, &error);
-    g_clear_error(&error);
+                                               &count, NULL);
     for (gsize i = 0; items && i < count; i++) {
         GtkWidget *row = gtk_list_box_row_new();
+        GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         GtkWidget *label = gtk_label_new(items[i]);
         gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
         gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
-        gtk_widget_set_margin_start(label, 12);
-        gtk_widget_set_margin_end(label, 12);
-        gtk_widget_set_margin_top(label, 10);
-        gtk_widget_set_margin_bottom(label, 10);
-        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), label);
+        gtk_widget_set_hexpand(label, TRUE);
+        gtk_widget_set_margin_start(label, 8);
+        gtk_widget_set_margin_top(label, 8);
+        gtk_widget_set_margin_bottom(label, 8);
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        gtk_widget_set_valign(remove, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(row_box), label);
+        gtk_box_append(GTK_BOX(row_box), remove);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), row_box);
+        g_object_set_data_full(G_OBJECT(row), "saved-uri",
+                               g_strdup(items[i]), g_free);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
+        g_signal_connect(remove, "clicked",
+                         G_CALLBACK(saved_remove_clicked), row);
     }
     g_strfreev(items);
     g_signal_connect(list, "row-activated",
