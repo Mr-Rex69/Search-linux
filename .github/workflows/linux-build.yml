@@ -1,0 +1,30 @@
+name: Linux build
+
+on:
+  push:
+    branches: [main, "linux/**"]
+    paths:
+      - "linux/**"
+      - ".github/workflows/linux-build.yml"
+  pull_request:
+    paths:
+      - "linux/**"
+      - ".github/workflows/linux-build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm base-devel meson ninja pkgconf gtk4 webkitgtk-6.0
+      - name: Configure
+        run: meson setup build-linux linux
+      - name: Compile
+        run: meson compile -C build-linux
+      - name: Run tests
+        run: meson test -C build-linux --print-errorlogs
