@@ -6,7 +6,7 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Current status
 
-**Early foundation / not feature complete.** The native browser shell now includes WebKitGTK rendering, address/search, back/forward/reload, closable tabs, tab titles, keyboard shortcuts, local session restoration, persistent bookmarks, and a history viewer. Advanced browser features remain in progress.
+**Early foundation / not feature complete.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, keyboard shortcuts, local session restoration, persistent bookmarks, and a history viewer. It also has an early built-in WebKit content filter, cosmetic hiding, a per-tab CSS selector hider, a downloads window, and a text-focused reader window. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
 
 ## Dependencies (Arch Linux / CachyOS)
 
@@ -45,8 +45,8 @@ File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG 
 
 1. Native GTK4 + WebKitGTK browser shell (current).
 2. Persistent tabs, pinned tabs, session restore, bookmarks and history (basic session/bookmark/history foundations are implemented).
-3. Stronger network-level content filtering, filter-list subscriptions, and persistent per-site element hiding.
-4. Reader view and a basic downloads window are implemented; picture-in-picture and split view remain planned.
+3. Built-in WebKit content-extension filters are being compiled and applied. ABP/uBlock filter syntax, remote list subscriptions, filter management UI, and persistent per-site element hiding remain future work.
+4. Basic reader view and downloads window, split view, and pinned tabs are implemented. PiP depends on WebKitGTK and site support and still needs runtime validation.
 5. Secret Service password storage and import/export.
 6. Extension support investigation against WebKitGTK's supported extension APIs.
 7. Arch packaging, Flatpak packaging, accessibility and automated tests.
