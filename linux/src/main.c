@@ -1567,6 +1567,32 @@ static WebKitWebView *create_popup(WebKitWebView *parent, WebKitNavigationAction
     return current_view(browser);
 }
 
+static gboolean handle_pdf_response(WebKitWebView *view,
+                                      WebKitPolicyDecision *decision,
+                                      WebKitPolicyDecisionType type,
+                                      Browser *browser) {
+    if (type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return FALSE;
+    WebKitResponsePolicyDecision *response =
+        WEBKIT_RESPONSE_POLICY_DECISION(decision);
+    if (!webkit_response_policy_decision_is_main_frame_main_resource(response))
+        return FALSE;
+    WebKitURIResponse *uri_response =
+        webkit_response_policy_decision_get_response(response);
+    const char *mime = uri_response
+        ? webkit_uri_response_get_mime_type(uri_response) : NULL;
+    gboolean is_pdf = mime &&
+        (g_ascii_strcasecmp(mime, "application/pdf") == 0 ||
+         g_ascii_strcasecmp(mime, "application/x-pdf") == 0);
+    if (!is_pdf || webkit_response_policy_decision_is_mime_type_supported(response))
+        return FALSE;
+
+    webkit_policy_decision_download(decision);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+        "This WebKit build cannot display the PDF; downloading it instead");
+    (void)view;
+    return TRUE;
+}
+
 static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab) {
     WebKitWebView *view = WEBKIT_WEB_VIEW(private_tab
         ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
@@ -1615,6 +1641,7 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
     g_signal_connect(view, "notify::uri", G_CALLBACK(update_address), browser);
     g_signal_connect(view, "notify::title", G_CALLBACK(update_title), browser);
     g_signal_connect(view, "load-changed", G_CALLBACK(page_load_changed), browser);
+    g_signal_connect(view, "decide-policy", G_CALLBACK(handle_pdf_response), browser);
     g_signal_connect(view, "permission-request",
                      G_CALLBACK(permission_request), browser);
     g_signal_connect(view, "create", G_CALLBACK(create_popup), browser);
@@ -1827,7 +1854,9 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         g_object_set_data(G_OBJECT(browser->split_view), "private-tab",
                           GINT_TO_POINTER(view_is_private(active_for_split)));
         g_object_set_data(G_OBJECT(browser->split_view), "browser", browser);
-        g_signal_connect(browser->split_view, "permission-request",
+        g_signal_connect(browser->split_view, "decide-policy",
+                     G_CALLBACK(handle_pdf_response), browser);
+    g_signal_connect(browser->split_view, "permission-request",
                          G_CALLBACK(permission_request), browser);
         g_signal_connect(browser->split_view, "create",
                          G_CALLBACK(create_popup), browser);
