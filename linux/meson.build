@@ -21,6 +21,7 @@ executable(
   'src/passwords.c',
   'src/filters.c',
   'src/userscripts.c',
+  'src/bookmarks.c',
   dependencies: [gtk, webkit, secret, soup],
   install: true,
   install_dir: get_option('bindir'),
