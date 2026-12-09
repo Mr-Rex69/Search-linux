@@ -18,7 +18,7 @@
     <name>Mr-Rex69</name>
   </developer>
   <provides>
-    < mediatype>text/html</mediatype>
+    <mediatype>text/html</mediatype>
     < mediatype>application/xhtml+xml</mediatype>
   </provides>
 </component>
