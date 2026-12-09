@@ -33,7 +33,7 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
 
     const char *path = strchr(authority, '/');
     if (!path || path == authority || strchr(path, '?') || strchr(path, '#') ||
-        strchr(path, '\')) return FALSE;
+        strchr(path, 92)) return FALSE;
     for (const char *p = authority; p < path; p++) {
         if (g_ascii_isspace(*p) || *p == '@' || *p == '%' || *p == '[' || *p == ']')
             return FALSE;
@@ -56,10 +56,11 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
         return FALSE;
 
     for (const char *p = path; *p; p++) {
-        if (g_ascii_isspace(*p) || *p == '\') return FALSE;
+        if (g_ascii_isspace(*p) || *p == 92) return FALSE;
     }
     return TRUE;
 }
+
 char **userscript_allow_list(const char *source) {
     GPtrArray *patterns = g_ptr_array_new_with_free_func(g_free);
     const char *line = source;
@@ -91,8 +92,10 @@ char **userscript_allow_list(const char *source) {
         g_free(entry);
         line = end ? end + 1 : NULL;
     }
-    if (!patterns->len) { g_ptr_array_unref(patterns); return NULL; }
+    if (!patterns->len) {
+        g_ptr_array_unref(patterns);
+        return NULL;
+    }
     g_ptr_array_add(patterns, NULL);
     return (char **)g_ptr_array_free(patterns, FALSE);
 }
-
