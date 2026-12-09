@@ -1,5 +1,6 @@
 #include "bookmarks.h"
 #include <glib.h>
+#include <string.h>
 
 static void test_export_import_folders(void) {
     GPtrArray *input = g_ptr_array_new_with_free_func(bookmark_folder_free);
