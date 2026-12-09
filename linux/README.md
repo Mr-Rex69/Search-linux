@@ -61,7 +61,7 @@ The Linux implementation should keep browsing data local by default. No analytic
 
 ### Userscripts
 
-Userscripts can be imported as local `.js` files and injected at document end on matching pages using `// @match` URL metadata. Only HTTP and HTTPS patterns with a host and path are accepted; `*://` is expanded to HTTP and HTTPS, and host wildcards are limited to `*` or a leading `*.`. Invalid schemes, credentials, malformed hosts and ports, whitespace, query strings, and fragments are rejected. The userscript manager supports per-script enable/disable and removal, with enabled state persisted. Private tabs intentionally do not run imported userscripts. This is a small WebKitGTK userscript facility, not a Chrome extension or full Tampermonkey-compatible runtime. Reload matching pages after changing script settings.
+Userscripts can be imported as local `.js` files and injected at document start or end on matching pages using `// @match` URL metadata. Only HTTP and HTTPS patterns with a host and path are accepted; `*://` is expanded to HTTP and HTTPS, and host wildcards are limited to `*` or a leading `*.`. Invalid schemes, credentials, malformed hosts and ports, whitespace, query strings, and fragments are rejected. The userscript manager supports per-script enable/disable and removal, with enabled state persisted. Private tabs intentionally do not run imported userscripts. This is a small WebKitGTK userscript facility, not a Chrome extension or full Tampermonkey-compatible runtime. Reload matching pages after changing script settings.
 
 ### Downloads
 
