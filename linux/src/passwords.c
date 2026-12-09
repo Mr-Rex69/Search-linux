@@ -34,7 +34,7 @@ char *passwords_generate(gsize length, GError **error) {
             password[written++] = alphabet[bytes[i] % alphabet_length];
         }
     }
-    password[length] = '\\0';
+    password[length] = '\0';
     return password;
 }
 
