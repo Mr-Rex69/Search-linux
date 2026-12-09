@@ -69,6 +69,7 @@ typedef struct {
     GtkWidget *password;
     GtkWidget *status;
     WebKitWebView *view;
+    char *profile_name;
 } PasswordDialog;
 
 static PasswordOperation *operation_new(PasswordDialog *dialog) {
@@ -181,9 +182,16 @@ static void save_password(GtkButton *button, gpointer user_data) {
     char *label = g_strdup_printf("Search Linux — %s (%s)", origin, username);
     PasswordOperation *operation = operation_new(dialog);
     operation_status(operation, "Saving to the system keyring…");
-    secret_password_store(&browser_password_schema, SECRET_COLLECTION_DEFAULT,
-        label, password, NULL, store_finished, operation,
-        "origin", origin, "username", username, NULL);
+    if (g_strcmp0(dialog->profile_name, "default") == 0) {
+        secret_password_store(&browser_password_schema, SECRET_COLLECTION_DEFAULT,
+            label, password, NULL, store_finished, operation,
+            "origin", origin, "username", username, NULL);
+    } else {
+        secret_password_store(&profile_password_schema, SECRET_COLLECTION_DEFAULT,
+            label, password, NULL, store_finished, operation,
+            "profile", dialog->profile_name, "origin", origin,
+            "username", username, NULL);
+    }
     g_free(label);
     g_free(origin);
     g_free(username);
@@ -214,8 +222,14 @@ static void retrieve_password(GtkButton *button, gpointer user_data) {
     if (!read_fields(dialog, &origin, &username, FALSE)) return;
     PasswordOperation *operation = operation_new(dialog);
     operation_status(operation, "Looking in the system keyring…");
-    secret_password_lookup(&browser_password_schema, NULL, lookup_finished,
-        operation, "origin", origin, "username", username, NULL);
+    if (g_strcmp0(dialog->profile_name, "default") == 0) {
+        secret_password_lookup(&browser_password_schema, NULL, lookup_finished,
+            operation, "origin", origin, "username", username, NULL);
+    } else {
+        secret_password_lookup(&profile_password_schema, NULL, lookup_finished,
+            operation, "profile", dialog->profile_name, "origin", origin,
+            "username", username, NULL);
+    }
     g_free(origin);
     g_free(username);
 }
@@ -240,8 +254,14 @@ static void delete_password(GtkButton *button, gpointer user_data) {
     if (!read_fields(dialog, &origin, &username, FALSE)) return;
     PasswordOperation *operation = operation_new(dialog);
     operation_status(operation, "Removing from the system keyring…");
-    secret_password_clear(&browser_password_schema, NULL, clear_finished,
-        operation, "origin", origin, "username", username, NULL);
+    if (g_strcmp0(dialog->profile_name, "default") == 0) {
+        secret_password_clear(&browser_password_schema, NULL, clear_finished,
+            operation, "origin", origin, "username", username, NULL);
+    } else {
+        secret_password_clear(&profile_password_schema, NULL, clear_finished,
+            operation, "profile", dialog->profile_name, "origin", origin,
+            "username", username, NULL);
+    }
     g_free(origin);
     g_free(username);
 }
@@ -323,12 +343,17 @@ static void fill_page(GtkButton *button, gpointer user_data) {
 }
 
 static void password_dialog_free(gpointer data) {
-    g_free(data);
+    PasswordDialog *dialog = data;
+    if (!dialog) return;
+    g_free(dialog->profile_name);
+    g_free(dialog);
 }
 
-void passwords_show(GtkWindow *parent, const char *initial_uri, WebKitWebView *view) {
+void passwords_show(GtkWindow *parent, const char *initial_uri,
+                    WebKitWebView *view, const char *profile_name) {
     PasswordDialog *dialog = g_new0(PasswordDialog, 1);
     dialog->view = view;
+    dialog->profile_name = g_strdup(profile_name ? profile_name : "default");
     dialog->window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(dialog->window), "Password manager");
     gtk_window_set_default_size(GTK_WINDOW(dialog->window), 520, 300);
