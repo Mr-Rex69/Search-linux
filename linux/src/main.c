@@ -3331,6 +3331,49 @@ static void user_script_remove(GtkButton *button, gpointer user_data) {
     g_free(path);
 }
 
+static void userscript_exported(GObject *source, GAsyncResult *result,
+                                gpointer user_data) {
+    UserScriptAction *action = user_data;
+    GError *error = NULL;
+    GFile *destination = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source),
+                                                      result, &error);
+    if (destination) {
+        char *source_path = g_build_filename(action->browser->userscripts_path,
+                                               action->filename, NULL);
+        GFile *source_file = g_file_new_for_path(source_path);
+        if (!g_file_copy(source_file, destination, G_FILE_COPY_OVERWRITE,
+                         NULL, NULL, NULL, &error)) {
+            gtk_label_set_text(GTK_LABEL(action->browser->status),
+                error ? error->message : "Could not export userscript");
+        } else {
+            gtk_label_set_text(GTK_LABEL(action->browser->status),
+                               "Userscript exported");
+        }
+        g_object_unref(source_file);
+        g_object_unref(destination);
+        g_free(source_path);
+    } else if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        gtk_label_set_text(GTK_LABEL(action->browser->status), error->message);
+    }
+    g_clear_error(&error);
+    user_script_action_free(action, NULL);
+    g_object_unref(source);
+}
+
+static void user_script_export(GtkButton *button, gpointer user_data) {
+    (void)button;
+    UserScriptAction *action = user_data;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Export userscript");
+    gtk_file_dialog_set_initial_name(dialog, action->filename);
+    UserScriptAction *context = g_new0(UserScriptAction, 1);
+    context->browser = action->browser;
+    context->filename = g_strdup(action->filename);
+    gtk_file_dialog_save(dialog, GTK_WINDOW(action->browser->window), NULL,
+                         userscript_exported, context);
+    g_object_unref(dialog);
+}
+
 static void show_userscript_manager(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
@@ -3390,6 +3433,7 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         gboolean enabled = !g_key_file_has_key(browser->state, "userscripts", name, NULL) ||
             g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), enabled);
+        GtkWidget *export = gtk_button_new_with_label("Export");
         GtkWidget *remove = gtk_button_new_with_label("Remove");
         char *timing_label = NULL;
         if (script_source) {
@@ -3420,6 +3464,11 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         toggle_action->filename = g_strdup(name);
         g_signal_connect_data(toggle, "toggled", G_CALLBACK(user_script_toggle),
                               toggle_action, user_script_action_free, 0);
+        UserScriptAction *export_action = g_new0(UserScriptAction, 1);
+        export_action->browser = browser;
+        export_action->filename = g_strdup(name);
+        g_signal_connect_data(export, "clicked", G_CALLBACK(user_script_export),
+                              export_action, user_script_action_free, 0);
         UserScriptAction *remove_action = g_new0(UserScriptAction, 1);
         remove_action->browser = browser;
         remove_action->filename = g_strdup(name);
@@ -3430,6 +3479,7 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         gtk_box_append(GTK_BOX(row), toggle);
         gtk_box_append(GTK_BOX(row), scope);
         gtk_box_append(GTK_BOX(row), timing);
+        gtk_box_append(GTK_BOX(row), export);
         gtk_box_append(GTK_BOX(row), remove);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
     }
