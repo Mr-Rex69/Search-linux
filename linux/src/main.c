@@ -5206,6 +5206,129 @@ static void extension_show_error(GtkWindow *parent, const char *message) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
+
+static char *extension_popup_path(Browser *browser, const char *extension_id) {
+    char *path = g_build_filename(browser->extensions_path, extension_id,
+                                  "manifest.json", NULL);
+    JsonParser *parser = json_parser_new();
+    char *popup = NULL;
+    if (json_parser_load_from_file(parser, path, NULL) &&
+        JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+        JsonObject *manifest = json_node_get_object(json_parser_get_root(parser));
+        const char *sections[] = {"action", "browser_action"};
+        for (guint i = 0; i < G_N_ELEMENTS(sections) && !popup; i++) {
+            JsonNode *section_node = json_object_get_member(manifest, sections[i]);
+            if (!section_node || !JSON_NODE_HOLDS_OBJECT(section_node)) continue;
+            JsonObject *section = json_node_get_object(section_node);
+            JsonNode *popup_node = json_object_get_member(section, "default_popup");
+            if (popup_node && JSON_NODE_HOLDS_VALUE(popup_node) &&
+                json_node_get_value_type(popup_node) == G_TYPE_STRING)
+                popup = g_strdup(json_node_get_string(popup_node));
+        }
+    }
+    g_object_unref(parser);
+    g_free(path);
+    return popup;
+}
+
+static gboolean extension_manifest_has_permission(JsonObject *manifest,
+                                                    const char *wanted) {
+    JsonNode *permissions_node = json_object_get_member(manifest, "permissions");
+    if (!permissions_node || !JSON_NODE_HOLDS_ARRAY(permissions_node)) return FALSE;
+    JsonArray *permissions = json_node_get_array(permissions_node);
+    for (guint i = 0; i < json_array_get_length(permissions); i++) {
+        JsonNode *item = json_array_get_element(permissions, i);
+        if (JSON_NODE_HOLDS_VALUE(item) &&
+            json_node_get_value_type(item) == G_TYPE_STRING &&
+            g_strcmp0(json_node_get_string(item), wanted) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static void extension_popup_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionRow *row = user_data;
+    Browser *browser = row->manager->browser;
+    char *popup_path = extension_popup_path(browser, row->extension_id);
+    if (!popup_path || !*popup_path) {
+        g_free(popup_path);
+        return;
+    }
+    char *extension_root = g_build_filename(browser->extensions_path,
+                                             row->extension_id, NULL);
+    char *html = extension_load_resource(extension_root, popup_path);
+    char *popup_file = g_build_filename(extension_root, popup_path, NULL);
+    char *base_uri = g_filename_to_uri(popup_file, NULL, NULL);
+    if (!html || !base_uri) {
+        extension_show_error(GTK_WINDOW(row->manager->window),
+                             "The extension popup could not be loaded. Check its path and file size.");
+        g_free(html);
+        g_free(base_uri);
+        g_free(popup_file);
+        g_free(extension_root);
+        g_free(popup_path);
+        return;
+    }
+
+    char *manifest_path = g_build_filename(extension_root, "manifest.json", NULL);
+    JsonParser *parser = json_parser_new();
+    if (!json_parser_load_from_file(parser, manifest_path, NULL) ||
+        !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+        extension_show_error(GTK_WINDOW(row->manager->window),
+                             "The extension manifest could not be read.");
+        g_object_unref(parser);
+        g_free(manifest_path);
+        g_free(html);
+        g_free(base_uri);
+        g_free(popup_file);
+        g_free(extension_root);
+        g_free(popup_path);
+        return;
+    }
+    JsonObject *manifest = json_node_get_object(json_parser_get_root(parser));
+    gboolean storage_permission = extension_manifest_has_permission(manifest, "storage");
+    gboolean tabs_permission = extension_manifest_has_permission(manifest, "tabs");
+    JsonGenerator *generator = json_generator_new();
+    json_generator_set_root(generator, json_parser_get_root(parser));
+    char *manifest_json = json_generator_to_data(generator, NULL);
+    char *bootstrap = extension_runtime_bootstrap(row->extension_id, manifest_json);
+
+    WebKitUserContentManager *content_manager = webkit_user_content_manager_new();
+    WebKitWebView *view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+        "user-content-manager", content_manager,
+        "network-session", browser->network_session, NULL));
+    g_object_set_data(G_OBJECT(content_manager), "browser-view", view);
+    register_extension_bridge(browser, content_manager, row->extension_id,
+                              storage_permission, tabs_permission);
+    const char *file_matches[] = {"file:///*", NULL};
+    WebKitUserScript *runtime_script = webkit_user_script_new_for_world(
+        bootstrap, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, row->extension_id,
+        file_matches, NULL);
+    webkit_user_content_manager_add_script(content_manager, runtime_script);
+    webkit_user_script_unref(runtime_script);
+    g_object_unref(content_manager);
+
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Extension popup");
+    gtk_window_set_default_size(GTK_WINDOW(window), 420, 600);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(row->manager->window));
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(view));
+    gtk_window_present(GTK_WINDOW(window));
+    webkit_web_view_load_html(view, html, base_uri);
+
+    g_free(bootstrap);
+    g_free(manifest_json);
+    g_object_unref(generator);
+    g_object_unref(parser);
+    g_free(manifest_path);
+    g_free(html);
+    g_free(base_uri);
+    g_free(popup_file);
+    g_free(extension_root);
+    g_free(popup_path);
+}
+
 static void extension_remove_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
     ExtensionRow *row = user_data;
@@ -5323,6 +5446,19 @@ static void extension_manager_refresh(ExtensionManager *manager) {
         g_free(permission_text);
         g_free(host_text);
         gtk_widget_add_css_class(details, "dim-label");
+        char *popup_path = extension_popup_path(manager->browser, name);
+        if (popup_path && *popup_path) {
+            GtkWidget *open_popup = gtk_button_new_with_label("Open popup");
+            ExtensionRow *popup_row = g_new0(ExtensionRow, 1);
+            popup_row->manager = manager;
+            popup_row->extension_id = g_strdup(name);
+            g_object_set_data_full(G_OBJECT(open_popup), "extension-row",
+                                   popup_row, extension_row_free);
+            g_signal_connect(open_popup, "clicked",
+                             G_CALLBACK(extension_popup_clicked), popup_row);
+            gtk_box_append(GTK_BOX(row_box), open_popup);
+        }
+        g_free(popup_path);
         GtkWidget *remove = gtk_button_new_with_label("Remove");
         ExtensionRow *remove_row = g_new0(ExtensionRow, 1);
         remove_row->manager = manager;
@@ -5362,7 +5498,7 @@ static void show_extension_manager(GtkButton *button, Browser *browser) {
     gtk_window_set_child(GTK_WINDOW(window), root);
 
     GtkWidget *note = gtk_label_new(
-        "Unpacked extensions only. Enabled content scripts and styles are injected on matching pages in an isolated JavaScript world. Reload matching tabs after changing extensions. Chrome APIs, background workers and store installation are not supported yet.");
+        "Unpacked extensions only. Enabled content scripts, supported background scripts and popup pages run in isolated extension contexts. Review permissions before enabling. MV3 service workers and store installation are not supported yet.");
     gtk_label_set_wrap(GTK_LABEL(note), TRUE);
     gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
     gtk_box_append(GTK_BOX(root), note);
