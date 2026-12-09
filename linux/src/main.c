@@ -2989,6 +2989,9 @@ static char *extension_runtime_bootstrap(const char *extension_id,
         "if(Array.isArray(manifest.permissions)&&manifest.permissions.includes('tabs'))api.tabs=Object.freeze({"
         "query:queryInfo=>nativeCall('tabs-query',{queryInfo:queryInfo||{}}).then(v=>v.tabs||[]),"
         "getCurrent:()=>nativeCall('tabs-getCurrent').then(v=>v.tab),"
+        "create:createProperties=>nativeCall('tabs-create',createProperties||{}).then(v=>v.tab),"
+        "update:(tabId,properties)=>nativeCall('tabs-update',{tabId,properties:properties||{}}).then(v=>v.tab),"
+        "remove:tabId=>nativeCall('tabs-remove',{tabId}),"
         "sendMessage:(tabId,message)=>nativeCall('tabs-sendMessage',{tabId,message}).then(()=>undefined)});"
         "if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
         "if(!globalThis.browser)Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
@@ -3078,6 +3081,20 @@ static void extension_storage_reply(JSCValue *message, WebKitScriptMessageReply 
     }
 }
 
+static JsonObject *extension_tab_info(Browser *browser, WebKitWebView *view) {
+    JsonObject *tab = json_object_new();
+    json_object_set_int_member(tab, "id",
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "tab-id")));
+    const char *uri = webkit_web_view_get_uri(view);
+    const char *title = webkit_web_view_get_title(view);
+    json_object_set_string_member(tab, "url", uri ? uri : "");
+    json_object_set_string_member(tab, "title", title ? title : "");
+    json_object_set_boolean_member(tab, "active", view == current_view(browser));
+    json_object_set_int_member(tab, "index",
+        gtk_notebook_page_num(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view)));
+    return tab;
+}
+
 static gboolean extension_storage_message(WebKitUserContentManager *manager,
                                           JSCValue *message,
                                           WebKitScriptMessageReply *reply,
@@ -3119,22 +3136,81 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
         return TRUE;
     }
 
-    if (g_str_equal(operation, "tabs-query")) {
+    if (g_str_equal(operation, "tabs-create")) {
+        const char *uri = json_object_has_member(request, "url")
+            ? json_object_get_string_member(request, "url") : "about:blank";
+        char *normalised = normalise_address(context->browser, uri);
+        add_tab_full(context->browser, normalised, FALSE);
+        g_free(normalised);
+        WebKitWebView *created = current_view(context->browser);
+        if (created) json_object_set_object_member(values, "tab",
+            extension_tab_info(context->browser, created));
+        save_session(context->browser);
+    } else if (g_str_equal(operation, "tabs-update")) {
+        int tab_id = json_object_get_int_member(request, "tabId");
+        WebKitWebView *target = NULL;
+        for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+            WebKitWebView *candidate = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                GTK_NOTEBOOK(context->browser->tabs), i));
+            if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(candidate), "tab-id")) == tab_id) {
+                target = candidate;
+                break;
+            }
+        }
+        JsonNode *properties_node = json_object_get_member(request, "properties");
+        if (target && properties_node && JSON_NODE_HOLDS_OBJECT(properties_node)) {
+            JsonObject *properties = json_node_get_object(properties_node);
+            if (json_object_has_member(properties, "url")) {
+                const char *uri = json_object_get_string_member(properties, "url");
+                char *normalised = normalise_address(context->browser, uri);
+                webkit_web_view_load_uri(target, normalised);
+                g_free(normalised);
+            }
+            if (json_object_has_member(properties, "active") &&
+                json_object_get_boolean_member(properties, "active")) {
+                int page = gtk_notebook_page_num(GTK_NOTEBOOK(context->browser->tabs),
+                                                  GTK_WIDGET(target));
+                if (page >= 0) gtk_notebook_set_current_page(
+                    GTK_NOTEBOOK(context->browser->tabs), page);
+            }
+            json_object_set_object_member(values, "tab",
+                extension_tab_info(context->browser, target));
+            save_session(context->browser);
+        } else ok = FALSE;
+    } else if (g_str_equal(operation, "tabs-remove")) {
+        int tab_id = json_object_get_int_member(request, "tabId");
+        WebKitWebView *target = NULL;
+        for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+            WebKitWebView *candidate = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                GTK_NOTEBOOK(context->browser->tabs), i));
+            if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(candidate), "tab-id")) == tab_id) {
+                target = candidate;
+                break;
+            }
+        }
+        if (target && !view_is_private(target)) {
+            int page = gtk_notebook_page_num(GTK_NOTEBOOK(context->browser->tabs),
+                                              GTK_WIDGET(target));
+            if (page >= 0) gtk_notebook_remove_page(
+                GTK_NOTEBOOK(context->browser->tabs), page);
+            if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)) == 0)
+                add_tab(context->browser, "about:blank");
+            save_session(context->browser);
+        } else ok = FALSE;
+    } else if (g_str_equal(operation, "tabs-query")) {
         JsonArray *tabs = json_array_new();
+        JsonObject *query = json_object_has_member(request, "queryInfo")
+            ? json_object_get_object_member(request, "queryInfo") : NULL;
+        gboolean active_only = query && json_object_has_member(query, "active") &&
+            json_object_get_boolean_member(query, "active");
         for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
             WebKitWebView *view = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
                 GTK_NOTEBOOK(context->browser->tabs), i));
             if (!view || view_is_private(view)) continue;
-            JsonObject *tab = json_object_new();
-            json_object_set_int_member(tab, "id",
-                GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "tab-id")));
-            const char *uri = webkit_web_view_get_uri(view);
-            const char *title = webkit_web_view_get_title(view);
-            json_object_set_string_member(tab, "url", uri ? uri : "");
-            json_object_set_string_member(tab, "title", title ? title : "");
-            json_object_set_boolean_member(tab, "active", view == current_view(context->browser));
-            json_object_set_int_member(tab, "index", i);
-            json_array_add_object_element(tabs, tab);
+            gboolean active = view == current_view(context->browser);
+            if (active_only && !active) continue;
+            json_array_add_object_element(tabs,
+                extension_tab_info(context->browser, view));
         }
         json_object_set_array_member(values, "tabs", tabs);
     } else if (g_str_equal(operation, "tabs-getCurrent")) {
