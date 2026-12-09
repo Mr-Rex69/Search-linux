@@ -8,6 +8,7 @@
 #include "userscripts.h"
 #include "bookmarks.h"
 #include "config.h"
+#include "extensions_runtime.h"
 
 #define APP_ID "com.mrrex.SearchLinux"
 #define SEARCH_URL "https://duckduckgo.com/?q="
@@ -56,6 +57,7 @@ typedef struct {
     gboolean use_homepage_new_tabs;
     char *startup_mode;
     char *userscripts_path;
+    char *extensions_path;
     char *shortcuts[5];
 } Browser;
 
@@ -4269,6 +4271,212 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *list;
+} ExtensionManager;
+
+typedef struct {
+    ExtensionManager *manager;
+    char *extension_id;
+} ExtensionRow;
+
+static void extension_manager_refresh(ExtensionManager *manager);
+
+static void extension_row_free(gpointer data) {
+    ExtensionRow *row = data;
+    if (!row) return;
+    g_free(row->extension_id);
+    g_free(row);
+}
+
+static void extension_enabled_toggled(GtkCheckButton *button, gpointer user_data) {
+    ExtensionRow *row = user_data;
+    Browser *browser = row->manager->browser;
+    g_key_file_set_boolean(browser->state, "extensions", row->extension_id,
+                           gtk_check_button_get_active(button));
+    g_key_file_save_to_file(browser->state, browser->state_path, NULL);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+        gtk_check_button_get_active(button)
+            ? "Extension enabled (content-script execution is being added)"
+            : "Extension disabled");
+}
+
+static void extension_remove_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionRow *row = user_data;
+    GError *error = NULL;
+    if (!browser_extension_uninstall(row->manager->browser->extensions_path,
+                                     row->extension_id, &error)) {
+        GtkWidget *dialog = gtk_message_dialog_new(
+            GTK_WINDOW(row->manager->window), GTK_DIALOG_MODAL,
+            GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+            "Could not remove extension: %s",
+            error ? error->message : "Unknown error");
+        g_signal_connect(dialog, "response", G_CALLBACK(gtk_window_destroy), NULL);
+        gtk_window_present(GTK_WINDOW(dialog));
+        g_clear_error(&error);
+        return;
+    }
+    g_key_file_remove_key(row->manager->browser->state, "extensions",
+                          row->extension_id, NULL);
+    g_key_file_save_to_file(row->manager->browser->state,
+                            row->manager->browser->state_path, NULL);
+    extension_manager_refresh(row->manager);
+    gtk_label_set_text(GTK_LABEL(row->manager->browser->status),
+                       "Extension removed");
+}
+
+static void extension_install_response(GtkNativeDialog *dialog,
+                                       int response, gpointer user_data) {
+    ExtensionManager *manager = user_data;
+    if (response == GTK_RESPONSE_ACCEPT) {
+        GFile *folder = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dialog));
+        char *path = folder ? g_file_get_path(folder) : NULL;
+        GError *error = NULL;
+        char *id = path ? browser_extension_install_directory(
+            path, manager->browser->extensions_path, &error) : NULL;
+        if (id) {
+            g_key_file_set_boolean(manager->browser->state, "extensions", id, TRUE);
+            g_key_file_save_to_file(manager->browser->state,
+                                    manager->browser->state_path, NULL);
+            gtk_label_set_text(GTK_LABEL(manager->browser->status),
+                "Extension installed. Its manifest and files are stored; execution is not enabled yet.");
+            g_free(id);
+            extension_manager_refresh(manager);
+        } else {
+            GtkWidget *message = gtk_message_dialog_new(
+                GTK_WINDOW(manager->window), GTK_DIALOG_MODAL,
+                GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+                "Could not install extension: %s",
+                error ? error->message : "No folder selected");
+            g_signal_connect(message, "response",
+                             G_CALLBACK(gtk_window_destroy), NULL);
+            gtk_window_present(GTK_WINDOW(message));
+            g_clear_error(&error);
+        }
+        g_free(path);
+        if (folder) g_object_unref(folder);
+    }
+    g_object_unref(dialog);
+}
+
+static void extension_install_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionManager *manager = user_data;
+    GtkFileChooserNative *chooser = gtk_file_chooser_native_new(
+        "Choose an unpacked extension folder", GTK_WINDOW(manager->window),
+        GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "Install", "Cancel");
+    g_signal_connect(chooser, "response",
+                     G_CALLBACK(extension_install_response), manager);
+    gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
+}
+
+static void extension_manager_refresh(ExtensionManager *manager) {
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(manager->list)))
+        gtk_box_remove(GTK_BOX(manager->list), child);
+
+    GDir *directory = g_dir_open(manager->browser->extensions_path, 0, NULL);
+    const char *name;
+    guint count = 0;
+    while (directory && (name = g_dir_read_name(directory))) {
+        if (strlen(name) != 32) continue;
+        char *manifest_path = g_build_filename(manager->browser->extensions_path,
+                                               name, "manifest.json", NULL);
+        char *contents = NULL;
+        gsize length = 0;
+        if (!g_file_get_contents(manifest_path, &contents, &length, NULL)) {
+            g_free(manifest_path);
+            continue;
+        }
+        BrowserExtensionManifest *manifest =
+            browser_extension_manifest_parse(contents, (gssize)length, NULL);
+        g_free(contents);
+        g_free(manifest_path);
+        if (!manifest) continue;
+
+        GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *enabled = gtk_check_button_new_with_label(manifest->name);
+        gboolean active = !g_key_file_has_key(manager->browser->state,
+            "extensions", name, NULL) ||
+            g_key_file_get_boolean(manager->browser->state, "extensions", name, NULL);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(enabled), active);
+        gtk_widget_set_hexpand(enabled, TRUE);
+
+        ExtensionRow *row = g_new0(ExtensionRow, 1);
+        row->manager = manager;
+        row->extension_id = g_strdup(name);
+        g_object_set_data_full(G_OBJECT(enabled), "extension-row", row,
+                               extension_row_free);
+        g_signal_connect(enabled, "toggled",
+                         G_CALLBACK(extension_enabled_toggled), row);
+
+        GtkWidget *details = gtk_label_new(manifest->version);
+        gtk_widget_add_css_class(details, "dim-label");
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        ExtensionRow *remove_row = g_new0(ExtensionRow, 1);
+        remove_row->manager = manager;
+        remove_row->extension_id = g_strdup(name);
+        g_object_set_data_full(G_OBJECT(remove), "extension-row", remove_row,
+                               extension_row_free);
+        g_signal_connect(remove, "clicked",
+                         G_CALLBACK(extension_remove_clicked), remove_row);
+
+        gtk_box_append(GTK_BOX(row_box), enabled);
+        gtk_box_append(GTK_BOX(row_box), details);
+        gtk_box_append(GTK_BOX(row_box), remove);
+        gtk_box_append(GTK_BOX(manager->list), row_box);
+        browser_extension_manifest_free(manifest);
+        count++;
+    }
+    if (directory) g_dir_close(directory);
+    if (count == 0) {
+        GtkWidget *empty = gtk_label_new(
+            "No extensions installed. Install an unpacked extension folder to begin.");
+        gtk_label_set_wrap(GTK_LABEL(empty), TRUE);
+        gtk_box_append(GTK_BOX(manager->list), empty);
+    }
+}
+
+static void show_extension_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Extensions");
+    gtk_window_set_default_size(GTK_WINDOW(window), 520, 440);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    GtkWidget *note = gtk_label_new(
+        "Unpacked extensions only. Installation and enable/disable management are available; "
+        "extension JavaScript APIs and content-script execution are not implemented yet.");
+    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+    gtk_box_append(GTK_BOX(root), note);
+
+    GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_append(GTK_BOX(root), list);
+    ExtensionManager *manager = g_new0(ExtensionManager, 1);
+    manager->browser = browser;
+    manager->window = window;
+    manager->list = list;
+    g_object_set_data_full(G_OBJECT(window), "extension-manager", manager, g_free);
+    extension_manager_refresh(manager);
+
+    GtkWidget *install = gtk_button_new_with_label("Install unpacked extension…");
+    gtk_box_append(GTK_BOX(root), install);
+    g_signal_connect(install, "clicked",
+                     G_CALLBACK(extension_install_clicked), manager);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
 static void activate(GtkApplication *app, gpointer user_data) {
     Browser *browser = user_data;
     if (browser->window) {
@@ -4333,6 +4541,8 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
     GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
     GtkWidget *userscripts = gtk_button_new_from_icon_name("application-x-javascript-symbolic");
+    GtkWidget *extensions = gtk_button_new_from_icon_name("application-x-addon-symbolic");
+    gtk_widget_set_tooltip_text(extensions, "Manage browser extensions");
     gtk_widget_set_tooltip_text(userscripts, "Manage JavaScript userscripts");
     GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
@@ -4375,6 +4585,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), passwords);
     gtk_box_append(GTK_BOX(header), filters);
     gtk_box_append(GTK_BOX(header), userscripts);
+    gtk_box_append(GTK_BOX(header), extensions);
     gtk_box_append(GTK_BOX(header), site_permissions);
     gtk_box_append(GTK_BOX(header), private_tab);
     gtk_box_append(GTK_BOX(header), profiles);
@@ -4526,6 +4737,8 @@ int main(int argc, char **argv) {
     browser.userscripts_path = g_build_filename(browser.data_dir,
         "userscripts", NULL);
     g_mkdir_with_parents(browser.userscripts_path, 0700);
+    browser.extensions_path = g_build_filename(browser.data_dir, "extensions", NULL);
+    g_mkdir_with_parents(browser.extensions_path, 0700);
     browser.state = g_key_file_new();
     browser.state_path = g_build_filename(browser.data_dir, "state.ini", NULL);
     g_key_file_load_from_file(browser.state, browser.state_path, G_KEY_FILE_KEEP_COMMENTS, NULL);
@@ -4580,6 +4793,7 @@ int main(int argc, char **argv) {
     g_free(browser.startup_mode);
     for (guint i = 0; i < 5; i++) g_free(browser.shortcuts[i]);
     g_free(browser.userscripts_path);
+    g_free(browser.extensions_path);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
     return status;
