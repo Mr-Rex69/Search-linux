@@ -7,6 +7,7 @@
 #include "filters.h"
 #include "userscripts.h"
 #include "bookmarks.h"
+#include "config.h"
 
 #define APP_ID "com.mrrex.SearchLinux"
 #define SEARCH_URL "https://duckduckgo.com/?q="
@@ -4448,6 +4449,28 @@ static char *profile_slug_from_environment(void) {
     return slug;
 }
 
+static void initialize_web_process_extensions(WebKitWebContext *context,
+                                                gpointer user_data) {
+    (void)user_data;
+    const char *directory = g_getenv("SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR");
+    if (!directory || !*directory)
+        directory = SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR;
+
+    if (!g_file_test(directory, G_FILE_TEST_IS_DIR)) {
+        g_warning("Native WebKit extension directory is unavailable: %s", directory);
+        return;
+    }
+
+    /*
+     * WebKit loads native modules in its isolated web process. This is not
+     * the Chrome/Firefox WebExtensions API or a sandbox for untrusted modules.
+     */
+    webkit_web_context_add_path_to_sandbox(context, directory);
+    webkit_web_context_set_web_process_extensions_directory(context, directory);
+    webkit_web_context_set_web_process_extensions_initialization_user_data(
+        context, g_variant_new_string("com.mrrex.SearchLinux"));
+}
+
 int main(int argc, char **argv) {
     Browser browser = {0};
     browser.profile_name = profile_slug_from_environment();
@@ -4516,6 +4539,11 @@ int main(int argc, char **argv) {
         : g_strdup_printf(APP_ID ".Profile.%s", browser.profile_name);
     browser.app = gtk_application_new(application_id, G_APPLICATION_DEFAULT_FLAGS);
     g_free(application_id);
+
+    /* Configure extensions before the first WebKit web process is created. */
+    WebKitWebContext *web_context = webkit_web_context_get_default();
+    g_signal_connect(web_context, "initialize-web-process-extensions",
+                     G_CALLBACK(initialize_web_process_extensions), NULL);
     g_signal_connect(browser.app, "activate", G_CALLBACK(activate), &browser);
     int status = g_application_run(G_APPLICATION(browser.app), argc, argv);
     save_session(&browser);
