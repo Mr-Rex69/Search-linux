@@ -182,9 +182,50 @@ static void record_history(Browser *browser, const char *uri) {
     g_ptr_array_unref(items);
 }
 
+static char *site_zoom_key(WebKitWebView *view) {
+    if (!view || view_is_private(view)) return NULL;
+    const char *uri = webkit_web_view_get_uri(view);
+    if (!uri) return NULL;
+    GUri *parsed = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+    if (!parsed) return NULL;
+    const char *host = g_uri_get_host(parsed);
+    if (!host || !*host) {
+        g_uri_unref(parsed);
+        return NULL;
+    }
+    char *normalized_host = g_ascii_strdown(host, -1);
+    int port = g_uri_get_port(parsed);
+    char *key = port > 0
+        ? g_strdup_printf("%s:%d", normalized_host, port)
+        : g_strdup(normalized_host);
+    g_free(normalized_host);
+    g_uri_unref(parsed);
+    return key;
+}
+
+static void apply_saved_site_zoom(Browser *browser, WebKitWebView *view) {
+    char *key = site_zoom_key(view);
+    if (!key) return;
+    if (g_key_file_has_key(browser->state, "site-zoom", key, NULL)) {
+        double zoom = g_key_file_get_double(browser->state, "site-zoom", key, NULL);
+        webkit_web_view_set_zoom_level(view, CLAMP(zoom, 0.3, 3.0));
+    }
+    g_free(key);
+}
+
+static void save_site_zoom(Browser *browser, WebKitWebView *view) {
+    char *key = site_zoom_key(view);
+    if (!key) return;
+    g_key_file_set_double(browser->state, "site-zoom", key,
+                          webkit_web_view_get_zoom_level(view));
+    g_free(key);
+    save_session(browser);
+}
+
 static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *browser) {
     (void)pspec;
     const char *uri = webkit_web_view_get_uri(view);
+    apply_saved_site_zoom(browser, view);
     if (view == current_view(browser))
         gtk_editable_set_text(GTK_EDITABLE(browser->address), uri ? uri : "");
     if (uri && !view_is_private(view)) record_history(browser, uri);
@@ -2550,19 +2591,28 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
     if (ctrl && (keyval == GDK_KEY_plus || keyval == GDK_KEY_equal ||
                  keyval == GDK_KEY_KP_Add)) {
         WebKitWebView *view = current_view(browser);
-        if (view) webkit_web_view_set_zoom_level(view,
-            MIN(webkit_web_view_get_zoom_level(view) + 0.1, 3.0));
+        if (view) {
+            webkit_web_view_set_zoom_level(view,
+                MIN(webkit_web_view_get_zoom_level(view) + 0.1, 3.0));
+            save_site_zoom(browser, view);
+        }
         return TRUE;
     }
     if (ctrl && (keyval == GDK_KEY_minus || keyval == GDK_KEY_KP_Subtract)) {
         WebKitWebView *view = current_view(browser);
-        if (view) webkit_web_view_set_zoom_level(view,
-            MAX(webkit_web_view_get_zoom_level(view) - 0.1, 0.3));
+        if (view) {
+            webkit_web_view_set_zoom_level(view,
+                MAX(webkit_web_view_get_zoom_level(view) - 0.1, 0.3));
+            save_site_zoom(browser, view);
+        }
         return TRUE;
     }
     if (ctrl && (keyval == GDK_KEY_0 || keyval == GDK_KEY_KP_0)) {
         WebKitWebView *view = current_view(browser);
-        if (view) webkit_web_view_set_zoom_level(view, 1.0);
+        if (view) {
+            webkit_web_view_set_zoom_level(view, 1.0);
+            save_site_zoom(browser, view);
+        }
         return TRUE;
     }
     return FALSE;
