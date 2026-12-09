@@ -4465,7 +4465,6 @@ static void initialize_web_process_extensions(WebKitWebContext *context,
      * WebKit loads native modules in its isolated web process. This is not
      * the Chrome/Firefox WebExtensions API or a sandbox for untrusted modules.
      */
-    webkit_web_context_add_path_to_sandbox(context, directory);
     webkit_web_context_set_web_process_extensions_directory(context, directory);
     webkit_web_context_set_web_process_extensions_initialization_user_data(
         context, g_variant_new_string("com.mrrex.SearchLinux"));
