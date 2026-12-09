@@ -526,6 +526,40 @@ static void bookmark_entry_move_clicked(GtkButton *button, gpointer user_data) {
 
 static void show_saved_items(Browser *browser, const char *group, const char *title);
 
+
+static void bookmark_reorder_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row_box = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row = row_box ? gtk_widget_get_parent(row_box) : NULL;
+    GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
+    SavedListContext *saved = list
+        ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
+    if (!saved || !url) return;
+    gint offset = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "move-offset"));
+    Browser *browser = saved->browser;
+    char *group = g_strdup(saved->group);
+    char *folder = bookmark_folder_from_group(browser, group);
+    if (!folder) { g_free(group); return; }
+    GError *error = NULL;
+    if (bookmark_entry_reorder(browser->state, folder, url, offset, &error)) {
+        save_session(browser);
+        char *window_title = g_strdup_printf("Bookmarks — %s", folder);
+        GtkRoot *root = gtk_widget_get_root(list);
+        if (root && GTK_IS_WINDOW(root)) gtk_window_destroy(GTK_WINDOW(root));
+        show_saved_items(browser, group, window_title);
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Bookmark order updated and saved");
+        g_free(window_title);
+    } else {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not move bookmark");
+    }
+    g_clear_error(&error);
+    g_free(folder);
+    g_free(group);
+}
+
 static void bookmark_sort_changed(GObject *object, GParamSpec *pspec,
                                     gpointer user_data) {
     (void)pspec;
@@ -650,6 +684,18 @@ static void show_saved_items(Browser *browser, const char *group,
         gtk_widget_set_valign(remove, GTK_ALIGN_CENTER);
         gtk_box_append(GTK_BOX(row_box), label);
         if (g_str_has_prefix(group, "bookmark-folder-")) {
+            GtkWidget *up = gtk_button_new_with_label("↑");
+            GtkWidget *down = gtk_button_new_with_label("↓");
+            gtk_widget_set_tooltip_text(up, "Move bookmark up");
+            gtk_widget_set_tooltip_text(down, "Move bookmark down");
+            gtk_widget_set_sensitive(up, i > 0);
+            gtk_widget_set_sensitive(down, i + 1 < count);
+            g_object_set_data(G_OBJECT(up), "move-offset", GINT_TO_POINTER(-1));
+            g_object_set_data(G_OBJECT(down), "move-offset", GINT_TO_POINTER(1));
+            gtk_box_append(GTK_BOX(row_box), up);
+            gtk_box_append(GTK_BOX(row_box), down);
+            g_signal_connect(up, "clicked", G_CALLBACK(bookmark_reorder_clicked), NULL);
+            g_signal_connect(down, "clicked", G_CALLBACK(bookmark_reorder_clicked), NULL);
             GtkWidget *edit = gtk_button_new_with_label("Edit");
             GtkWidget *move = gtk_button_new_with_label("Move");
             gtk_widget_set_valign(edit, GTK_ALIGN_CENTER);
