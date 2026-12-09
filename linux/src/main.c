@@ -2970,8 +2970,8 @@ static char *extension_runtime_bootstrap(const char *extension_id,
         "(()=>{const id=%s;const manifest=%s;"
         "const runtime=Object.freeze({id,getManifest:()=>JSON.parse(JSON.stringify(manifest))});"
         "const api=Object.freeze({runtime});"
-        "Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
-        "Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
+        "if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
+        "if(!globalThis.browser)Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
         "})();", id_literal, manifest_literal);
     g_free(id_literal);
     g_free(manifest_literal);
