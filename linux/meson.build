@@ -32,6 +32,11 @@ install_data(
   install_dir: get_option('datadir') / 'applications',
 )
 
+install_data(
+  'data/com.mrrex.SearchLinux.metainfo.xml',
+  install_dir: get_option('datadir') / 'metainfo',
+)
+
 
 filter_tests = executable(
   'filter-tests',
