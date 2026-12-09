@@ -352,3 +352,36 @@ gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
     g_free(source); g_free(destination);
     return TRUE;
 }
+
+gboolean bookmark_entry_set_title(GKeyFile *state, const char *folder,
+                                  const char *url, const char *title,
+                                  GError **error) {
+    if (!state || !folder || !*folder || !url || !*url || !title ||
+        !g_utf8_validate(title, -1, NULL)) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "A valid bookmark title is required");
+        return FALSE;
+    }
+    char *group = entry_folder_group(folder);
+    gsize url_count = 0, title_count = 0;
+    char **urls = g_key_file_get_string_list(state, group, "items", &url_count, NULL);
+    char **titles = g_key_file_get_string_list(state, group, "titles", &title_count, NULL);
+    gint index = -1;
+    for (gsize i = 0; urls && i < url_count; i++)
+        if (g_strcmp0(urls[i], url) == 0) { index = (gint)i; break; }
+    if (index < 0) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "Bookmark was not found");
+        g_strfreev(urls); g_strfreev(titles); g_free(group); return FALSE;
+    }
+    GPtrArray *updated = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < url_count; i++) {
+        const char *existing = i < title_count && titles[i] && *titles[i]
+            ? titles[i] : urls[i];
+        g_ptr_array_add(updated, g_strdup((gint)i == index ? title : existing));
+    }
+    g_key_file_set_string_list(state, group, "titles",
+        (const gchar * const *)updated->pdata, updated->len);
+    g_ptr_array_unref(updated); g_strfreev(urls); g_strfreev(titles); g_free(group);
+    return TRUE;
+}
