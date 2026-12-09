@@ -31,6 +31,9 @@ typedef struct {
     GtkWidget *find_bar;
     GtkWidget *find_entry;
     char *state_path;
+    char *data_dir;
+    char *profile_name;
+    WebKitNetworkSession *network_session;
     GKeyFile *state;
     gboolean restoring;
     WebKitUserContentFilterStore *filter_store;
@@ -2401,7 +2404,8 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
     WebKitWebView *view = WEBKIT_WEB_VIEW(private_tab
         ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
                        get_private_session(browser), NULL)
-        : webkit_web_view_new());
+        : g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
+                       browser->network_session, NULL));
     g_object_set_data(G_OBJECT(view), "private-tab", GINT_TO_POINTER(private_tab));
     WebKitUserContentManager *manager =
         webkit_web_view_get_user_content_manager(view);
@@ -2694,12 +2698,10 @@ static void split_toggle(GtkButton *button, Browser *browser) {
         gtk_paned_set_start_child(GTK_PANED(browser->split_paned), browser->tabs);
         g_object_unref(browser->tabs);
         WebKitWebView *active_for_split = current_view(browser);
-        WebKitNetworkSession *split_session =
-            view_is_private(active_for_split) ? get_private_session(browser) : NULL;
-        browser->split_view = split_session
-            ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
-                           split_session, NULL)
-            : webkit_web_view_new();
+        WebKitNetworkSession *split_session = view_is_private(active_for_split)
+            ? get_private_session(browser) : browser->network_session;
+        browser->split_view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
+            "network-session", split_session, NULL);
         g_object_set_data(G_OBJECT(browser->split_view), "private-tab",
                           GINT_TO_POINTER(view_is_private(active_for_split)));
         g_object_set_data(G_OBJECT(browser->split_view), "browser", browser);
@@ -3623,7 +3625,7 @@ static void load_imported_filter_lists(Browser *browser) {
 }
 
 static void initialize_filter_engine(Browser *browser) {
-    char *path = g_build_filename(g_get_user_data_dir(), "search-linux",
+    char *path = g_build_filename(browser->data_dir,
                                   "compiled-filters", NULL);
     browser->filter_store = webkit_user_content_filter_store_new(path);
     GBytes *bytes = g_bytes_new_static(builtin_filter_json,
@@ -3924,29 +3926,74 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(keys, "key-pressed", G_CALLBACK(key_pressed), browser);
     gtk_widget_add_controller(browser->window, keys);
 
-    g_signal_connect(webkit_network_session_get_default(), "download-started",
+    g_signal_connect(browser->network_session, "download-started",
                      G_CALLBACK(download_started), browser);
     initialize_filter_engine(browser);
     restore_session(browser);
     gtk_window_present(GTK_WINDOW(browser->window));
 }
 
+static char *profile_slug_from_environment(void) {
+    const char *requested = g_getenv("SEARCH_LINUX_PROFILE");
+    if (!requested || !*requested) return g_strdup("default");
+    if (strlen(requested) > 32 || !g_ascii_isalpha(requested[0])) {
+        g_warning("Ignoring invalid SEARCH_LINUX_PROFILE; use 1-32 letters, digits or hyphens");
+        return g_strdup("default");
+    }
+    char *slug = g_ascii_strdown(requested, -1);
+    for (char *p = slug; *p; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '-') {
+            g_warning("Ignoring invalid SEARCH_LINUX_PROFILE; use 1-32 letters, digits or hyphens");
+            g_free(slug);
+            return g_strdup("default");
+        }
+    }
+    return slug;
+}
+
 int main(int argc, char **argv) {
     Browser browser = {0};
+    browser.profile_name = profile_slug_from_environment();
     browser.custom_filters = g_ptr_array_new_with_free_func(g_object_unref);
     browser.filter_entries = g_ptr_array_new_with_free_func(imported_filter_free);
     browser.downloads = g_ptr_array_new_with_free_func(download_item_free);
     browser.http_session = soup_session_new();
-    browser.filter_lists_path = g_build_filename(g_get_user_data_dir(),
-        "search-linux", "filter-lists", NULL);
+
+    char *profiles_root = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", NULL);
+    char *cache_root = g_build_filename(g_get_user_cache_dir(),
+        "search-linux", "profiles", NULL);
+    if (g_str_equal(browser.profile_name, "default")) {
+        /* Keep the original data paths so existing default-profile data survives. */
+        browser.data_dir = g_build_filename(g_get_user_data_dir(),
+            "search-linux", NULL);
+        browser.network_session = g_object_ref(webkit_network_session_get_default());
+    } else {
+        browser.data_dir = g_build_filename(profiles_root,
+            browser.profile_name, NULL);
+        char *profile_cache = g_build_filename(cache_root,
+            browser.profile_name, NULL);
+        char *webkit_data = g_build_filename(browser.data_dir, "webkit", NULL);
+        char *webkit_cache = g_build_filename(profile_cache, "webkit", NULL);
+        g_mkdir_with_parents(webkit_data, 0700);
+        g_mkdir_with_parents(webkit_cache, 0700);
+        browser.network_session = webkit_network_session_new(webkit_data, webkit_cache);
+        g_free(profile_cache);
+        g_free(webkit_data);
+        g_free(webkit_cache);
+    }
+    g_mkdir_with_parents(browser.data_dir, 0700);
+    g_free(profiles_root);
+    g_free(cache_root);
+
+    browser.filter_lists_path = g_build_filename(browser.data_dir,
+        "filter-lists", NULL);
     g_mkdir_with_parents(browser.filter_lists_path, 0700);
-    browser.userscripts_path = g_build_filename(g_get_user_data_dir(),
-        "search-linux", "userscripts", NULL);
+    browser.userscripts_path = g_build_filename(browser.data_dir,
+        "userscripts", NULL);
     g_mkdir_with_parents(browser.userscripts_path, 0700);
     browser.state = g_key_file_new();
-    char *data_dir = g_build_filename(g_get_user_data_dir(), "search-linux", NULL);
-    g_mkdir_with_parents(data_dir, 0700);
-    browser.state_path = g_build_filename(data_dir, "state.ini", NULL);
+    browser.state_path = g_build_filename(browser.data_dir, "state.ini", NULL);
     g_key_file_load_from_file(browser.state, browser.state_path, G_KEY_FILE_KEEP_COMMENTS, NULL);
     load_download_history(&browser);
     browser.allow_popups = g_key_file_get_boolean(browser.state,
@@ -3968,19 +4015,26 @@ int main(int argc, char **argv) {
                                                        shortcut_keys[i], NULL);
     g_free(data_dir);
 
-    browser.app = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
+    char *application_id = g_str_equal(browser.profile_name, "default")
+        ? g_strdup(APP_ID)
+        : g_strdup_printf(APP_ID ".Profile.%s", browser.profile_name);
+    browser.app = gtk_application_new(application_id, G_APPLICATION_DEFAULT_FLAGS);
+    g_free(application_id);
     g_signal_connect(browser.app, "activate", G_CALLBACK(activate), &browser);
     int status = g_application_run(G_APPLICATION(browser.app), argc, argv);
     save_session(&browser);
     g_object_unref(browser.app);
     if (browser.content_filter) g_object_unref(browser.content_filter);
     if (browser.private_session) g_object_unref(browser.private_session);
+    if (browser.network_session) g_object_unref(browser.network_session);
     if (browser.http_session) g_object_unref(browser.http_session);
     if (browser.filter_store) g_object_unref(browser.filter_store);
     if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
     if (browser.filter_entries) g_ptr_array_unref(browser.filter_entries);
     if (browser.downloads) g_ptr_array_unref(browser.downloads);
     g_free(browser.filter_lists_path);
+    g_free(browser.data_dir);
+    g_free(browser.profile_name);
     g_free(browser.search_engine);
     g_free(browser.homepage);
     g_free(browser.startup_mode);
