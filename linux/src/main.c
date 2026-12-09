@@ -110,6 +110,7 @@ static gboolean view_is_private(WebKitWebView *view);
 static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
 static void apply_custom_filters(Browser *browser, WebKitUserContentManager *manager);
 static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manager, gboolean private_tab);
+static void import_userscript_clicked(GtkButton *button, Browser *browser);
 static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
                              Browser *browser);
 
