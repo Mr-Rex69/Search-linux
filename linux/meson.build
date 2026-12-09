@@ -59,3 +59,12 @@ bookmark_tests = executable(
   dependencies: [dependency('glib-2.0')],
 )
 test('bookmark HTML import and export', bookmark_tests)
+
+password_tests = executable(
+  'password-tests',
+  'tests/password_tests.c',
+  'src/passwords.c',
+  include_directories: include_directories('src'),
+  dependencies: [gtk, webkit, secret],
+)
+test('secure password generation', password_tests)
