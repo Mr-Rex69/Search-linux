@@ -117,7 +117,7 @@ static gboolean valid_extension_resource_path(const char *path) {
     gboolean valid = TRUE;
     for (guint i = 0; parts[i]; i++) {
         if (!*parts[i] || g_str_equal(parts[i], ".") ||
-            g_str_equal(parts[i], "..") || strchr(parts[i], '\\\\')) {
+            g_str_equal(parts[i], "..") || strchr(parts[i], '\\')) {
             valid = FALSE;
             break;
         }
