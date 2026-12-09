@@ -5249,6 +5249,12 @@ static void extension_popup_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
     ExtensionRow *row = user_data;
     Browser *browser = row->manager->browser;
+    if (!g_key_file_get_boolean(browser->state, "extensions",
+                                row->extension_id, NULL)) {
+        extension_show_error(GTK_WINDOW(row->manager->window),
+                             "Enable this extension before opening its popup.");
+        return;
+    }
     char *popup_path = extension_popup_path(browser, row->extension_id);
     if (!popup_path || !*popup_path) {
         g_free(popup_path);
@@ -5456,6 +5462,7 @@ static void extension_manager_refresh(ExtensionManager *manager) {
                                    popup_row, extension_row_free);
             g_signal_connect(open_popup, "clicked",
                              G_CALLBACK(extension_popup_clicked), popup_row);
+            gtk_widget_set_sensitive(open_popup, active);
             gtk_box_append(GTK_BOX(row_box), open_popup);
         }
         g_free(popup_path);
