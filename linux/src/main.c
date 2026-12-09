@@ -3127,6 +3127,7 @@ int main(int argc, char **argv) {
     g_free(browser.search_engine);
     g_free(browser.homepage);
     g_free(browser.startup_mode);
+    for (guint i = 0; i < 5; i++) g_free(browser.shortcuts[i]);
     g_free(browser.userscripts_path);
     g_key_file_unref(browser.state);
     g_free(browser.state_path);
