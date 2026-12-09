@@ -15,6 +15,7 @@ webkit = dependency('webkitgtk-6.0', version: '>=2.42')
 secret = dependency('libsecret-1', version: '>=0.20')
 soup = dependency('libsoup-3.0', version: '>=3.0')
 json_glib = dependency('json-glib-1.0', version: '>=1.6')
+archive = dependency('libarchive', version: '>=3.6')
 
 # WebKitGTK native web-process extension module. This API is distinct from
 # Chrome/Firefox WebExtensions and executes inside WebKit's web process.
@@ -48,7 +49,7 @@ executable(
   'src/bookmarks.c',
   'src/extensions.c',
   'src/extensions_runtime.c',
-  dependencies: [gtk, webkit, secret, soup, json_glib],
+  dependencies: [gtk, webkit, secret, soup, json_glib, archive],
   install: true,
   install_dir: get_option('bindir'),
 )
@@ -116,6 +117,6 @@ extension_runtime_tests = executable(
   'src/extensions_runtime.c',
   'src/extensions.c',
   include_directories: include_directories('src'),
-  dependencies: [dependency('gio-2.0'), dependency('json-glib-1.0')],
+  dependencies: [dependency('gio-2.0'), dependency('json-glib-1.0'), archive],
 )
 test('WebExtensions safe installation', extension_runtime_tests)
