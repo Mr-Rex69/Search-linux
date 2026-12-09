@@ -99,3 +99,26 @@ char **userscript_allow_list(const char *source) {
     g_ptr_array_add(patterns, NULL);
     return (char **)g_ptr_array_free(patterns, FALSE);
 }
+
+UserScriptRunAt userscript_run_at(const char *source) {
+    if (!source) return USERSCRIPT_RUN_AT_DOCUMENT_END;
+    const char *line = source;
+    while (*line) {
+        const char *end = strchr(line, '\\n');
+        char *entry = g_strndup(line, end ? (gsize)(end - line) : strlen(line));
+        g_strstrip(entry);
+        if (g_str_has_prefix(entry, "// @run-at ")) {
+            char *value = g_strdup(entry + 11);
+            g_strstrip(value);
+            gboolean start = g_strcmp0(value, "document-start") == 0;
+            g_free(value);
+            g_free(entry);
+            return start ? USERSCRIPT_RUN_AT_DOCUMENT_START
+                         : USERSCRIPT_RUN_AT_DOCUMENT_END;
+        }
+        g_free(entry);
+        if (!end) break;
+        line = end + 1;
+    }
+    return USERSCRIPT_RUN_AT_DOCUMENT_END;
+}
