@@ -62,6 +62,20 @@ static void test_mixed_valid_invalid(void) {
 }
 
 
+static void test_exclude_patterns(void) {
+    const char *expected[] = { "https://ads.example/*", "http://tracker.example/*", NULL };
+    char **actual = userscript_block_list(
+        "// @match https://site.example/*\\n"
+        "// @exclude https://ads.example/*\\n"
+        "// @exclude http://tracker.example/*");
+    g_assert_nonnull(actual);
+    for (gsize i = 0; expected[i]; i++)
+        g_assert_cmpstr(actual[i], ==, expected[i]);
+    g_assert_null(actual[g_strv_length((char **)expected)]);
+    g_strfreev(actual);
+    g_assert_null(userscript_block_list("// @exclude file:///private/*"));
+}
+
 static void test_metadata_values(void) {
     char *name = userscript_metadata_value("// @name Example Helper\n// @version 1.2\n// @description  Adds useful helpers", "name");
     char *version = userscript_metadata_value("// @name Example Helper\n// @version 1.2", "version");
@@ -94,6 +108,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/userscripts/ports-and-host-labels", test_ports_and_bad_host_labels);
     g_test_add_func("/userscripts/mixed-valid-invalid", test_mixed_valid_invalid);
     g_test_add_func("/userscripts/run-at-metadata", test_run_at_metadata);
-    g_test_add_func("/userscripts/metadata-values", test_metadata_values);
+    g_test_add_func("/userscripts/metadata-values", test_metadata_values);\n    g_test_add_func("/userscripts/exclude-patterns", test_exclude_patterns);
     return g_test_run();
 }
