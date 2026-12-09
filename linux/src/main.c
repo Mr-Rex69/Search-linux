@@ -2999,6 +2999,11 @@ static void extension_bridge_context_free(gpointer data) {
     g_free(context);
 }
 
+static void extension_bridge_context_closure_free(gpointer data, GClosure *closure) {
+    (void)closure;
+    extension_bridge_context_free(data);
+}
+
 static JsonObject *extension_storage_load(Browser *browser, const char *extension_id) {
     char *directory = g_build_filename(browser->data_dir, "extensions-storage", NULL);
     char *path = g_strdup_printf("%s/%s.json", directory, extension_id);
@@ -3212,7 +3217,7 @@ static void register_extension_bridge(Browser *browser,
     g_signal_connect_data(manager,
         "script-message-with-reply-received::searchExtensionBridge",
         G_CALLBACK(extension_storage_message), context,
-        (GClosureNotify)extension_bridge_context_free, 0);
+        extension_bridge_context_closure_free, 0);
     if (webkit_user_content_manager_register_script_message_handler_with_reply(
             manager, "searchExtensionBridge", extension_id)) {
         g_object_set_data(G_OBJECT(manager), world_key, GINT_TO_POINTER(1));
