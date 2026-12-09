@@ -1,7 +1,42 @@
 #include "passwords.h"
 
 #include <libsecret/secret.h>
+#include <errno.h>
 #include <string.h>
+#include <sys/random.h>
+
+
+char *passwords_generate(gsize length, GError **error) {
+    static const char alphabet[] =
+        "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+";
+    const gsize alphabet_length = sizeof(alphabet) - 1;
+    if (length < 12 || length > 128) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+                            "Password length must be between 12 and 128 characters.");
+        return NULL;
+    }
+    const guint limit = 256 - (256 % alphabet_length);
+    char *password = g_malloc(length + 1);
+    gsize written = 0;
+    while (written < length) {
+        guint8 bytes[64];
+        ssize_t received = getrandom(bytes, sizeof(bytes), 0);
+        if (received < 0) {
+            if (errno == EINTR) continue;
+            int saved_errno = errno;
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved_errno),
+                        "Secure random generator failed: %s", g_strerror(saved_errno));
+            g_free(password);
+            return NULL;
+        }
+        for (ssize_t i = 0; i < received && written < length; i++) {
+            if (bytes[i] >= limit) continue;
+            password[written++] = alphabet[bytes[i] % alphabet_length];
+        }
+    }
+    password[length] = '\\0';
+    return password;
+}
 
 static const SecretSchema browser_password_schema = {
     .name = "com.mrrex.SearchLinux.Password",
@@ -202,6 +237,32 @@ static void delete_password(GtkButton *button, gpointer user_data) {
 }
 
 
+
+static void generate_password(GtkButton *button, gpointer user_data) {
+    (void)button;
+    PasswordDialog *dialog = user_data;
+    GError *error = NULL;
+    char *generated = passwords_generate(24, &error);
+    if (!generated) {
+        gtk_label_set_text(GTK_LABEL(dialog->status),
+                           error ? error->message : "Could not generate a password.");
+        g_clear_error(&error);
+        return;
+    }
+    gtk_editable_set_text(GTK_EDITABLE(dialog->password), generated);
+    gtk_label_set_text(GTK_LABEL(dialog->status),
+                       "Generated a secure 24-character password. Save it to your keyring.");
+    explicit_bzero(generated, strlen(generated));
+    g_free(generated);
+}
+
+static void toggle_password_visibility(GtkButton *button, gpointer user_data) {
+    PasswordDialog *dialog = user_data;
+    gboolean visible = !gtk_entry_get_visibility(GTK_ENTRY(dialog->password));
+    gtk_entry_set_visibility(GTK_ENTRY(dialog->password), visible);
+    gtk_button_set_label(button, visible ? "Hide" : "Show");
+}
+
 static void fill_finished(GObject *object, GAsyncResult *result,
                           gpointer user_data) {
     PasswordOperation *operation = user_data;
@@ -296,10 +357,14 @@ void passwords_show(GtkWindow *parent, const char *initial_uri, WebKitWebView *v
     GtkWidget *retrieve = gtk_button_new_with_label("Retrieve");
     GtkWidget *remove = gtk_button_new_with_label("Delete");
     GtkWidget *fill = gtk_button_new_with_label("Fill page");
+    GtkWidget *generate = gtk_button_new_with_label("Generate");
+    GtkWidget *visibility = gtk_button_new_with_label("Show");
     gtk_box_append(GTK_BOX(actions), save);
     gtk_box_append(GTK_BOX(actions), retrieve);
     gtk_box_append(GTK_BOX(actions), remove);
     gtk_box_append(GTK_BOX(actions), fill);
+    gtk_box_append(GTK_BOX(actions), generate);
+    gtk_box_append(GTK_BOX(actions), visibility);
     gtk_box_append(GTK_BOX(root), actions);
 
     dialog->status = gtk_label_new(
@@ -312,6 +377,9 @@ void passwords_show(GtkWindow *parent, const char *initial_uri, WebKitWebView *v
     g_signal_connect(retrieve, "clicked", G_CALLBACK(retrieve_password), dialog);
     g_signal_connect(remove, "clicked", G_CALLBACK(delete_password), dialog);
     g_signal_connect(fill, "clicked", G_CALLBACK(fill_page), dialog);
+    g_signal_connect(generate, "clicked", G_CALLBACK(generate_password), dialog);
+    g_signal_connect(visibility, "clicked",
+                     G_CALLBACK(toggle_password_visibility), dialog);
     g_object_set_data_full(G_OBJECT(dialog->window), "password-dialog",
                             dialog, password_dialog_free);
     gtk_window_present(GTK_WINDOW(dialog->window));
