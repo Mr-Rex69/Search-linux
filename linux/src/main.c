@@ -3408,12 +3408,32 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         char *script_title = NULL;
         char *script_version = NULL;
         char *script_description = NULL;
+        char *compatibility_warning = NULL;
         char *match_label = g_strdup("No valid site matches");
         char *match_tooltip = NULL;
         if (g_file_get_contents(script_path, &script_source, NULL, NULL)) {
             script_title = userscript_metadata_value(script_source, "name");
             script_version = userscript_metadata_value(script_source, "version");
             script_description = userscript_metadata_value(script_source, "description");
+            char **grants = userscript_metadata_values(script_source, "grant");
+            GPtrArray *unsupported = g_ptr_array_new_with_free_func(g_free);
+            for (gsize grant_index = 0; grants && grants[grant_index]; grant_index++) {
+                if (!g_str_equal(grants[grant_index], "none")) {
+                    g_ptr_array_add(unsupported, g_strdup(grants[grant_index]));
+                }
+            }
+            char *required_script = userscript_metadata_value(script_source, "require");
+            if (required_script)
+                g_ptr_array_add(unsupported, g_strdup("@require"));
+            if (unsupported->len) {
+                g_ptr_array_add(unsupported, NULL);
+                char *joined = g_strjoinv(", ", (char **)unsupported->pdata);
+                compatibility_warning = g_strdup_printf("Unsupported metadata: %s", joined);
+                g_free(joined);
+            }
+            g_ptr_array_unref(unsupported);
+            g_strfreev(grants);
+            g_free(required_script);
             char **patterns = userscript_allow_list(script_source);
             if (patterns) {
                 guint pattern_count = g_strv_length(patterns);
@@ -3450,11 +3470,20 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         gtk_widget_set_tooltip_text(timing,
             "WebKitGTK injection timing from userscript @run-at metadata");
         gtk_widget_set_valign(timing, GTK_ALIGN_CENTER);
+        GtkWidget *compatibility = gtk_label_new(
+            compatibility_warning ? compatibility_warning : "Supported metadata");
+        gtk_widget_set_valign(compatibility, GTK_ALIGN_CENTER);
+        if (compatibility_warning) {
+            gtk_widget_add_css_class(compatibility, "warning");
+            gtk_widget_set_tooltip_text(compatibility,
+                "This lightweight runner does not implement GM_* APIs or remote @require loading. The script may not work as intended.");
+        }
         g_free(script_path);
         g_free(script_source);
         g_free(script_title);
         g_free(script_version);
         g_free(script_description);
+        g_free(compatibility_warning);
         g_free(display_label);
         g_free(match_label);
         g_free(match_tooltip);
@@ -3479,6 +3508,7 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         gtk_box_append(GTK_BOX(row), toggle);
         gtk_box_append(GTK_BOX(row), scope);
         gtk_box_append(GTK_BOX(row), timing);
+        gtk_box_append(GTK_BOX(row), compatibility);
         gtk_box_append(GTK_BOX(row), export);
         gtk_box_append(GTK_BOX(row), remove);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
