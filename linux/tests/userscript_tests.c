@@ -112,6 +112,18 @@ static void test_repeated_metadata_values(void) {
     g_assert_null(userscript_metadata_values(NULL, "grant"));
 }
 
+static void test_source_validation(void) {
+    const char valid[] = "// @name Example\\nconsole.log('ok');";
+    const char invalid_utf8[] = { (char)0xff, 0 };
+    const char embedded_nul[] = { 'a', 0, 'b' };
+    g_assert_true(userscript_source_is_valid(valid, sizeof(valid) - 1));
+    g_assert_false(userscript_source_is_valid(invalid_utf8, 1));
+    g_assert_false(userscript_source_is_valid(embedded_nul, sizeof(embedded_nul)));
+    g_assert_false(userscript_source_is_valid(valid, 0));
+    g_assert_false(userscript_source_is_valid(valid, 2 * 1024 * 1024 + 1));
+    g_assert_false(userscript_source_is_valid(NULL, 10));
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/userscripts/http-https-expansion", test_http_https);
@@ -123,6 +135,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/userscripts/run-at-metadata", test_run_at_metadata);
     g_test_add_func("/userscripts/metadata-values", test_metadata_values);
     g_test_add_func("/userscripts/repeated-metadata-values", test_repeated_metadata_values);
+    g_test_add_func("/userscripts/source-validation", test_source_validation);
     g_test_add_func("/userscripts/exclude-patterns", test_exclude_patterns);
     return g_test_run();
 }
