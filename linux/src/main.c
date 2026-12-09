@@ -3005,6 +3005,8 @@ typedef struct {
     Browser *browser;
     WebKitWebView *source_view;
     char *extension_id;
+    gboolean storage_permission;
+    gboolean tabs_permission;
 } ExtensionBridgeContext;
 
 static void extension_bridge_context_free(gpointer data) {
@@ -3100,6 +3102,22 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
     JsonObject *values = json_object_new();
     gboolean changed = FALSE;
     gboolean ok = TRUE;
+
+    gboolean storage_operation = g_str_equal(operation, "get") ||
+        g_str_equal(operation, "set") || g_str_equal(operation, "remove") ||
+        g_str_equal(operation, "clear");
+    gboolean tabs_operation = g_str_has_prefix(operation, "tabs-");
+    if ((storage_operation && !context->storage_permission) ||
+        (tabs_operation && !context->tabs_permission)) {
+        extension_storage_reply(message, reply,
+            "{\"ok\":false,\"error\":\"permission-not-granted\"}");
+        json_object_unref(store);
+        json_object_unref(changes);
+        json_object_unref(values);
+        g_object_unref(parser);
+        g_free(payload);
+        return TRUE;
+    }
 
     if (g_str_equal(operation, "tabs-query")) {
         JsonArray *tabs = json_array_new();
@@ -3293,7 +3311,9 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
 
 static void register_extension_bridge(Browser *browser,
                                       WebKitUserContentManager *manager,
-                                      const char *extension_id) {
+                                      const char *extension_id,
+                                      gboolean storage_permission,
+                                      gboolean tabs_permission) {
     char *world_key = g_strdup_printf("extension-bridge-%s", extension_id);
     if (g_object_get_data(G_OBJECT(manager), world_key)) {
         g_free(world_key);
@@ -3303,6 +3323,8 @@ static void register_extension_bridge(Browser *browser,
     context->browser = browser;
     context->source_view = g_object_get_data(G_OBJECT(manager), "browser-view");
     context->extension_id = g_strdup(extension_id);
+    context->storage_permission = storage_permission;
+    context->tabs_permission = tabs_permission;
     char *handler_name = g_strdup_printf("searchExtensionBridge_%s", extension_id);
     char *signal_name = g_strdup_printf(
         "script-message-with-reply-received::%s", handler_name);
@@ -3372,7 +3394,8 @@ static void apply_browser_extensions(Browser *browser,
                 }
             }
         }
-        register_extension_bridge(browser, manager, extension_id);
+        register_extension_bridge(browser, manager, extension_id,
+                                  storage_permission, tabs_permission);
         if (!json_object_has_member(root, "content_scripts")) {
             g_object_unref(parser);
             continue;
