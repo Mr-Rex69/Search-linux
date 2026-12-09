@@ -9,6 +9,7 @@ typedef enum {
 } UserScriptRunAt;
 
 char **userscript_allow_list(const char *source);
+char **userscript_block_list(const char *source);
 UserScriptRunAt userscript_run_at(const char *source);
 char *userscript_metadata_value(const char *source, const char *key);
 
