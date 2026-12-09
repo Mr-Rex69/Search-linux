@@ -3,6 +3,12 @@
 
 #include <glib.h>
 
+typedef enum {
+    USERSCRIPT_RUN_AT_DOCUMENT_START,
+    USERSCRIPT_RUN_AT_DOCUMENT_END
+} UserScriptRunAt;
+
 char **userscript_allow_list(const char *source);
+UserScriptRunAt userscript_run_at(const char *source);
 
 #endif
