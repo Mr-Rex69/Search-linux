@@ -34,10 +34,21 @@ static char *html_unescape(const char *text) {
 
 static gboolean bookmark_url_allowed(const char *url) {
     char *scheme = g_uri_parse_scheme(url);
-    gboolean allowed = scheme &&
+    gboolean web = scheme &&
         (g_ascii_strcasecmp(scheme, "http") == 0 ||
-         g_ascii_strcasecmp(scheme, "https") == 0 ||
-         g_ascii_strcasecmp(scheme, "file") == 0);
+         g_ascii_strcasecmp(scheme, "https") == 0);
+    gboolean file = scheme && g_ascii_strcasecmp(scheme, "file") == 0;
+    gboolean allowed = FALSE;
+    if (web) {
+        GError *error = NULL;
+        GUri *uri = g_uri_parse(url, G_URI_FLAGS_NONE, &error);
+        allowed = uri && g_uri_get_host(uri) && *g_uri_get_host(uri) &&
+                  !g_uri_get_userinfo(uri);
+        if (uri) g_uri_unref(uri);
+        g_clear_error(&error);
+    } else if (file) {
+        allowed = g_str_has_prefix(url, "file:///");
+    }
     g_free(scheme);
     return allowed;
 }
