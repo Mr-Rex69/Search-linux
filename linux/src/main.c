@@ -584,6 +584,16 @@ static void show_saved_items(Browser *browser, const char *group,
                                       "URL A–Z", "URL Z–A", NULL};
         GtkStringList *sort_model = gtk_string_list_new(sort_options);
         GtkWidget *sort = gtk_drop_down_new(G_LIST_MODEL(sort_model), NULL);
+        char *folder_name = bookmark_folder_from_group(browser, group);
+        if (folder_name) {
+            char *folder_group = bookmark_folder_group(folder_name);
+            gint saved_sort = g_key_file_get_integer(browser->state, folder_group,
+                                                       "sort-mode", NULL);
+            if (saved_sort >= 1 && saved_sort <= 4)
+                gtk_drop_down_set_selected(GTK_DROP_DOWN(sort), (guint)saved_sort);
+            g_free(folder_group);
+            g_free(folder_name);
+        }
         gtk_widget_set_tooltip_text(sort, "Sort and save this bookmark folder");
         gtk_box_append(GTK_BOX(toolbar), sort);
         g_signal_connect(sort, "notify::selected",
