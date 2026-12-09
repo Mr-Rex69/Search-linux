@@ -843,12 +843,18 @@ static GPtrArray *bookmark_folders_snapshot(Browser *browser) {
     for (gsize i = 0; names && i < count; i++) {
         BookmarkFolder *folder = bookmark_folder_new(names[i]);
         char *group = bookmark_folder_group(names[i]);
-        gsize url_count = 0;
+        gsize url_count = 0, title_count = 0;
         char **urls = g_key_file_get_string_list(browser->state, group,
                                                    "items", &url_count, NULL);
-        for (gsize j = 0; urls && j < url_count; j++)
+        char **titles = g_key_file_get_string_list(browser->state, group,
+                                                    "titles", &title_count, NULL);
+        for (gsize j = 0; urls && j < url_count; j++) {
             g_ptr_array_add(folder->urls, g_strdup(urls[j]));
+            g_ptr_array_add(folder->titles, g_strdup(j < title_count && titles[j]
+                ? titles[j] : urls[j]));
+        }
         g_strfreev(urls);
+        g_strfreev(titles);
         g_free(group);
         g_ptr_array_add(folders, folder);
     }
@@ -932,12 +938,18 @@ static void bookmark_import_opened(GObject *source, GAsyncResult *result,
                         folder_exists = TRUE;
                 if (!folder_exists)
                     g_ptr_array_add(names, g_strdup(incoming->name));
-                gsize existing_count = 0;
+                gsize existing_count = 0, existing_title_count = 0;
                 char **existing = g_key_file_get_string_list(browser->state,
                     group, "items", &existing_count, NULL);
+                char **existing_titles = g_key_file_get_string_list(browser->state,
+                    group, "titles", &existing_title_count, NULL);
                 GPtrArray *merged = g_ptr_array_new_with_free_func(g_free);
-                for (gsize j = 0; existing && j < existing_count; j++)
+                GPtrArray *merged_titles = g_ptr_array_new_with_free_func(g_free);
+                for (gsize j = 0; existing && j < existing_count; j++) {
                     g_ptr_array_add(merged, g_strdup(existing[j]));
+                    g_ptr_array_add(merged_titles, g_strdup(j < existing_title_count && existing_titles[j]
+                        ? existing_titles[j] : existing[j]));
+                }
                 for (guint j = 0; j < incoming->urls->len; j++) {
                     const char *url = g_ptr_array_index(incoming->urls, j);
                     gboolean duplicate = FALSE;
@@ -946,14 +958,22 @@ static void bookmark_import_opened(GObject *source, GAsyncResult *result,
                             duplicate = TRUE;
                     if (!duplicate) {
                         g_ptr_array_add(merged, g_strdup(url));
+                        const char *title = j < incoming->titles->len
+                            ? g_ptr_array_index(incoming->titles, j) : url;
+                        g_ptr_array_add(merged_titles, g_strdup(title));
                         added++;
                     }
                 }
-                if (merged->len)
+                if (merged->len) {
                     g_key_file_set_string_list(browser->state, group, "items",
                         (const gchar * const *)merged->pdata, merged->len);
+                    g_key_file_set_string_list(browser->state, group, "titles",
+                        (const gchar * const *)merged_titles->pdata, merged_titles->len);
+                }
                 g_ptr_array_unref(merged);
+                g_ptr_array_unref(merged_titles);
                 g_strfreev(existing);
+                g_strfreev(existing_titles);
                 g_free(group);
             }
             g_ptr_array_add(names, NULL);
