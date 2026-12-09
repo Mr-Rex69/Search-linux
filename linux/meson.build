@@ -50,3 +50,12 @@ userscript_tests = executable(
   dependencies: [dependency('glib-2.0')],
 )
 test('userscript match parser', userscript_tests)
+
+bookmark_tests = executable(
+  'bookmark-tests',
+  'tests/bookmark_tests.c',
+  'src/bookmarks.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('glib-2.0')],
+)
+test('bookmark HTML import and export', bookmark_tests)
