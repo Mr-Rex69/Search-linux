@@ -579,11 +579,13 @@ static void show_saved_items(Browser *browser, const char *group,
                                            "Search saved addresses");
     GtkWidget *clear = gtk_button_new_with_label("Clear all");
     gtk_box_append(GTK_BOX(toolbar), search);
+    GtkWidget *sort_dropdown = NULL;
     if (g_str_has_prefix(group, "bookmark-folder-")) {
         const char *sort_options[] = {"Manual order", "Title A–Z", "Title Z–A",
                                       "URL A–Z", "URL Z–A", NULL};
         GtkStringList *sort_model = gtk_string_list_new(sort_options);
         GtkWidget *sort = gtk_drop_down_new(G_LIST_MODEL(sort_model), NULL);
+        sort_dropdown = sort;
         char *folder_name = bookmark_folder_from_group(browser, group);
         if (folder_name) {
             char *folder_group = bookmark_folder_group(folder_name);
@@ -596,8 +598,6 @@ static void show_saved_items(Browser *browser, const char *group,
         }
         gtk_widget_set_tooltip_text(sort, "Sort and save this bookmark folder");
         gtk_box_append(GTK_BOX(toolbar), sort);
-        g_signal_connect(sort, "notify::selected",
-                         G_CALLBACK(bookmark_sort_changed), list);
     }
     gtk_box_append(GTK_BOX(toolbar), clear);
     gtk_box_append(GTK_BOX(root), toolbar);
@@ -617,6 +617,9 @@ static void show_saved_items(Browser *browser, const char *group,
     g_object_set_data_full(G_OBJECT(list), "saved-context",
                            context, saved_context_free);
     g_object_set_data(G_OBJECT(list), "saved-search", search);
+    if (sort_dropdown)
+        g_signal_connect(sort_dropdown, "notify::selected",
+                         G_CALLBACK(bookmark_sort_changed), list);
     gtk_list_box_set_filter_func(GTK_LIST_BOX(list), saved_row_filter,
                                  context, NULL);
     g_signal_connect(search, "search-changed",
