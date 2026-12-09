@@ -47,6 +47,16 @@ static const SecretSchema browser_password_schema = {
     }
 };
 
+static const SecretSchema profile_password_schema = {
+    .name = "com.mrrex.SearchLinux.ProfilePassword",
+    .flags = SECRET_SCHEMA_NONE,
+    .attributes = {
+        [0] = { "profile", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        [1] = { "origin", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        [2] = { "username", SECRET_SCHEMA_ATTRIBUTE_STRING }
+    }
+};
+
 typedef struct {
     GtkWidget *status;
     GtkWidget *password;
