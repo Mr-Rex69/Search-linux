@@ -254,3 +254,92 @@ gboolean bookmark_folder_delete(GKeyFile *state, const char *name, GError **erro
     g_free(source_group); g_free(default_group);
     return TRUE;
 }
+
+static char *entry_folder_group(const char *name) {
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, name, -1);
+    char *group = g_strdup_printf("bookmark-folder-%s", hash);
+    g_free(hash);
+    return group;
+}
+static gboolean entry_has_url(char **items, gsize count, const char *url) {
+    for (gsize i = 0; items && i < count; i++)
+        if (g_strcmp0(items[i], url) == 0) return TRUE;
+    return FALSE;
+}
+gboolean bookmark_entry_update(GKeyFile *state, const char *folder,
+                               const char *old_url, const char *new_url,
+                               GError **error) {
+    if (!state || !folder || !*folder || !old_url || !*old_url ||
+        !new_url || !bookmark_url_allowed(new_url)) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "Enter a valid HTTP, HTTPS, or local file bookmark URL");
+        return FALSE;
+    }
+    char *group = entry_folder_group(folder);
+    gsize count = 0;
+    char **items = g_key_file_get_string_list(state, group, "items", &count, NULL);
+    gboolean found = FALSE;
+    for (gsize i = 0; items && i < count; i++)
+        if (g_strcmp0(items[i], old_url) == 0) found = TRUE;
+    if (!found || (g_strcmp0(old_url, new_url) != 0 &&
+                   entry_has_url(items, count, new_url))) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+            !found ? "Bookmark was not found" : "That URL is already in this folder");
+        g_strfreev(items); g_free(group); return FALSE;
+    }
+    for (gsize i = 0; i < count; i++)
+        if (g_strcmp0(items[i], old_url) == 0) {
+            g_free(items[i]); items[i] = g_strdup(new_url); break;
+        }
+    g_key_file_set_string_list(state, group, "items",
+                               (const gchar * const *)items, count);
+    g_strfreev(items); g_free(group);
+    return TRUE;
+}
+gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
+                             const char *destination_folder, const char *url,
+                             GError **error) {
+    if (!state || !source_folder || !*source_folder ||
+        !destination_folder || !*destination_folder || !url || !*url) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "A source folder, destination folder, and URL are required");
+        return FALSE;
+    }
+    if (g_strcmp0(source_folder, destination_folder) == 0) return TRUE;
+    char *source = entry_folder_group(source_folder);
+    char *destination = entry_folder_group(destination_folder);
+    gsize source_count = 0, destination_count = 0;
+    char **source_items = g_key_file_get_string_list(state, source, "items",
+                                                       &source_count, NULL);
+    char **destination_items = g_key_file_get_string_list(state, destination,
+        "items", &destination_count, NULL);
+    gboolean found = entry_has_url(source_items, source_count, url);
+    if (!found) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "Bookmark was not found in its source folder");
+        g_strfreev(source_items); g_strfreev(destination_items);
+        g_free(source); g_free(destination); return FALSE;
+    }
+    if (!entry_has_url(destination_items, destination_count, url)) {
+        GPtrArray *merged = g_ptr_array_new_with_free_func(g_free);
+        for (gsize i = 0; i < destination_count; i++)
+            g_ptr_array_add(merged, g_strdup(destination_items[i]));
+        g_ptr_array_add(merged, g_strdup(url));
+        g_key_file_set_string_list(state, destination, "items",
+            (const gchar * const *)merged->pdata, merged->len);
+        g_ptr_array_unref(merged);
+    }
+    GPtrArray *remaining = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < source_count; i++)
+        if (g_strcmp0(source_items[i], url) != 0)
+            g_ptr_array_add(remaining, g_strdup(source_items[i]));
+    if (remaining->len)
+        g_key_file_set_string_list(state, source, "items",
+            (const gchar * const *)remaining->pdata, remaining->len);
+    else
+        g_key_file_remove_key(state, source, "items", NULL);
+    g_ptr_array_unref(remaining);
+    g_strfreev(source_items); g_strfreev(destination_items);
+    g_free(source); g_free(destination);
+    return TRUE;
+}
