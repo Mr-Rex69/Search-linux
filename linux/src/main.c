@@ -4305,19 +4305,37 @@ static void extension_enabled_toggled(GtkCheckButton *button, gpointer user_data
             : "Extension disabled");
 }
 
+
+static void extension_show_error(GtkWindow *parent, const char *message) {
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Extension error");
+    gtk_window_set_transient_for(GTK_WINDOW(window), parent);
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(box, 16);
+    gtk_widget_set_margin_bottom(box, 16);
+    gtk_widget_set_margin_start(box, 16);
+    gtk_widget_set_margin_end(box, 16);
+    GtkWidget *label = gtk_label_new(message);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(box), label);
+    GtkWidget *close = gtk_button_new_with_label("Close");
+    gtk_box_append(GTK_BOX(box), close);
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(gtk_window_destroy), window);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
 static void extension_remove_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
     ExtensionRow *row = user_data;
     GError *error = NULL;
     if (!browser_extension_uninstall(row->manager->browser->extensions_path,
                                      row->extension_id, &error)) {
-        GtkWidget *dialog = gtk_message_dialog_new(
-            GTK_WINDOW(row->manager->window), GTK_DIALOG_MODAL,
-            GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
-            "Could not remove extension: %s",
+        char *message = g_strdup_printf("Could not remove extension: %s",
             error ? error->message : "Unknown error");
-        g_signal_connect(dialog, "response", G_CALLBACK(gtk_window_destroy), NULL);
-        gtk_window_present(GTK_WINDOW(dialog));
+        extension_show_error(GTK_WINDOW(row->manager->window), message);
+        g_free(message);
         g_clear_error(&error);
         return;
     }
@@ -4330,13 +4348,14 @@ static void extension_remove_clicked(GtkButton *button, gpointer user_data) {
                        "Extension removed");
 }
 
-static void extension_install_response(GtkNativeDialog *dialog,
-                                       int response, gpointer user_data) {
+static void extension_install_response(GObject *source, GAsyncResult *result,
+                                       gpointer user_data) {
     ExtensionManager *manager = user_data;
-    if (response == GTK_RESPONSE_ACCEPT) {
-        GFile *folder = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dialog));
-        char *path = folder ? g_file_get_path(folder) : NULL;
-        GError *error = NULL;
+    GError *error = NULL;
+    GFile *folder = gtk_file_dialog_select_folder_finish(
+        GTK_FILE_DIALOG(source), result, &error);
+    if (folder) {
+        char *path = g_file_get_path(folder);
         char *id = path ? browser_extension_install_directory(
             path, manager->browser->extensions_path, &error) : NULL;
         if (id) {
@@ -4347,32 +4366,25 @@ static void extension_install_response(GtkNativeDialog *dialog,
                 "Extension installed. Its manifest and files are stored; execution is not enabled yet.");
             g_free(id);
             extension_manager_refresh(manager);
-        } else {
-            GtkWidget *message = gtk_message_dialog_new(
-                GTK_WINDOW(manager->window), GTK_DIALOG_MODAL,
-                GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
-                "Could not install extension: %s",
-                error ? error->message : "No folder selected");
-            g_signal_connect(message, "response",
-                             G_CALLBACK(gtk_window_destroy), NULL);
-            gtk_window_present(GTK_WINDOW(message));
-            g_clear_error(&error);
         }
         g_free(path);
-        if (folder) g_object_unref(folder);
+        g_object_unref(folder);
     }
-    g_object_unref(dialog);
+    if (error) {
+        char *message = g_strdup_printf("Could not install extension: %s", error->message);
+        extension_show_error(GTK_WINDOW(manager->window), message);
+        g_free(message);
+        g_clear_error(&error);
+    }
 }
 
 static void extension_install_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
     ExtensionManager *manager = user_data;
-    GtkFileChooserNative *chooser = gtk_file_chooser_native_new(
-        "Choose an unpacked extension folder", GTK_WINDOW(manager->window),
-        GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "Install", "Cancel");
-    g_signal_connect(chooser, "response",
-                     G_CALLBACK(extension_install_response), manager);
-    gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Choose an unpacked extension folder");
+    gtk_file_dialog_select_folder(dialog, GTK_WINDOW(manager->window), NULL,
+                                  extension_install_response, manager);
 }
 
 static void extension_manager_refresh(ExtensionManager *manager) {
@@ -4624,6 +4636,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
     g_signal_connect(filters, "clicked", G_CALLBACK(show_filter_manager), browser);
     g_signal_connect(userscripts, "clicked", G_CALLBACK(show_userscript_manager), browser);
+    g_signal_connect(extensions, "clicked", G_CALLBACK(show_extension_manager), browser);
     g_signal_connect(site_permissions, "clicked",
                      G_CALLBACK(show_site_permissions), browser);
     g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
