@@ -61,6 +61,7 @@ typedef struct {
     char *userscripts_path;
     char *extensions_path;
     char *shortcuts[5];
+    int next_tab_id;
 } Browser;
 
 typedef struct {
@@ -2998,6 +2999,7 @@ static char *extension_runtime_bootstrap(const char *extension_id,
 
 typedef struct {
     Browser *browser;
+    WebKitWebView *source_view;
     char *extension_id;
 } ExtensionBridgeContext;
 
@@ -3095,7 +3097,79 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
     gboolean changed = FALSE;
     gboolean ok = TRUE;
 
-    if (g_str_equal(operation, "get")) {
+    if (g_str_equal(operation, "tabs-query")) {
+        JsonArray *tabs = json_array_new();
+        for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+            WebKitWebView *view = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                GTK_NOTEBOOK(context->browser->tabs), i));
+            if (!view || view_is_private(view)) continue;
+            JsonObject *tab = json_object_new();
+            json_object_set_int_member(tab, "id",
+                GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "tab-id")));
+            const char *uri = webkit_web_view_get_uri(view);
+            const char *title = webkit_web_view_get_title(view);
+            json_object_set_string_member(tab, "url", uri ? uri : "");
+            json_object_set_string_member(tab, "title", title ? title : "");
+            json_object_set_boolean_member(tab, "active", view == current_view(context->browser));
+            json_object_set_int_member(tab, "index", i);
+            json_array_add_object_element(tabs, tab);
+        }
+        json_object_set_array_member(values, "tabs", tabs);
+    } else if (g_str_equal(operation, "tabs-getCurrent")) {
+        WebKitWebView *view = context->source_view;
+        if (view && !view_is_private(view)) {
+            JsonObject *tab = json_object_new();
+            json_object_set_int_member(tab, "id",
+                GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "tab-id")));
+            const char *uri = webkit_web_view_get_uri(view);
+            const char *title = webkit_web_view_get_title(view);
+            json_object_set_string_member(tab, "url", uri ? uri : "");
+            json_object_set_string_member(tab, "title", title ? title : "");
+            json_object_set_boolean_member(tab, "active",
+                view == current_view(context->browser));
+            json_object_set_object_member(values, "tab", tab);
+        }
+    } else if (g_str_equal(operation, "tabs-sendMessage") ||
+               g_str_equal(operation, "runtime-sendMessage")) {
+        JsonNode *message_node = json_object_get_member(request, "message");
+        if (message_node) {
+            JsonGenerator *message_generator = json_generator_new();
+            json_generator_set_root(message_generator, message_node);
+            char *message_json = json_generator_to_data(message_generator, NULL);
+            int target_id = json_object_has_member(request, "tabId")
+                ? json_object_get_int_member(request, "tabId") : -1;
+            int sender_id = context->source_view
+                ? GPOINTER_TO_INT(g_object_get_data(G_OBJECT(context->source_view), "tab-id")) : -1;
+            JsonObject *sender = json_object_new();
+            json_object_set_int_member(sender, "id", sender_id);
+            JsonNode *sender_node = json_node_new(JSON_NODE_OBJECT);
+            json_node_take_object(sender_node, sender);
+            JsonGenerator *sender_generator = json_generator_new();
+            json_generator_set_root(sender_generator, sender_node);
+            char *sender_json = json_generator_to_data(sender_generator, NULL);
+            for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+                WebKitWebView *target = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                    GTK_NOTEBOOK(context->browser->tabs), i));
+                if (!target || view_is_private(target)) continue;
+                int id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(target), "tab-id"));
+                if (g_str_equal(operation, "tabs-sendMessage") && id != target_id) continue;
+                char *script = g_strdup_printf(
+                    "(()=>{const r=globalThis.chrome&&globalThis.chrome.runtime;"
+                    "if(r&&typeof r._dispatchMessage==='function')r._dispatchMessage(%s,{tab:%s});})();",
+                    message_json ? message_json : "null", sender_json ? sender_json : "{}");
+                webkit_web_view_evaluate_javascript(target, script, -1,
+                    context->extension_id, NULL, NULL, NULL, NULL);
+                g_free(script);
+            }
+            g_free(sender_json);
+            g_object_unref(sender_generator);
+            json_node_free(sender_node);
+            g_free(message_json);
+            g_object_unref(message_generator);
+        } else {
+            ok = FALSE;
+        }
+    } else if (g_str_equal(operation, "get")) {
         JsonNode *keys = json_object_get_member(request, "keys");
         if (!keys || JSON_NODE_HOLDS_NULL(keys)) {
             GList *members = json_object_get_members(store);
@@ -3223,6 +3297,7 @@ static void register_extension_bridge(Browser *browser,
     }
     ExtensionBridgeContext *context = g_new0(ExtensionBridgeContext, 1);
     context->browser = browser;
+    context->source_view = g_object_get_data(G_OBJECT(manager), "browser-view");
     context->extension_id = g_strdup(extension_id);
     char *handler_name = g_strdup_printf("searchExtensionBridge_%s", extension_id);
     char *signal_name = g_strdup_printf(
@@ -3274,6 +3349,7 @@ static void apply_browser_extensions(Browser *browser,
         }
         JsonObject *root = json_node_get_object(root_node);
         gboolean storage_permission = FALSE;
+        gboolean tabs_permission = FALSE;
         if (json_object_has_member(root, "permissions")) {
             JsonNode *permissions_node = json_object_get_member(root, "permissions");
             if (JSON_NODE_HOLDS_ARRAY(permissions_node)) {
@@ -3284,12 +3360,21 @@ static void apply_browser_extensions(Browser *browser,
                         json_node_get_value_type(permission) == G_TYPE_STRING &&
                         g_strcmp0(json_node_get_string(permission), "storage") == 0) {
                         storage_permission = TRUE;
+                    }
+                    if (JSON_NODE_HOLDS_VALUE(permission) &&
+                        json_node_get_value_type(permission) == G_TYPE_STRING &&
+                        g_strcmp0(json_node_get_string(permission), "tabs") == 0)
+                        tabs_permission = TRUE;
+                    if (storage_permission && tabs_permission) break;
+                    /* Continue scanning declared permissions. */
+                    if (FALSE) {
+                        storage_permission = TRUE;
                         break;
                     }
                 }
             }
         }
-        if (storage_permission)
+        if (storage_permission || tabs_permission)
             register_extension_bridge(browser, manager, extension_id);
         if (!json_object_has_member(root, "content_scripts")) {
             g_object_unref(parser);
@@ -3399,8 +3484,12 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
         : g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
                        browser->network_session, NULL));
     g_object_set_data(G_OBJECT(view), "private-tab", GINT_TO_POINTER(private_tab));
+    if (browser->next_tab_id <= 0) browser->next_tab_id = 1;
+    g_object_set_data(G_OBJECT(view), "tab-id",
+                      GINT_TO_POINTER(browser->next_tab_id++));
     WebKitUserContentManager *manager =
         webkit_web_view_get_user_content_manager(view);
+    g_object_set_data(G_OBJECT(manager), "browser-view", view);
     install_privacy_tools(manager);
     g_object_set_data_full(G_OBJECT(view), "content-manager",
                            g_object_ref(manager), g_object_unref);
