@@ -3312,10 +3312,20 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         char *script_title = NULL;
         char *script_version = NULL;
         char *script_description = NULL;
+        char *match_label = g_strdup("No valid site matches");
+        char *match_tooltip = NULL;
         if (g_file_get_contents(script_path, &script_source, NULL, NULL)) {
             script_title = userscript_metadata_value(script_source, "name");
             script_version = userscript_metadata_value(script_source, "version");
             script_description = userscript_metadata_value(script_source, "description");
+            char **patterns = userscript_allow_list(script_source);
+            if (patterns) {
+                guint pattern_count = g_strv_length(patterns);
+                g_free(match_label);
+                match_label = g_strdup_printf("%u URL patterns", pattern_count);
+                match_tooltip = g_strjoinv("\n", patterns);
+                g_strfreev(patterns);
+            }
         }
         char *display_label = script_title
             ? (script_version ? g_strdup_printf("%s (%s)", script_title, script_version)
@@ -3335,6 +3345,10 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         } else {
             timing_label = g_strdup("Unavailable");
         }
+        GtkWidget *scope = gtk_label_new(match_label);
+        if (match_tooltip)
+            gtk_widget_set_tooltip_text(scope, match_tooltip);
+        gtk_widget_set_valign(scope, GTK_ALIGN_CENTER);
         GtkWidget *timing = gtk_label_new(timing_label);
         gtk_widget_set_tooltip_text(timing,
             "WebKitGTK injection timing from userscript @run-at metadata");
@@ -3345,6 +3359,8 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         g_free(script_version);
         g_free(script_description);
         g_free(display_label);
+        g_free(match_label);
+        g_free(match_tooltip);
         g_free(timing_label);
         UserScriptAction *toggle_action = g_new0(UserScriptAction, 1);
         toggle_action->browser = browser;
@@ -3359,6 +3375,7 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         g_object_set_data(G_OBJECT(remove), "script-row", row);
         gtk_widget_set_hexpand(toggle, TRUE);
         gtk_box_append(GTK_BOX(row), toggle);
+        gtk_box_append(GTK_BOX(row), scope);
         gtk_box_append(GTK_BOX(row), timing);
         gtk_box_append(GTK_BOX(row), remove);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
