@@ -316,6 +316,7 @@ typedef struct {
     Browser *browser;
     GtkWidget *window;
     GtkWidget *entry;
+    GtkWidget *title_entry;
     GtkWidget *row;
     GtkWidget *list;
     char *folder;
@@ -350,6 +351,14 @@ static void bookmark_entry_edit_finish(GtkButton *button, gpointer user_data) {
             gtk_label_set_text(GTK_LABEL(label), clean);
             g_object_set_data_full(G_OBJECT(context->row), "saved-uri",
                                    g_strdup(clean), g_free);
+            const char *new_title = gtk_editable_get_text(GTK_EDITABLE(context->title_entry));
+            GError *title_error = NULL;
+            if (!bookmark_entry_set_title(context->browser->state, context->folder,
+                                          clean, new_title, &title_error)) {
+                gtk_label_set_text(GTK_LABEL(context->browser->status),
+                    title_error ? title_error->message : "URL updated; title could not be saved");
+            }
+            g_clear_error(&title_error);
             save_session(context->browser);
             gtk_label_set_text(GTK_LABEL(context->browser->status), "Bookmark updated");
             g_free(clean);
@@ -384,7 +393,11 @@ static void bookmark_entry_edit_clicked(GtkButton *button, gpointer user_data) {
     gtk_window_set_child(GTK_WINDOW(window), root);
     GtkWidget *entry = gtk_entry_new();
     gtk_editable_set_text(GTK_EDITABLE(entry), old_url);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Bookmark URL");
     gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *title_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(title_entry), "Bookmark title");
+    gtk_box_append(GTK_BOX(root), title_entry);
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_halign(actions, GTK_ALIGN_END);
     GtkWidget *cancel = gtk_button_new_with_label("Cancel");
@@ -393,7 +406,20 @@ static void bookmark_entry_edit_clicked(GtkButton *button, gpointer user_data) {
     gtk_box_append(GTK_BOX(root), actions);
     BookmarkEntryContext *context = g_new0(BookmarkEntryContext, 1);
     context->browser = saved->browser; context->window = window; context->entry = entry;
+    context->title_entry = title_entry;
     context->row = row; context->list = list; context->folder = folder;
+    char *group = bookmark_folder_group(folder);
+    gsize url_count = 0, title_count = 0;
+    char **urls = g_key_file_get_string_list(saved->browser->state, group, "items", &url_count, NULL);
+    char **titles = g_key_file_get_string_list(saved->browser->state, group, "titles", &title_count, NULL);
+    for (gsize i = 0; urls && i < url_count; i++) {
+        if (g_strcmp0(urls[i], old_url) == 0) {
+            gtk_editable_set_text(GTK_EDITABLE(title_entry),
+                i < title_count && titles[i] ? titles[i] : old_url);
+            break;
+        }
+    }
+    g_strfreev(urls); g_strfreev(titles); g_free(group);
     context->old_url = g_strdup(old_url);
     g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
     g_object_set_data(G_OBJECT(save), "accept", GINT_TO_POINTER(TRUE));
@@ -533,10 +559,16 @@ static void show_saved_items(Browser *browser, const char *group,
     gsize count = 0;
     char **items = g_key_file_get_string_list(browser->state, group, "items",
                                                &count, NULL);
+    gsize title_count = 0;
+    char **titles = g_str_has_prefix(group, "bookmark-folder-")
+        ? g_key_file_get_string_list(browser->state, group, "titles", &title_count, NULL)
+        : NULL;
     for (gsize i = 0; items && i < count; i++) {
         GtkWidget *row = gtk_list_box_row_new();
         GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        GtkWidget *label = gtk_label_new(items[i]);
+        const char *display_title = i < title_count && titles[i] && *titles[i]
+            ? titles[i] : items[i];
+        GtkWidget *label = gtk_label_new(display_title);
         gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
         gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
         gtk_widget_set_hexpand(label, TRUE);
@@ -565,6 +597,7 @@ static void show_saved_items(Browser *browser, const char *group,
                          G_CALLBACK(saved_remove_clicked), row);
     }
     g_strfreev(items);
+    g_strfreev(titles);
     g_signal_connect(list, "row-activated",
                      G_CALLBACK(saved_row_activated), browser);
     gtk_window_present(GTK_WINDOW(dialog));
@@ -633,6 +666,19 @@ static void bookmark_dialog_finish(GtkButton *button, gpointer user_data) {
                     g_ptr_array_add(items, g_strdup(old[i]));
                 g_key_file_set_string_list(context->browser->state, group,
                     "items", (const gchar * const *)items->pdata, items->len);
+                gsize title_count = 0;
+                char **old_titles = g_key_file_get_string_list(context->browser->state,
+                    group, "titles", &title_count, NULL);
+                GPtrArray *titles = g_ptr_array_new_with_free_func(g_free);
+                const char *page_title = webkit_web_view_get_title(current_view(context->browser));
+                g_ptr_array_add(titles, g_strdup(page_title && *page_title ? page_title : context->uri));
+                for (gsize i = 0; old && i < count; i++)
+                    g_ptr_array_add(titles, g_strdup(i < title_count && old_titles[i]
+                        ? old_titles[i] : old[i]));
+                g_key_file_set_string_list(context->browser->state, group, "titles",
+                    (const gchar * const *)titles->pdata, titles->len);
+                g_ptr_array_unref(titles);
+                g_strfreev(old_titles);
                 g_ptr_array_unref(items);
                 save_session(context->browser);
                 gtk_label_set_text(GTK_LABEL(context->browser->status),
