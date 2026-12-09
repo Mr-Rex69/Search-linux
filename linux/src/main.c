@@ -3403,6 +3403,11 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
             char *message_json = json_generator_to_data(message_generator, NULL);
             int target_id = json_object_has_member(request, "tabId")
                 ? json_object_get_int_member(request, "tabId") : -1;
+            WebKitWebView *background_target = g_hash_table_lookup(
+                context->browser->extension_backgrounds, context->extension_id);
+            gboolean runtime_from_background =
+                g_str_equal(operation, "runtime-sendMessage") &&
+                background_target == context->source_view;
             int sender_id = context->source_view
                 ? GPOINTER_TO_INT(g_object_get_data(G_OBJECT(context->source_view), "tab-id")) : -1;
             JsonObject *sender = json_object_new();
@@ -3416,6 +3421,8 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
                 WebKitWebView *target = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
                     GTK_NOTEBOOK(context->browser->tabs), i));
                 if (!target || view_is_private(target)) continue;
+                if (g_str_equal(operation, "runtime-sendMessage") &&
+                    !runtime_from_background) continue;
                 int id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(target), "tab-id"));
                 if (g_str_equal(operation, "tabs-sendMessage") && id != target_id) continue;
                 char *script = g_strdup_printf(
@@ -5170,6 +5177,8 @@ static void extension_enabled_toggled(GtkCheckButton *button, gpointer user_data
     g_key_file_set_boolean(browser->state, "extensions", row->extension_id,
                            gtk_check_button_get_active(button));
     g_key_file_save_to_file(browser->state, browser->state_path, NULL);
+    if (!gtk_check_button_get_active(button) && browser->extension_backgrounds)
+        g_hash_table_remove(browser->extension_backgrounds, row->extension_id);
     gtk_label_set_text(GTK_LABEL(browser->status),
         gtk_check_button_get_active(button)
             ? "Extension enabled. Reload matching pages to apply its content scripts."
@@ -5210,6 +5219,9 @@ static void extension_remove_clicked(GtkButton *button, gpointer user_data) {
         g_clear_error(&error);
         return;
     }
+    if (row->manager->browser->extension_backgrounds)
+        g_hash_table_remove(row->manager->browser->extension_backgrounds,
+                            row->extension_id);
     g_key_file_remove_key(row->manager->browser->state, "extensions",
                           row->extension_id, NULL);
     g_key_file_save_to_file(row->manager->browser->state,
