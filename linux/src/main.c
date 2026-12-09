@@ -3203,6 +3203,7 @@ static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manag
             g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
         if (enabled && g_file_get_contents(path, &source, NULL, NULL)) {
             char **allow = userscript_allow_list(source);
+            char **block = userscript_block_list(source);
             if (allow) {
                 WebKitUserScriptInjectionTime injection_time =
                     userscript_run_at(source) == USERSCRIPT_RUN_AT_DOCUMENT_START
@@ -3210,12 +3211,14 @@ static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manag
                     : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
                 WebKitUserScript *script = webkit_user_script_new(source,
                     WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                    injection_time, NULL,
-                    (const char * const *)allow);
+                    injection_time,
+                    (const char * const *)allow,
+                    (const char * const *)block);
                 webkit_user_content_manager_add_script(manager, script);
                 webkit_user_script_unref(script);
                 g_strfreev(allow);
             }
+            g_strfreev(block);
             g_free(source);
         }
         g_free(path);
