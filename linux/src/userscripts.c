@@ -105,7 +105,7 @@ char *userscript_metadata_value(const char *source, const char *key) {
     char *prefix = g_strdup_printf("// @%s ", key);
     const char *line = source;
     while (*line) {
-        const char *end = strchr(line, '\\n');
+        const char *end = strchr(line, '\n');
         char *entry = g_strndup(line, end ? (gsize)(end - line) : strlen(line));
         g_strstrip(entry);
         if (g_str_has_prefix(entry, prefix)) {
@@ -128,7 +128,7 @@ UserScriptRunAt userscript_run_at(const char *source) {
     if (!source) return USERSCRIPT_RUN_AT_DOCUMENT_END;
     const char *line = source;
     while (*line) {
-        const char *end = strchr(line, '\\n');
+        const char *end = strchr(line, '\n');
         char *entry = g_strndup(line, end ? (gsize)(end - line) : strlen(line));
         g_strstrip(entry);
         if (g_str_has_prefix(entry, "// @run-at ")) {
