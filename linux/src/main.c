@@ -50,6 +50,7 @@ typedef struct {
     gboolean use_homepage_new_tabs;
     char *startup_mode;
     char *userscripts_path;
+    char *shortcuts[5];
 } Browser;
 
 typedef struct {
@@ -1805,11 +1806,25 @@ static void find_close_clicked(GtkButton *button, Browser *browser) {
     gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
 }
 
+
+static gboolean shortcut_matches(Browser *browser, guint keyval,
+                                 GdkModifierType state, guint index,
+                                 const char *fallback) {
+    const char *accelerator = browser->shortcuts[index]
+        ? browser->shortcuts[index] : fallback;
+    guint configured_key = 0;
+    GdkModifierType configured_mods = 0;
+    gtk_accelerator_parse(accelerator, &configured_key, &configured_mods);
+    GdkModifierType actual_mods = state & gtk_accelerator_get_default_mod_mask();
+    return configured_key != 0 && keyval == configured_key &&
+           actual_mods == configured_mods;
+}
+
 static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
                             guint keycode, GdkModifierType state, Browser *browser) {
     (void)controller; (void)keycode;
     gboolean ctrl = (state & GDK_CONTROL_MASK) != 0;
-    if (ctrl && (keyval == GDK_KEY_f || keyval == GDK_KEY_F)) {
+    if (shortcut_matches(browser, keyval, state, 4, "<Control>f")) {
         gtk_widget_set_visible(browser->find_bar, TRUE);
         gtk_widget_grab_focus(browser->find_entry);
         gtk_editable_select_region(GTK_EDITABLE(browser->find_entry), 0, -1);
@@ -1819,7 +1834,7 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
         find_close_clicked(NULL, browser);
         return TRUE;
     }
-    if (ctrl && (keyval == GDK_KEY_l || keyval == GDK_KEY_L)) {
+    if (shortcut_matches(browser, keyval, state, 0, "<Control>l")) {
         gtk_widget_grab_focus(browser->address);
         gtk_editable_select_region(GTK_EDITABLE(browser->address), 0, -1);
         return TRUE;
@@ -1831,16 +1846,16 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
                            "Private tab — history and session data are not saved");
         return TRUE;
     }
-    if (ctrl && (keyval == GDK_KEY_t || keyval == GDK_KEY_T)) {
+    if (shortcut_matches(browser, keyval, state, 1, "<Control>t")) {
         add_tab(browser, "about:blank");
         return TRUE;
     }
-    if (ctrl && (keyval == GDK_KEY_w || keyval == GDK_KEY_W)) {
+    if (shortcut_matches(browser, keyval, state, 2, "<Control>w")) {
         WebKitWebView *view = current_view(browser);
         if (view) close_tab(NULL, view);
         return TRUE;
     }
-    if (ctrl && (keyval == GDK_KEY_r || keyval == GDK_KEY_R)) {
+    if (shortcut_matches(browser, keyval, state, 3, "<Control>r")) {
         WebKitWebView *view = current_view(browser);
         if (view) webkit_web_view_reload(view);
         return TRUE;
@@ -2771,6 +2786,21 @@ static void browser_settings_save(GtkButton *button, gpointer user_data) {
     GtkWidget *homepage = data[2];
     GtkWidget *new_tabs = data[3];
     GtkWidget *startup = data[4];
+    const char *shortcut_keys[] = {"focus-address", "new-tab", "close-tab", "reload", "find"};
+    for (guint i = 0; i < 5; i++) {
+        const char *value = gtk_editable_get_text(GTK_EDITABLE(data[5 + i]));
+        guint key = 0;
+        GdkModifierType mods = 0;
+        gtk_accelerator_parse(value, &key, &mods);
+        if (!key || !*value) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                               "Invalid shortcut. Use an accelerator such as <Control>l.");
+            return;
+        }
+        g_free(browser->shortcuts[i]);
+        browser->shortcuts[i] = g_strdup(value);
+        g_key_file_set_string(browser->state, "shortcuts", shortcut_keys[i], value);
+    }
     const char *engines[] = {"DuckDuckGo", "Google", "Brave"};
     guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(engine));
     g_free(browser->search_engine);
@@ -2803,7 +2833,7 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(window), "Browser settings");
-    gtk_window_set_default_size(GTK_WINDOW(window), 520, 340);
+    gtk_window_set_default_size(GTK_WINDOW(window), 560, 620);
     gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_set_margin_start(root, 18);
@@ -2850,6 +2880,22 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_drop_down_set_selected(GTK_DROP_DOWN(startup), startup_selected);
     gtk_box_append(GTK_BOX(root), startup);
 
+    const char *shortcut_labels[] = {"Focus address bar", "New tab", "Close tab", "Reload", "Find in page"};
+    const char *shortcut_defaults[] = {"<Control>l", "<Control>t", "<Control>w", "<Control>r", "<Control>f"};
+    GtkWidget *shortcut_entries[5];
+    GtkWidget *shortcut_heading = gtk_label_new("Keyboard shortcuts (GTK accelerator format)");
+    gtk_label_set_xalign(GTK_LABEL(shortcut_heading), 0.0f);
+    gtk_box_append(GTK_BOX(root), shortcut_heading);
+    for (guint i = 0; i < 5; i++) {
+        GtkWidget *label = gtk_label_new(shortcut_labels[i]);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_box_append(GTK_BOX(root), label);
+        shortcut_entries[i] = gtk_entry_new();
+        gtk_editable_set_text(GTK_EDITABLE(shortcut_entries[i]),
+            browser->shortcuts[i] ? browser->shortcuts[i] : shortcut_defaults[i]);
+        gtk_box_append(GTK_BOX(root), shortcut_entries[i]);
+    }
+
     GtkWidget *note = gtk_label_new(
         "Search engine changes apply to searches entered in the address bar. "
         "Leave the homepage empty to use a blank new tab.");
@@ -2859,9 +2905,10 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_box_append(GTK_BOX(root), note);
 
     GtkWidget *save = gtk_button_new_with_label("Save settings");
-    gpointer *data = g_new0(gpointer, 5);
+    gpointer *data = g_new0(gpointer, 10);
     data[0] = browser; data[1] = engine; data[2] = homepage;
     data[3] = new_tabs; data[4] = startup;
+    for (guint i = 0; i < 5; i++) data[5 + i] = shortcut_entries[i];
     g_object_set_data_full(G_OBJECT(window), "settings-data", data, g_free);
     g_object_set_data(G_OBJECT(save), "settings-window", window);
     g_signal_connect(save, "clicked", G_CALLBACK(browser_settings_save), data);
@@ -3058,6 +3105,10 @@ int main(int argc, char **argv) {
     browser.startup_mode = g_key_file_get_string(browser.state,
         "settings", "startup-mode", NULL);
     if (!browser.startup_mode) browser.startup_mode = g_strdup("restore");
+    const char *shortcut_keys[] = {"focus-address", "new-tab", "close-tab", "reload", "find"};
+    for (guint i = 0; i < 5; i++)
+        browser.shortcuts[i] = g_key_file_get_string(browser.state, "shortcuts",
+                                                       shortcut_keys[i], NULL);
     g_free(data_dir);
 
     browser.app = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
