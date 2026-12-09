@@ -62,6 +62,18 @@ static void test_mixed_valid_invalid(void) {
 }
 
 
+static void test_metadata_values(void) {
+    char *name = userscript_metadata_value("// @name Example Helper\\n// @version 1.2\\n// @description  Adds useful helpers", "name");
+    char *version = userscript_metadata_value("// @name Example Helper\\n// @version 1.2", "version");
+    char *description = userscript_metadata_value("// @description  Adds useful helpers", "description");
+    g_assert_cmpstr(name, ==, "Example Helper");
+    g_assert_cmpstr(version, ==, "1.2");
+    g_assert_cmpstr(description, ==, "Adds useful helpers");
+    g_assert_null(userscript_metadata_value("// @name   ", "name"));
+    g_assert_null(userscript_metadata_value("// @name Example", "description"));
+    g_free(name); g_free(version); g_free(description);
+}
+
 static void test_run_at_metadata(void) {
     g_assert_cmpint(userscript_run_at("// @run-at document-start\\n// @match https://example.com/*"),
                     ==, USERSCRIPT_RUN_AT_DOCUMENT_START);
@@ -81,6 +93,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/userscripts/reject-invalid", test_reject_unsafe_or_malformed);
     g_test_add_func("/userscripts/ports-and-host-labels", test_ports_and_bad_host_labels);
     g_test_add_func("/userscripts/mixed-valid-invalid", test_mixed_valid_invalid);
-    g_test_add_func("/userscripts/run-at-metadata", test_run_at_metadata);
+    g_test_add_func("/userscripts/run-at-metadata", test_run_at_metadata);\n    g_test_add_func("/userscripts/metadata-values", test_metadata_values);
     return g_test_run();
 }
