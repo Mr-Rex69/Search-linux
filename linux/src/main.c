@@ -4446,8 +4446,8 @@ static void extension_enabled_toggled(GtkCheckButton *button, gpointer user_data
     g_key_file_save_to_file(browser->state, browser->state_path, NULL);
     gtk_label_set_text(GTK_LABEL(browser->status),
         gtk_check_button_get_active(button)
-            ? "Extension enabled (content-script execution is being added)"
-            : "Extension disabled");
+            ? "Extension enabled. Reload matching pages to apply its content scripts."
+            : "Extension disabled. Reload pages to remove its content scripts.");
 }
 
 
@@ -4508,7 +4508,7 @@ static void extension_install_response(GObject *source, GAsyncResult *result,
             g_key_file_save_to_file(manager->browser->state,
                                     manager->browser->state_path, NULL);
             gtk_label_set_text(GTK_LABEL(manager->browser->status),
-                "Extension installed. Its manifest and files are stored; execution is not enabled yet.");
+                "Extension installed disabled. Review its requested permissions before enabling it.");
             g_free(id);
             extension_manager_refresh(manager);
         }
@@ -4613,8 +4613,7 @@ static void show_extension_manager(GtkButton *button, Browser *browser) {
     gtk_window_set_child(GTK_WINDOW(window), root);
 
     GtkWidget *note = gtk_label_new(
-        "Unpacked extensions only. Installation and enable/disable management are available; "
-        "extension JavaScript APIs and content-script execution are not implemented yet.");
+        "Unpacked extensions only. Enabled content scripts and styles are injected on matching pages in an isolated JavaScript world. Reload matching tabs after changing extensions. Chrome APIs, background workers and store installation are not supported yet.");
     gtk_label_set_wrap(GTK_LABEL(note), TRUE);
     gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
     gtk_box_append(GTK_BOX(root), note);
