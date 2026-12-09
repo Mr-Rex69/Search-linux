@@ -61,15 +61,17 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
     return TRUE;
 }
 
-char **userscript_allow_list(const char *source) {
+static char **userscript_patterns(const char *source, const char *metadata_key) {
+    if (!source || !metadata_key) return NULL;
+    char *prefix = g_strdup_printf("// @%s ", metadata_key);
     GPtrArray *patterns = g_ptr_array_new_with_free_func(g_free);
     const char *line = source;
-    while (line && *line) {
+    while (*line) {
         const char *end = strchr(line, '\n');
         char *entry = g_strndup(line, end ? (gsize)(end - line) : strlen(line));
         g_strstrip(entry);
-        if (g_str_has_prefix(entry, "// @match ")) {
-            char *pattern = g_strdup(entry + 10);
+        if (g_str_has_prefix(entry, prefix)) {
+            char *pattern = g_strdup(entry + strlen(prefix));
             g_strstrip(pattern);
             if (g_str_has_prefix(pattern, "*://")) {
                 char *http = g_strconcat("http://", pattern + 4, NULL);
@@ -90,14 +92,24 @@ char **userscript_allow_list(const char *source) {
             }
         }
         g_free(entry);
-        line = end ? end + 1 : NULL;
+        if (!end) break;
+        line = end + 1;
     }
+    g_free(prefix);
     if (!patterns->len) {
         g_ptr_array_unref(patterns);
         return NULL;
     }
     g_ptr_array_add(patterns, NULL);
     return (char **)g_ptr_array_free(patterns, FALSE);
+}
+
+char **userscript_allow_list(const char *source) {
+    return userscript_patterns(source, "match");
+}
+
+char **userscript_block_list(const char *source) {
+    return userscript_patterns(source, "exclude");
 }
 
 char *userscript_metadata_value(const char *source, const char *key) {
