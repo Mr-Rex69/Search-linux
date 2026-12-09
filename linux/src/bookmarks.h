@@ -25,6 +25,11 @@ gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
                              const char *destination_folder, const char *url,
                              GError **error);
 
+/* Sort a folder while keeping each saved title paired with its URL.
+ * mode: 0 title ascending, 1 title descending, 2 URL ascending, 3 URL descending. */
+gboolean bookmark_folder_sort(GKeyFile *state, const char *folder, guint mode,
+                              GError **error);
+
 /* Store a display title alongside an existing bookmark URL. */
 gboolean bookmark_entry_set_title(GKeyFile *state, const char *folder,
                                   const char *url, const char *title,
