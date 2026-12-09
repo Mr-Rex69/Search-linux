@@ -9,6 +9,7 @@
 #include "bookmarks.h"
 #include "config.h"
 #include "extensions_runtime.h"
+#include "extensions.h"
 
 #define APP_ID "com.mrrex.SearchLinux"
 #define SEARCH_URL "https://duckduckgo.com/?q="
