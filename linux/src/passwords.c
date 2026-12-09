@@ -88,6 +88,7 @@ gboolean passwords_rename_profile(const char *old_name, const char *new_name,
         SECRET_SEARCH_ALL | SECRET_SEARCH_LOAD_SECRETS,
         NULL, error, "profile", old_name, NULL);
     if (error && *error) return FALSE;
+    if (!items) return TRUE;
 
     gboolean copied = TRUE;
     for (GList *node = items; node; node = node->next) {
@@ -125,9 +126,22 @@ gboolean passwords_rename_profile(const char *old_name, const char *new_name,
     g_list_free_full(items, g_object_unref);
     if (!copied) return FALSE;
 
-    /* Source entries are removed only after all destination writes succeed. */
-    return secret_password_clear_sync(&profile_password_schema, NULL, error,
-                                      "profile", old_name, NULL);
+    /*
+     * Source entries are removed only after all destination writes succeed.
+     * If cleanup fails, keep the rename successful: the destination already
+     * contains every credential, while retaining an old duplicate is safer
+     * than rolling the profile directory back and stranding the new copy.
+     */
+    GError *cleanup_error = NULL;
+    gboolean cleared = secret_password_clear_sync(
+        &profile_password_schema, NULL, &cleanup_error,
+        "profile", old_name, NULL);
+    if (!cleared || cleanup_error) {
+        g_warning("Could not remove old profile credential entries after migration: %s",
+                  cleanup_error ? cleanup_error->message : "no matching items removed");
+        g_clear_error(&cleanup_error);
+    }
+    return TRUE;
 }
 
 typedef struct {
