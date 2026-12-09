@@ -461,6 +461,56 @@ static gint bookmark_sort_compare(gconstpointer a, gconstpointer b,
     return (mode == 1 || mode == 3) ? -result : result;
 }
 
+
+gboolean bookmark_entry_reorder(GKeyFile *state, const char *folder,
+                                const char *url, gint offset, GError **error) {
+    if (!state || !folder || !*folder || !url || !*url ||
+        (offset != -1 && offset != 1)) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "A bookmark, folder, and one-step direction are required");
+        return FALSE;
+    }
+    char *group = entry_folder_group(folder);
+    gsize url_count = 0, title_count = 0;
+    char **urls = g_key_file_get_string_list(state, group, "items", &url_count, NULL);
+    char **titles = g_key_file_get_string_list(state, group, "titles", &title_count, NULL);
+    gssize index = -1;
+    for (gsize i = 0; urls && i < url_count; i++)
+        if (g_strcmp0(urls[i], url) == 0) { index = (gssize)i; break; }
+    gssize target = index + offset;
+    if (index < 0 || target < 0 || target >= (gssize)url_count) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+            index < 0 ? "Bookmark was not found" : "Bookmark is already at that boundary");
+        g_strfreev(urls); g_strfreev(titles); g_free(group);
+        return FALSE;
+    }
+    char *url_swap = urls[index];
+    urls[index] = urls[target];
+    urls[target] = url_swap;
+    if (title_count) {
+        const char *left = index < (gssize)title_count && titles[index]
+            ? titles[index] : urls[target];
+        const char *right = target < (gssize)title_count && titles[target]
+            ? titles[target] : urls[index];
+        char *left_copy = g_strdup(left);
+        char *right_copy = g_strdup(right);
+        if (index < (gssize)title_count) {
+            g_free(titles[index]); titles[index] = right_copy;
+        } else g_free(right_copy);
+        if (target < (gssize)title_count) {
+            g_free(titles[target]); titles[target] = left_copy;
+        } else g_free(left_copy);
+    }
+    g_key_file_set_string_list(state, group, "items",
+                               (const gchar * const *)urls, url_count);
+    if (title_count)
+        g_key_file_set_string_list(state, group, "titles",
+                                   (const gchar * const *)titles, title_count);
+    g_key_file_set_integer(state, group, "sort-mode", 0);
+    g_strfreev(urls); g_strfreev(titles); g_free(group);
+    return TRUE;
+}
+
 gboolean bookmark_folder_sort(GKeyFile *state, const char *folder, guint mode,
                               GError **error) {
     if (!state || !folder || !*folder || mode > 3) {
