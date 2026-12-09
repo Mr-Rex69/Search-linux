@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "extensions_runtime.h"
 #include "extensions.h"
 
