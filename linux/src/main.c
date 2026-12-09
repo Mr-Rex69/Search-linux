@@ -524,6 +524,34 @@ static void bookmark_entry_move_clicked(GtkButton *button, gpointer user_data) {
     g_ptr_array_unref(destinations); g_strfreev(names);
 }
 
+static void bookmark_sort_changed(GObject *object, GParamSpec *pspec,
+                                    gpointer user_data) {
+    (void)pspec;
+    GtkDropDown *dropdown = GTK_DROP_DOWN(object);
+    GtkWidget *list = GTK_WIDGET(user_data);
+    SavedListContext *saved = g_object_get_data(G_OBJECT(list), "saved-context");
+    guint selected = gtk_drop_down_get_selected(dropdown);
+    if (!saved || selected == GTK_INVALID_LIST_POSITION || selected == 0) return;
+    char *folder = bookmark_folder_from_group(saved->browser, saved->group);
+    if (!folder) return;
+    GError *error = NULL;
+    if (bookmark_folder_sort(saved->browser->state, folder, selected - 1, &error)) {
+        save_session(saved->browser);
+        char *window_title = g_strdup_printf("Bookmarks — %s", folder);
+        GtkRoot *root = gtk_widget_get_root(list);
+        if (root && GTK_IS_WINDOW(root)) gtk_window_destroy(GTK_WINDOW(root));
+        show_saved_items(saved->browser, saved->group, window_title);
+        g_free(window_title);
+        gtk_label_set_text(GTK_LABEL(saved->browser->status),
+                           "Bookmark order updated and saved");
+    } else {
+        gtk_label_set_text(GTK_LABEL(saved->browser->status),
+            error ? error->message : "Could not sort bookmarks");
+    }
+    g_clear_error(&error);
+    g_free(folder);
+}
+
 static void show_saved_items(Browser *browser, const char *group,
                              const char *title) {
     GtkWidget *dialog = gtk_window_new();
@@ -546,6 +574,16 @@ static void show_saved_items(Browser *browser, const char *group,
                                            "Search saved addresses");
     GtkWidget *clear = gtk_button_new_with_label("Clear all");
     gtk_box_append(GTK_BOX(toolbar), search);
+    if (g_str_has_prefix(group, "bookmark-folder-")) {
+        const char *sort_options[] = {"Manual order", "Title A–Z", "Title Z–A",
+                                      "URL A–Z", "URL Z–A", NULL};
+        GtkStringList *sort_model = gtk_string_list_new(sort_options);
+        GtkWidget *sort = gtk_drop_down_new(G_LIST_MODEL(sort_model), NULL);
+        gtk_widget_set_tooltip_text(sort, "Sort and save this bookmark folder");
+        gtk_box_append(GTK_BOX(toolbar), sort);
+        g_signal_connect(sort, "notify::selected",
+                         G_CALLBACK(bookmark_sort_changed), list);
+    }
     gtk_box_append(GTK_BOX(toolbar), clear);
     gtk_box_append(GTK_BOX(root), toolbar);
 
