@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.mrrex.SearchLinux</id>
+  <name>Search</name>
+  <summary>A quiet, native WebKit browser for Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Search is an early Linux-native browser built with GTK 4 and WebKitGTK.
+      It provides tabs, bookmarks, history, private browsing, downloads,
+      content filtering and local userscripts.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.mrrex.SearchLinux.desktop</launchable>
+  <url type="homepage">https://github.com/Mr-Rex69/Search-linux</url>
+  <developer id="com.mrrex">
+    <name>Mr-Rex69</name>
+  </developer>
+  <provides>
+    < mediatype>text/html</mediatype>
+    < mediatype>application/xhtml+xml</mediatype>
+  </provides>
+</component>
