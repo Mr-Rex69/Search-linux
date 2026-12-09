@@ -2465,7 +2465,7 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
 
     const char *path = strchr(authority, '/');
     if (!path || path == authority || strchr(path, '?') || strchr(path, '#') ||
-        strchr(path, '\\\\')) return FALSE;
+        strchr(path, '\\')) return FALSE;
     for (const char *p = authority; p < path; p++) {
         if (g_ascii_isspace(*p) || *p == '@' || *p == '%' || *p == '[' || *p == ']')
             return FALSE;
@@ -2491,7 +2491,7 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
     if (!has_host_char && !(host_end - authority == 1 && authority[0] == '*'))
         return FALSE;
     for (const char *p = path; *p; p++) {
-        if (g_ascii_isspace(*p) || *p == '\\\\') return FALSE;
+        if (g_ascii_isspace(*p) || *p == '\\') return FALSE;
     }
     return TRUE;
 }
