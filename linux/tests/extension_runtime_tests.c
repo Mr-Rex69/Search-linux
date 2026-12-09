@@ -1,6 +1,8 @@
 #include "extensions_runtime.h"
 
+#include <gio/gio.h>
 #include <glib.h>
+#include <unistd.h>
 #include <glib/gstdio.h>
 
 static void test_install_and_uninstall(void) {
