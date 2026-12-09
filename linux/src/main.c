@@ -1461,11 +1461,190 @@ static void show_tab_group_dialog(GtkButton *button, Browser *browser) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
+
+static gboolean profile_name_is_valid(const char *name) {
+    if (!name || !*name || strlen(name) > 32 || !g_ascii_isalpha(name[0]))
+        return FALSE;
+    for (const char *p = name; *p; p++)
+        if (!g_ascii_isalnum(*p) && *p != '-') return FALSE;
+    return TRUE;
+}
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *status;
+} ProfileDialog;
+
+static void profile_launch(ProfileDialog *context, const char *profile) {
+    char *executable = g_find_program_in_path(g_get_prgname());
+    if (!executable) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Could not locate the Search Linux executable in PATH.");
+        return;
+    }
+    char *argv[] = { executable, NULL };
+    char **env = g_environ_setenv(g_get_environ(),
+        "SEARCH_LINUX_PROFILE", profile, TRUE);
+    GError *error = NULL;
+    if (!g_spawn_async(NULL, argv, env, G_SPAWN_SEARCH_PATH,
+                       NULL, NULL, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message : "Could not launch this profile.");
+        g_clear_error(&error);
+    } else {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Profile launched in a separate browser instance.");
+    }
+    g_strfreev(env);
+    g_free(executable);
+}
+
+static void profile_launch_clicked(GtkButton *button, gpointer user_data) {
+    ProfileDialog *context = user_data;
+    const char *profile = g_object_get_data(G_OBJECT(button), "profile-name");
+    if (profile) profile_launch(context, profile);
+}
+
+static void profile_create_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ProfileDialog *context = user_data;
+    char *name = g_ascii_strdown(
+        gtk_editable_get_text(GTK_EDITABLE(context->entry)), -1);
+    if (!profile_name_is_valid(name)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Use 1–32 letters, digits or hyphens; begin with a letter.");
+        g_free(name);
+        return;
+    }
+    if (g_str_equal(name, "default")) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "The default profile already exists.");
+        g_free(name);
+        return;
+    }
+    char *path = g_build_filename(g_get_user_data_dir(), "search-linux",
+                                  "profiles", name, NULL);
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "That profile already exists. Select it from the list.");
+    } else if (g_mkdir_with_parents(path, 0700) != 0) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Could not create the profile directory.");
+    } else {
+        profile_launch(context, name);
+    }
+    g_free(path);
+    g_free(name);
+}
+
+static void show_profile_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Browser profiles");
+    gtk_window_set_default_size(GTK_WINDOW(window), 460, 360);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 16);
+    gtk_widget_set_margin_end(root, 16);
+    gtk_widget_set_margin_top(root, 16);
+    gtk_widget_set_margin_bottom(root, 16);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    char *current = g_strdup_printf("Current profile: %s",
+        browser->profile_name ? browser->profile_name : "default");
+    GtkWidget *current_label = gtk_label_new(current);
+    gtk_label_set_xalign(GTK_LABEL(current_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), current_label);
+    g_free(current);
+    GtkWidget *hint = gtk_label_new(
+        "Profiles run in separate browser instances with isolated browsing data.");
+    gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_box_append(GTK_BOX(root), hint);
+
+    ProfileDialog *context = g_new0(ProfileDialog, 1);
+    context->browser = browser;
+    context->window = window;
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_widget_set_vexpand(list, TRUE);
+    gtk_box_append(GTK_BOX(root), list);
+
+    const char *default_name = "default";
+    GtkWidget *default_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *default_label = gtk_label_new("Default");
+    gtk_widget_set_hexpand(default_label, TRUE);
+    gtk_widget_set_halign(default_label, GTK_ALIGN_START);
+    GtkWidget *default_open = gtk_button_new_with_label(
+        g_str_equal(browser->profile_name, "default") ? "Current" : "Open");
+    gtk_widget_set_sensitive(default_open,
+        !g_str_equal(browser->profile_name, "default"));
+    g_object_set_data_full(G_OBJECT(default_open), "profile-name",
+                           g_strdup(default_name), g_free);
+    g_signal_connect(default_open, "clicked",
+                     G_CALLBACK(profile_launch_clicked), context);
+    gtk_box_append(GTK_BOX(default_row), default_label);
+    gtk_box_append(GTK_BOX(default_row), default_open);
+    gtk_list_box_append(GTK_LIST_BOX(list), default_row);
+
+    char *profiles_path = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", NULL);
+    GDir *dir = g_dir_open(profiles_path, 0, NULL);
+    const char *entry;
+    while (dir && (entry = g_dir_read_name(dir))) {
+        if (!profile_name_is_valid(entry) || g_str_equal(entry, "default"))
+            continue;
+        char *path = g_build_filename(profiles_path, entry, NULL);
+        gboolean is_dir = g_file_test(path, G_FILE_TEST_IS_DIR);
+        g_free(path);
+        if (!is_dir) continue;
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        char *label_text = g_strdup(entry);
+        GtkWidget *label = gtk_label_new(label_text);
+        g_free(label_text);
+        gtk_widget_set_hexpand(label, TRUE);
+        gtk_widget_set_halign(label, GTK_ALIGN_START);
+        gboolean active = g_str_equal(browser->profile_name, entry);
+        GtkWidget *open = gtk_button_new_with_label(active ? "Current" : "Open");
+        gtk_widget_set_sensitive(open, !active);
+        g_object_set_data_full(G_OBJECT(open), "profile-name",
+                               g_strdup(entry), g_free);
+        g_signal_connect(open, "clicked",
+                         G_CALLBACK(profile_launch_clicked), context);
+        gtk_box_append(GTK_BOX(row), label);
+        gtk_box_append(GTK_BOX(row), open);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    if (dir) g_dir_close(dir);
+    g_free(profiles_path);
+
+    GtkWidget *create_label = gtk_label_new("Create and open a profile");
+    gtk_label_set_xalign(GTK_LABEL(create_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), create_label);
+    context->entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(context->entry), "e.g. work");
+    gtk_box_append(GTK_BOX(root), context->entry);
+    GtkWidget *create = gtk_button_new_with_label("Create and open");
+    gtk_widget_set_halign(create, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(root), create);
+    context->status = gtk_label_new(
+        "Switching opens another window; it does not close this profile.");
+    gtk_label_set_wrap(GTK_LABEL(context->status), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(context->status), 0.0f);
+    gtk_box_append(GTK_BOX(root), context->status);
+    g_signal_connect(create, "clicked", G_CALLBACK(profile_create_clicked), context);
+    g_object_set_data_full(G_OBJECT(window), "profile-dialog", context, g_free);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
 static void show_password_manager(GtkButton *button, Browser *browser) {
     (void)button;
     WebKitWebView *view = current_view(browser);
     const char *uri = view ? webkit_web_view_get_uri(view) : NULL;
-    passwords_show(GTK_WINDOW(browser->window), uri, view);
+    passwords_show(GTK_WINDOW(browser->window), uri, view, browser->profile_name);
 }
 
 
@@ -3843,6 +4022,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
     GtkWidget *settings = gtk_button_new_from_icon_name("emblem-system-symbolic");
+    GtkWidget *profiles = gtk_button_new_from_icon_name("system-users-symbolic");
     gtk_widget_set_tooltip_text(home, "Open homepage");
     gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
     gtk_widget_set_tooltip_text(tab_group, "Assign current tab to a group");
@@ -3858,6 +4038,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_tooltip_text(site_permissions, "Site permissions and pop-up controls");
     gtk_widget_set_tooltip_text(private_tab, "New private tab (Ctrl+Shift+N)");
     gtk_widget_set_tooltip_text(settings, "Browser settings");
+    gtk_widget_set_tooltip_text(profiles, "Manage browser profiles");
     gtk_box_append(GTK_BOX(header), back);
     gtk_box_append(GTK_BOX(header), forward);
     gtk_box_append(GTK_BOX(header), reload);
@@ -3881,6 +4062,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_box_append(GTK_BOX(header), userscripts);
     gtk_box_append(GTK_BOX(header), site_permissions);
     gtk_box_append(GTK_BOX(header), private_tab);
+    gtk_box_append(GTK_BOX(header), profiles);
     gtk_box_append(GTK_BOX(header), settings);
     gtk_box_append(GTK_BOX(header), add);
 
@@ -3919,6 +4101,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
                      G_CALLBACK(show_site_permissions), browser);
     g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
     g_signal_connect(settings, "clicked", G_CALLBACK(show_browser_settings), browser);
+    g_signal_connect(profiles, "clicked", G_CALLBACK(show_profile_manager), browser);
     g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
     g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
 
