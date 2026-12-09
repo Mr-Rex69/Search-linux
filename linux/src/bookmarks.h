@@ -4,6 +4,7 @@
 typedef struct {
     char *name;
     GPtrArray *urls;
+    GPtrArray *titles; /* Parallel to urls; falls back to URL when absent. */
 } BookmarkFolder;
 
 BookmarkFolder *bookmark_folder_new(const char *name);
