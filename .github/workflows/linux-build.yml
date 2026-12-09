@@ -21,10 +21,23 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm base-devel meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret
+          pacman -S --needed --noconfirm base-devel git meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret libsoup3
       - name: Configure
         run: meson setup build-linux linux
       - name: Compile
         run: meson compile -C build-linux
       - name: Run tests
         run: meson test -C build-linux --print-errorlogs
+
+      - name: Build Arch package
+        run: |
+          useradd --create-home builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- bash -lc "cd '$GITHUB_WORKSPACE/linux' && makepkg --nodeps --noconfirm"
+      - name: Upload Arch package
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-linux-arch-package
+          path: linux/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 14
