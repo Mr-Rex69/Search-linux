@@ -753,6 +753,149 @@ static void bookmark_import_clicked(GtkButton *button, Browser *browser) {
                          bookmark_import_opened, browser);
 }
 
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *dialog;
+    GtkWidget *entry;
+    GtkWidget *folder_button;
+    GtkWidget *row;
+    char *old_name;
+} FolderManageContext;
+
+static void folder_manage_context_free(FolderManageContext *context) {
+    if (!context) return;
+    g_free(context->old_name);
+    g_free(context);
+}
+
+static void folder_rename_finish(GtkButton *button, gpointer user_data) {
+    FolderManageContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        const char *raw = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+        GError *error = NULL;
+        if (bookmark_folder_rename(context->browser->state, context->old_name,
+                                   raw, &error)) {
+            char *clean = g_strdup(raw);
+            g_strstrip(clean);
+            g_object_set_data_full(G_OBJECT(context->folder_button), "folder-name",
+                                   g_strdup(clean), g_free);
+            gtk_button_set_label(GTK_BUTTON(context->folder_button), clean);
+            save_session(context->browser);
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                               "Bookmark folder renamed");
+            g_free(clean);
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Could not rename bookmark folder");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->dialog));
+    folder_manage_context_free(context);
+}
+
+static void folder_rename_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *folder_button = row ? gtk_widget_get_first_child(row) : NULL;
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    const char *name = g_object_get_data(G_OBJECT(button), "folder-name");
+    if (!browser || !name || !folder_button) return;
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), "Rename bookmark folder");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 360, 140);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_widget_set_margin_top(content, 16);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry), name);
+    gtk_box_append(GTK_BOX(content), entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *rename = gtk_button_new_with_label("Rename");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), rename);
+    gtk_box_append(GTK_BOX(content), actions);
+    FolderManageContext *context = g_new0(FolderManageContext, 1);
+    context->browser = browser; context->dialog = dialog; context->entry = entry;
+    context->folder_button = folder_button; context->row = row;
+    context->old_name = g_strdup(name);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(rename), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(folder_rename_finish), context);
+    g_signal_connect(rename, "clicked", G_CALLBACK(folder_rename_finish), context);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void folder_delete_finish(GtkButton *button, gpointer user_data) {
+    FolderManageContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        GError *error = NULL;
+        if (bookmark_folder_delete(context->browser->state, context->old_name, &error)) {
+            save_session(context->browser);
+            GtkWidget *parent = gtk_widget_get_parent(context->row);
+            if (parent) gtk_list_box_remove(GTK_LIST_BOX(parent), context->row);
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                "Folder deleted; its bookmarks were moved to Bookmarks");
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Could not delete bookmark folder");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->dialog));
+    folder_manage_context_free(context);
+}
+
+static void folder_delete_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    const char *name = g_object_get_data(G_OBJECT(button), "folder-name");
+    if (!browser || !name || !row) return;
+    if (g_ascii_strcasecmp(name, "Bookmarks") == 0) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "The default Bookmarks folder cannot be deleted");
+        return;
+    }
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), "Delete bookmark folder?");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 380, 150);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_widget_set_margin_top(content, 16);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
+    char *message = g_strdup_printf("Delete “%s”? Its bookmarks will be moved to Bookmarks.", name);
+    gtk_box_append(GTK_BOX(content), gtk_label_new(message));
+    g_free(message);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *remove = gtk_button_new_with_label("Delete folder");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), remove);
+    gtk_box_append(GTK_BOX(content), actions);
+    FolderManageContext *context = g_new0(FolderManageContext, 1);
+    context->browser = browser; context->dialog = dialog; context->row = row;
+    context->old_name = g_strdup(name);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(remove), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(folder_delete_finish), context);
+    g_signal_connect(remove, "clicked", G_CALLBACK(folder_delete_finish), context);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
 static void show_bookmarks(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
@@ -789,6 +932,16 @@ static void show_bookmarks(GtkButton *button, Browser *browser) {
                                g_strdup(folders[i]), g_free);
         g_signal_connect(open, "clicked", G_CALLBACK(bookmark_folder_open), NULL);
         gtk_box_append(GTK_BOX(row), open);
+        GtkWidget *rename = gtk_button_new_with_label("Rename");
+        GtkWidget *remove = gtk_button_new_with_label("Delete");
+        g_object_set_data(G_OBJECT(rename), "browser", browser);
+        g_object_set_data(G_OBJECT(remove), "browser", browser);
+        g_object_set_data_full(G_OBJECT(rename), "folder-name", g_strdup(folders[i]), g_free);
+        g_object_set_data_full(G_OBJECT(remove), "folder-name", g_strdup(folders[i]), g_free);
+        g_signal_connect(rename, "clicked", G_CALLBACK(folder_rename_clicked), NULL);
+        g_signal_connect(remove, "clicked", G_CALLBACK(folder_delete_clicked), NULL);
+        gtk_box_append(GTK_BOX(row), rename);
+        gtk_box_append(GTK_BOX(row), remove);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
     }
     g_strfreev(folders);
