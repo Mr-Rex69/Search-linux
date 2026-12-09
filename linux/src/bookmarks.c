@@ -213,12 +213,17 @@ gboolean bookmark_folder_rename(GKeyFile *state, const char *old_name,
     if (url_count)
         g_key_file_set_string_list(state, new_group, "items",
             (const gchar * const *)urls, url_count);
+    gsize title_count = 0;
+    char **titles = g_key_file_get_string_list(state, old_group, "titles", &title_count, NULL);
+    if (title_count)
+        g_key_file_set_string_list(state, new_group, "titles",
+            (const gchar * const *)titles, title_count);
     g_key_file_remove_group(state, old_group, NULL);
     GPtrArray *updated = g_ptr_array_new_with_free_func(g_free);
     for (gsize i = 0; i < count; i++)
         g_ptr_array_add(updated, g_strdup(g_strcmp0(names[i], old_name) == 0 ? clean : names[i]));
     set_folder_names(state, updated);
-    g_ptr_array_unref(updated); g_strfreev(urls); g_strfreev(names);
+    g_ptr_array_unref(updated); g_strfreev(urls); g_strfreev(titles); g_strfreev(names);
     g_free(old_group); g_free(new_group); g_free(clean);
     return TRUE;
 }
@@ -240,26 +245,43 @@ gboolean bookmark_folder_delete(GKeyFile *state, const char *name, GError **erro
     gsize source_count = 0, default_count = 0;
     char **source_urls = g_key_file_get_string_list(state, source_group, "items", &source_count, NULL);
     char **default_urls = g_key_file_get_string_list(state, default_group, "items", &default_count, NULL);
+    gsize source_title_count = 0, default_title_count = 0;
+    char **source_titles = g_key_file_get_string_list(state, source_group, "titles", &source_title_count, NULL);
+    char **default_titles = g_key_file_get_string_list(state, default_group, "titles", &default_title_count, NULL);
     GPtrArray *merged = g_ptr_array_new_with_free_func(g_free);
-    for (gsize i = 0; i < default_count; i++) g_ptr_array_add(merged, g_strdup(default_urls[i]));
+    GPtrArray *merged_titles = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < default_count; i++) {
+        g_ptr_array_add(merged, g_strdup(default_urls[i]));
+        g_ptr_array_add(merged_titles, g_strdup(i < default_title_count && default_titles[i]
+            ? default_titles[i] : default_urls[i]));
+    }
     for (gsize i = 0; i < source_count; i++) {
         gboolean duplicate = FALSE;
         for (guint j = 0; j < merged->len; j++)
             if (g_strcmp0(g_ptr_array_index(merged, j), source_urls[i]) == 0) duplicate = TRUE;
-        if (!duplicate) g_ptr_array_add(merged, g_strdup(source_urls[i]));
+        if (!duplicate) {
+            g_ptr_array_add(merged, g_strdup(source_urls[i]));
+            g_ptr_array_add(merged_titles, g_strdup(i < source_title_count && source_titles[i]
+                ? source_titles[i] : source_urls[i]));
+        }
     }
-    if (merged->len)
+    if (merged->len) {
         g_key_file_set_string_list(state, default_group, "items",
             (const gchar * const *)merged->pdata, merged->len);
-    else
+        g_key_file_set_string_list(state, default_group, "titles",
+            (const gchar * const *)merged_titles->pdata, merged_titles->len);
+    } else {
         g_key_file_remove_key(state, default_group, "items", NULL);
+        g_key_file_remove_key(state, default_group, "titles", NULL);
+    }
     g_key_file_remove_group(state, source_group, NULL);
     GPtrArray *updated = g_ptr_array_new_with_free_func(g_free);
     for (gsize i = 0; i < count; i++)
         if (g_strcmp0(names[i], name) != 0) g_ptr_array_add(updated, g_strdup(names[i]));
     set_folder_names(state, updated);
-    g_ptr_array_unref(updated); g_ptr_array_unref(merged);
-    g_strfreev(source_urls); g_strfreev(default_urls); g_strfreev(names);
+    g_ptr_array_unref(updated); g_ptr_array_unref(merged); g_ptr_array_unref(merged_titles);
+    g_strfreev(source_urls); g_strfreev(default_urls);
+    g_strfreev(source_titles); g_strfreev(default_titles); g_strfreev(names);
     g_free(source_group); g_free(default_group);
     return TRUE;
 }
@@ -322,33 +344,58 @@ gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
                                                        &source_count, NULL);
     char **destination_items = g_key_file_get_string_list(state, destination,
         "items", &destination_count, NULL);
+    gsize source_title_count = 0, destination_title_count = 0;
+    char **source_titles = g_key_file_get_string_list(state, source, "titles", &source_title_count, NULL);
+    char **destination_titles = g_key_file_get_string_list(state, destination, "titles", &destination_title_count, NULL);
     gboolean found = entry_has_url(source_items, source_count, url);
     if (!found) {
         g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
                             "Bookmark was not found in its source folder");
         g_strfreev(source_items); g_strfreev(destination_items);
+        g_strfreev(source_titles); g_strfreev(destination_titles);
         g_free(source); g_free(destination); return FALSE;
     }
     if (!entry_has_url(destination_items, destination_count, url)) {
         GPtrArray *merged = g_ptr_array_new_with_free_func(g_free);
-        for (gsize i = 0; i < destination_count; i++)
+        GPtrArray *merged_titles = g_ptr_array_new_with_free_func(g_free);
+        for (gsize i = 0; i < destination_count; i++) {
             g_ptr_array_add(merged, g_strdup(destination_items[i]));
+            g_ptr_array_add(merged_titles, g_strdup(i < destination_title_count && destination_titles[i]
+                ? destination_titles[i] : destination_items[i]));
+        }
+        guint source_index = 0;
+        for (gsize i = 0; i < source_count; i++)
+            if (g_strcmp0(source_items[i], url) == 0) { source_index = (guint)i; break; }
         g_ptr_array_add(merged, g_strdup(url));
+        g_ptr_array_add(merged_titles, g_strdup(source_index < source_title_count && source_titles[source_index]
+            ? source_titles[source_index] : url));
         g_key_file_set_string_list(state, destination, "items",
             (const gchar * const *)merged->pdata, merged->len);
-        g_ptr_array_unref(merged);
+        g_key_file_set_string_list(state, destination, "titles",
+            (const gchar * const *)merged_titles->pdata, merged_titles->len);
+        g_ptr_array_unref(merged); g_ptr_array_unref(merged_titles);
     }
     GPtrArray *remaining = g_ptr_array_new_with_free_func(g_free);
     for (gsize i = 0; i < source_count; i++)
         if (g_strcmp0(source_items[i], url) != 0)
             g_ptr_array_add(remaining, g_strdup(source_items[i]));
-    if (remaining->len)
+    GPtrArray *remaining_titles = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < source_count; i++)
+        if (g_strcmp0(source_items[i], url) != 0)
+            g_ptr_array_add(remaining_titles, g_strdup(i < source_title_count && source_titles[i]
+                ? source_titles[i] : source_items[i]));
+    if (remaining->len) {
         g_key_file_set_string_list(state, source, "items",
             (const gchar * const *)remaining->pdata, remaining->len);
-    else
+        g_key_file_set_string_list(state, source, "titles",
+            (const gchar * const *)remaining_titles->pdata, remaining_titles->len);
+    } else {
         g_key_file_remove_key(state, source, "items", NULL);
-    g_ptr_array_unref(remaining);
+        g_key_file_remove_key(state, source, "titles", NULL);
+    }
+    g_ptr_array_unref(remaining); g_ptr_array_unref(remaining_titles);
     g_strfreev(source_items); g_strfreev(destination_items);
+    g_strfreev(source_titles); g_strfreev(destination_titles);
     g_free(source); g_free(destination);
     return TRUE;
 }
