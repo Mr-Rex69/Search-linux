@@ -1593,6 +1593,7 @@ static void profile_rename_finish(GtkButton *button, gpointer user_data) {
     }
     g_object_unref(source_data);
     g_object_unref(target_data);
+    gboolean cache_moved = FALSE;
     if (g_file_test(old_cache, G_FILE_TEST_EXISTS)) {
         GFile *source_cache = g_file_new_for_path(old_cache);
         GFile *target_cache = g_file_new_for_path(new_cache);
@@ -1619,6 +1620,7 @@ static void profile_rename_finish(GtkButton *button, gpointer user_data) {
         }
         g_object_unref(source_cache);
         g_object_unref(target_cache);
+        cache_moved = TRUE;
     }
 
     if (!passwords_rename_profile(rename->old_name, new_name, &error)) {
@@ -1633,7 +1635,7 @@ static void profile_rename_finish(GtkButton *button, gpointer user_data) {
         }
         g_object_unref(rollback_data_source);
         g_object_unref(rollback_data_target);
-        if (g_file_test(new_cache, G_FILE_TEST_EXISTS)) {
+        if (cache_moved && g_file_test(new_cache, G_FILE_TEST_EXISTS)) {
             GFile *rollback_cache_source = g_file_new_for_path(new_cache);
             GFile *rollback_cache_target = g_file_new_for_path(old_cache);
             rollback_error = NULL;
