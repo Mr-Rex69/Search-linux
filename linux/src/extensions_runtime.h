@@ -9,6 +9,9 @@
 char *browser_extension_install_directory(const char *source_directory,
                                           const char *extensions_directory,
                                           GError **error);
+char *browser_extension_install_zip(const char *zip_path,
+                                    const char *extensions_directory,
+                                    GError **error);
 gboolean browser_extension_uninstall(const char *extensions_directory,
                                      const char *extension_id,
                                      GError **error);
