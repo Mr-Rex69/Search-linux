@@ -5393,6 +5393,51 @@ static void extension_install_response(GObject *source, GAsyncResult *result,
     }
 }
 
+
+static void extension_zip_install_response(GObject *source, GAsyncResult *result,
+                                           gpointer user_data) {
+    ExtensionManager *manager = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (file) {
+        char *path = g_file_get_path(file);
+        if (!path || !g_str_has_suffix(path, ".zip")) {
+            extension_show_error(GTK_WINDOW(manager->window),
+                "Only ZIP archives are accepted. CRX files require signature verification and are not accepted yet.");
+        } else {
+            char *id = browser_extension_install_zip(path,
+                manager->browser->extensions_path, &error);
+            if (id) {
+                g_key_file_set_boolean(manager->browser->state, "extensions", id, FALSE);
+                g_key_file_save_to_file(manager->browser->state,
+                                        manager->browser->state_path, NULL);
+                gtk_label_set_text(GTK_LABEL(manager->browser->status),
+                    "ZIP extension installed disabled. Review its requested permissions before enabling it.");
+                g_free(id);
+                extension_manager_refresh(manager);
+            }
+        }
+        g_free(path);
+        g_object_unref(file);
+    }
+    if (error) {
+        char *message = g_strdup_printf("Could not install ZIP extension: %s",
+                                         error->message);
+        extension_show_error(GTK_WINDOW(manager->window), message);
+        g_free(message);
+        g_clear_error(&error);
+    }
+}
+
+static void extension_install_zip_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionManager *manager = user_data;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Choose an extension ZIP archive");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(manager->window), NULL,
+                         extension_zip_install_response, manager);
+}
+
 static void extension_install_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
     ExtensionManager *manager = user_data;
@@ -5526,6 +5571,10 @@ static void show_extension_manager(GtkButton *button, Browser *browser) {
     gtk_box_append(GTK_BOX(root), install);
     g_signal_connect(install, "clicked",
                      G_CALLBACK(extension_install_clicked), manager);
+    GtkWidget *install_zip = gtk_button_new_with_label("Install extension ZIP…");
+    gtk_box_append(GTK_BOX(root), install_zip);
+    g_signal_connect(install_zip, "clicked",
+                     G_CALLBACK(extension_install_zip_clicked), manager);
     gtk_window_present(GTK_WINDOW(window));
 }
 
