@@ -57,6 +57,17 @@ static const SecretSchema profile_password_schema = {
     }
 };
 
+gboolean passwords_delete_profile(const char *profile_name, GError **error) {
+    if (!profile_name || !*profile_name ||
+        g_str_equal(profile_name, "default")) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "The default profile credentials cannot be deleted this way.");
+        return FALSE;
+    }
+    return secret_password_clear_sync(&profile_password_schema, NULL, error,
+                                      "profile", profile_name, NULL);
+}
+
 typedef struct {
     GtkWidget *status;
     GtkWidget *password;
