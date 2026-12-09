@@ -31,7 +31,6 @@ jobs:
           nm -D --defined-only build-linux/libsearch-linux-web-process-extension.so | grep -q 'webkit_web_process_extension_initialize'
       - name: Run tests
         run: meson test -C build-linux --print-errorlogs
-
       - name: Build Arch package
         run: |
           useradd --create-home builder
@@ -39,14 +38,7 @@ jobs:
           runuser -u builder -- bash -lc "cd '$GITHUB_WORKSPACE/linux' && makepkg --nodeps --noconfirm"
       - name: Verify packaged native extension
         run: |
-          bsdtar -tf linux/*.pkg.tar.zst | grep -Eq '^usr/lib/search-linux/web-process-extensions/libsearch-linux-web-process-extension.so
-        uses: actions/upload-artifact@v4
-        with:
-          name: search-linux-arch-package
-          path: linux/*.pkg.tar.zst
-          if-no-files-found: error
-          retention-days: 14
-
+          bsdtar -tf linux/*.pkg.tar.zst | grep -Fq 'usr/lib/search-linux/web-process-extensions/libsearch-linux-web-process-extension.so'
       - name: Upload Arch package
         uses: actions/upload-artifact@v4
         with:
