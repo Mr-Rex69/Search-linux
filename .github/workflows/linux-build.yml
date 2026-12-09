@@ -21,7 +21,7 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm base-devel git meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret libsoup3
+          pacman -S --needed --noconfirm base-devel git meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret libsoup3 json-glib
       - name: Configure
         run: meson setup build-linux linux
       - name: Compile
