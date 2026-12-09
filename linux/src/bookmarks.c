@@ -493,6 +493,7 @@ gboolean bookmark_folder_sort(GKeyFile *state, const char *folder, guint mode,
             (const gchar * const *)sorted_urls->pdata, sorted_urls->len);
         g_key_file_set_string_list(state, group, "titles",
             (const gchar * const *)sorted_titles->pdata, sorted_titles->len);
+        g_key_file_set_integer(state, group, "sort-mode", (gint)mode + 1);
         g_ptr_array_unref(sorted_urls);
         g_ptr_array_unref(sorted_titles);
     }
