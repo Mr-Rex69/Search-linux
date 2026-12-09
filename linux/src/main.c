@@ -2966,9 +2966,11 @@ static char *extension_runtime_bootstrap(const char *extension_id,
                                          const char *manifest_json) {
     char *id_literal = extension_json_string_literal(extension_id);
     char *manifest_literal = g_strdup(manifest_json ? manifest_json : "{}");
+    char *bridge_name = g_strdup_printf("searchExtensionBridge_%s", extension_id);
+    char *bridge_literal = extension_json_string_literal(bridge_name);
     char *script = g_strdup_printf(
-        "(()=>{const id=%s;const manifest=%s;"
-        "const bridge=()=>window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.searchExtensionBridge;"
+        "(()=>{const id=%s;const manifest=%s;const bridgeName=%s;"
+        "const bridge=()=>window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers[bridgeName];"
         "const changed=[];const messageListeners=[];"
         "const storageCall=(op,payload={})=>{const h=bridge();if(!h)return Promise.reject(new Error('Extension storage bridge unavailable'));"
         "return h.postMessage(Object.assign({op},payload)).then(r=>{if(!r||!r.ok)throw new Error(r&&r.error||'Extension storage failed');"
@@ -2980,9 +2982,11 @@ static char *extension_runtime_bootstrap(const char *extension_id,
         "const runtime={id,getManifest:()=>JSON.parse(JSON.stringify(manifest)),onMessage,sendMessage:message=>Promise.resolve().then(()=>{let response;for(const fn of messageListeners.slice()){let sent=false;const result=fn(message,{id},value=>{if(!sent){sent=true;response=value}});if(result&&typeof result.then==='function')return result; if(result!==undefined)response=result;}return response;})};"
         "const api={runtime,storage};if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
         "if(!globalThis.browser)Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
-        "})();", id_literal, manifest_literal);
+        "})();", id_literal, manifest_literal, bridge_literal);
     g_free(id_literal);
     g_free(manifest_literal);
+    g_free(bridge_literal);
+    g_free(bridge_name);
     return script;
 }
 
@@ -3215,17 +3219,21 @@ static void register_extension_bridge(Browser *browser,
     ExtensionBridgeContext *context = g_new0(ExtensionBridgeContext, 1);
     context->browser = browser;
     context->extension_id = g_strdup(extension_id);
-    gulong handler_id = g_signal_connect_data(manager,
-        "script-message-with-reply-received::searchExtensionBridge",
+    char *handler_name = g_strdup_printf("searchExtensionBridge_%s", extension_id);
+    char *signal_name = g_strdup_printf(
+        "script-message-with-reply-received::%s", handler_name);
+    gulong handler_id = g_signal_connect_data(manager, signal_name,
         G_CALLBACK(extension_storage_message), context,
         extension_bridge_context_closure_free, 0);
     if (webkit_user_content_manager_register_script_message_handler_with_reply(
-            manager, "searchExtensionBridge", extension_id)) {
+            manager, handler_name, extension_id)) {
         g_object_set_data(G_OBJECT(manager), world_key, GINT_TO_POINTER(1));
     } else {
         g_warning("Could not register extension bridge for %s", extension_id);
         g_signal_handler_disconnect(manager, handler_id);
     }
+    g_free(signal_name);
+    g_free(handler_name);
     g_free(world_key);
 }
 
