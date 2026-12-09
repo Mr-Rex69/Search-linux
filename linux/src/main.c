@@ -3174,8 +3174,9 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
             json_object_set_object_member(changes, key, change);
         }
         changed = members != NULL;
+        for (GList *item = members; item; item = item->next)
+            json_object_remove_member(store, (const char *)item->data);
         g_list_free(members);
-        json_object_remove_all_members(store);
     } else {
         ok = FALSE;
     }
@@ -3214,7 +3215,7 @@ static void register_extension_bridge(Browser *browser,
     ExtensionBridgeContext *context = g_new0(ExtensionBridgeContext, 1);
     context->browser = browser;
     context->extension_id = g_strdup(extension_id);
-    g_signal_connect_data(manager,
+    gulong handler_id = g_signal_connect_data(manager,
         "script-message-with-reply-received::searchExtensionBridge",
         G_CALLBACK(extension_storage_message), context,
         extension_bridge_context_closure_free, 0);
@@ -3223,8 +3224,7 @@ static void register_extension_bridge(Browser *browser,
         g_object_set_data(G_OBJECT(manager), world_key, GINT_TO_POINTER(1));
     } else {
         g_warning("Could not register extension bridge for %s", extension_id);
-        g_signal_handlers_disconnect_by_func(manager,
-            G_CALLBACK(extension_storage_message), context);
+        g_signal_handler_disconnect(manager, handler_id);
     }
     g_free(world_key);
 }
