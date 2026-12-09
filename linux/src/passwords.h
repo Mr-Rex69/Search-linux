@@ -3,6 +3,8 @@
 
 #include <webkit/webkit.h>
 
+char *passwords_generate(gsize length, GError **error);
+
 void passwords_show(GtkWindow *parent, const char *initial_uri, WebKitWebView *view);
 
 #endif
