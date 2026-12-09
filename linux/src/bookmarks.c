@@ -5,6 +5,7 @@ BookmarkFolder *bookmark_folder_new(const char *name) {
     BookmarkFolder *folder = g_new0(BookmarkFolder, 1);
     folder->name = g_strdup(name && *name ? name : "Bookmarks");
     folder->urls = g_ptr_array_new_with_free_func(g_free);
+    folder->titles = g_ptr_array_new_with_free_func(g_free);
     return folder;
 }
 
@@ -13,6 +14,7 @@ void bookmark_folder_free(gpointer data) {
     if (!folder) return;
     g_free(folder->name);
     g_ptr_array_unref(folder->urls);
+    g_ptr_array_unref(folder->titles);
     g_free(folder);
 }
 
@@ -74,7 +76,9 @@ char *bookmark_html_export(GPtrArray *folders) {
             const char *url = g_ptr_array_index(folder->urls, j);
             if (!bookmark_url_allowed(url)) continue;
             char *escaped_url = g_markup_escape_text(url, -1);
-            char *escaped_title = g_markup_escape_text(url, -1);
+            const char *title = j < folder->titles->len
+                ? g_ptr_array_index(folder->titles, j) : url;
+            char *escaped_title = g_markup_escape_text(title && *title ? title : url, -1);
             g_string_append_printf(html, "<DT><A HREF=\"%s\">%s</A>\n",
                                    escaped_url, escaped_title);
             g_free(escaped_url);
@@ -131,8 +135,13 @@ GPtrArray *bookmark_html_import(const char *html, GError **error) {
                     current = bookmark_folder_new("Bookmarks");
                     g_ptr_array_add(folders, current);
                 }
-                if (!folder_has_url(current, url))
+                if (!folder_has_url(current, url)) {
+                    char *title = raw_title ? html_unescape(raw_title) : g_strdup(url);
+                    g_strstrip(title);
+                    if (!*title) { g_free(title); title = g_strdup(url); }
                     g_ptr_array_add(current->urls, g_strdup(url));
+                    g_ptr_array_add(current->titles, title);
+                }
             }
             g_free(url);
             g_free(raw_url);
