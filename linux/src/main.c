@@ -308,6 +308,176 @@ static void saved_context_free(gpointer data) {
     g_free(context);
 }
 
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *row;
+    GtkWidget *list;
+    char *folder;
+    char *old_url;
+} BookmarkEntryContext;
+
+static char *bookmark_folder_from_group(Browser *browser, const char *group) {
+    gsize count = 0;
+    char **names = bookmark_folders_load(browser, &count);
+    char *found = NULL;
+    for (gsize i = 0; names && i < count; i++) {
+        char *candidate = bookmark_folder_group(names[i]);
+        if (g_strcmp0(candidate, group) == 0) found = g_strdup(names[i]);
+        g_free(candidate);
+        if (found) break;
+    }
+    g_strfreev(names);
+    return found;
+}
+
+static void bookmark_entry_edit_finish(GtkButton *button, gpointer user_data) {
+    BookmarkEntryContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        const char *raw = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+        GError *error = NULL;
+        if (bookmark_entry_update(context->browser->state, context->folder,
+                                  context->old_url, raw, &error)) {
+            char *clean = g_strdup(raw);
+            g_strstrip(clean);
+            GtkWidget *row_box = gtk_list_box_row_get_child(GTK_LIST_BOX_ROW(context->row));
+            GtkWidget *label = gtk_widget_get_first_child(row_box);
+            gtk_label_set_text(GTK_LABEL(label), clean);
+            g_object_set_data_full(G_OBJECT(context->row), "saved-uri",
+                                   g_strdup(clean), g_free);
+            save_session(context->browser);
+            gtk_label_set_text(GTK_LABEL(context->browser->status), "Bookmark updated");
+            g_free(clean);
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Could not update bookmark");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context->folder); g_free(context->old_url); g_free(context);
+}
+
+static void bookmark_entry_edit_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
+    SavedListContext *saved = list ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *old_url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
+    if (!saved || !old_url) return;
+    char *folder = bookmark_folder_from_group(saved->browser, saved->group);
+    if (!folder) return;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Edit bookmark URL");
+    gtk_window_set_default_size(GTK_WINDOW(window), 460, 140);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(saved->browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry), old_url);
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *save = gtk_button_new_with_label("Save");
+    gtk_box_append(GTK_BOX(actions), cancel); gtk_box_append(GTK_BOX(actions), save);
+    gtk_box_append(GTK_BOX(root), actions);
+    BookmarkEntryContext *context = g_new0(BookmarkEntryContext, 1);
+    context->browser = saved->browser; context->window = window; context->entry = entry;
+    context->row = row; context->list = list; context->folder = folder;
+    context->old_url = g_strdup(old_url);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(save), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(bookmark_entry_edit_finish), context);
+    g_signal_connect(save, "clicked", G_CALLBACK(bookmark_entry_edit_finish), context);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void bookmark_entry_move_finish(GtkButton *button, gpointer user_data) {
+    BookmarkEntryContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        GtkWidget *dropdown = g_object_get_data(G_OBJECT(context->window), "destination");
+        GObject *selected = gtk_drop_down_get_selected_item(GTK_DROP_DOWN(dropdown));
+        const char *destination = selected
+            ? gtk_string_object_get_string(GTK_STRING_OBJECT(selected)) : NULL;
+        GError *error = NULL;
+        if (destination && bookmark_entry_move(context->browser->state,
+                context->folder, destination, context->old_url, &error)) {
+            save_session(context->browser);
+            GtkWidget *parent = gtk_widget_get_parent(context->row);
+            if (parent && GTK_IS_LIST_BOX(parent))
+                gtk_list_box_remove(GTK_LIST_BOX(parent), context->row);
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                               "Bookmark moved to another folder");
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Choose a destination folder");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context->folder); g_free(context->old_url); g_free(context);
+}
+
+static void bookmark_entry_move_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
+    SavedListContext *saved = list ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
+    if (!saved || !url) return;
+    char *folder = bookmark_folder_from_group(saved->browser, saved->group);
+    if (!folder) return;
+    gsize count = 0;
+    char **names = bookmark_folders_load(saved->browser, &count);
+    GPtrArray *destinations = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; names && i < count; i++)
+        if (g_strcmp0(names[i], folder) != 0)
+            g_ptr_array_add(destinations, g_strdup(names[i]));
+    if (!destinations->len) {
+        gtk_label_set_text(GTK_LABEL(saved->browser->status),
+                           "Create another folder before moving this bookmark");
+        g_ptr_array_unref(destinations); g_strfreev(names); g_free(folder); return;
+    }
+    g_ptr_array_add(destinations, NULL);
+    GtkStringList *model = gtk_string_list_new((const char * const *)destinations->pdata);
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Move bookmark");
+    gtk_window_set_default_size(GTK_WINDOW(window), 360, 150);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(saved->browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *dropdown = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(dropdown), 0);
+    gtk_box_append(GTK_BOX(root), gtk_label_new("Move to folder:"));
+    gtk_box_append(GTK_BOX(root), dropdown);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *move = gtk_button_new_with_label("Move");
+    gtk_box_append(GTK_BOX(actions), cancel); gtk_box_append(GTK_BOX(actions), move);
+    gtk_box_append(GTK_BOX(root), actions);
+    g_object_set_data(G_OBJECT(window), "destination", dropdown);
+    BookmarkEntryContext *context = g_new0(BookmarkEntryContext, 1);
+    context->browser = saved->browser; context->window = window;
+    context->row = row; context->list = list; context->folder = folder;
+    context->old_url = g_strdup(url);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(move), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(bookmark_entry_move_finish), context);
+    g_signal_connect(move, "clicked", G_CALLBACK(bookmark_entry_move_finish), context);
+    gtk_window_present(GTK_WINDOW(window));
+    g_ptr_array_unref(destinations); g_strfreev(names);
+}
+
 static void show_saved_items(Browser *browser, const char *group,
                              const char *title) {
     GtkWidget *dialog = gtk_window_new();
@@ -371,6 +541,16 @@ static void show_saved_items(Browser *browser, const char *group,
         GtkWidget *remove = gtk_button_new_with_label("Remove");
         gtk_widget_set_valign(remove, GTK_ALIGN_CENTER);
         gtk_box_append(GTK_BOX(row_box), label);
+        if (g_str_has_prefix(group, "bookmark-folder-")) {
+            GtkWidget *edit = gtk_button_new_with_label("Edit");
+            GtkWidget *move = gtk_button_new_with_label("Move");
+            gtk_widget_set_valign(edit, GTK_ALIGN_CENTER);
+            gtk_widget_set_valign(move, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(row_box), edit);
+            gtk_box_append(GTK_BOX(row_box), move);
+            g_signal_connect(edit, "clicked", G_CALLBACK(bookmark_entry_edit_clicked), NULL);
+            g_signal_connect(move, "clicked", G_CALLBACK(bookmark_entry_move_clicked), NULL);
+        }
         gtk_box_append(GTK_BOX(row_box), remove);
         gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), row_box);
         g_object_set_data_full(G_OBJECT(row), "saved-uri",
