@@ -2944,6 +2944,40 @@ static char *extension_load_resource(const char *root, const char *relative) {
     return contents;
 }
 
+static char *extension_json_string_literal(const char *value) {
+    JsonBuilder *builder = json_builder_new();
+    json_builder_begin_array(builder);
+    json_builder_add_string_value(builder, value ? value : "");
+    json_builder_end_array(builder);
+    JsonGenerator *generator = json_generator_new();
+    JsonNode *node = json_builder_get_root(builder);
+    json_generator_set_root(generator, node);
+    char *array_json = json_generator_to_data(generator, NULL);
+    char *literal = array_json && array_json[0] == '['
+        ? g_strndup(array_json + 1, strlen(array_json) - 2) : g_strdup("\"\"");
+    g_free(array_json);
+    json_node_free(node);
+    g_object_unref(generator);
+    g_object_unref(builder);
+    return literal;
+}
+
+static char *extension_runtime_bootstrap(const char *extension_id,
+                                         const char *manifest_json) {
+    char *id_literal = extension_json_string_literal(extension_id);
+    char *manifest_literal = g_strdup(manifest_json ? manifest_json : "{}");
+    char *script = g_strdup_printf(
+        "(()=>{const id=%s;const manifest=%s;"
+        "const runtime=Object.freeze({id,getManifest:()=>JSON.parse(JSON.stringify(manifest))});"
+        "const api=Object.freeze({runtime});"
+        "Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
+        "Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
+        "})();", id_literal, manifest_literal);
+    g_free(id_literal);
+    g_free(manifest_literal);
+    return script;
+}
+
 static void apply_browser_extensions(Browser *browser,
                                      WebKitUserContentManager *manager,
                                      gboolean private_tab) {
@@ -3024,6 +3058,20 @@ static void apply_browser_extensions(Browser *browser,
                 g_strcmp0(run_at, "document_start") == 0
                 ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
                 : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
+
+            JsonGenerator *manifest_generator = json_generator_new();
+            json_generator_set_root(manifest_generator, root_node);
+            char *manifest_json = json_generator_to_data(manifest_generator, NULL);
+            char *bootstrap = extension_runtime_bootstrap(extension_id, manifest_json);
+            WebKitUserScript *runtime_script = webkit_user_script_new_for_world(
+                bootstrap, frames, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                extension_id, (const char * const *)matches,
+                (const char * const *)excludes);
+            webkit_user_content_manager_add_script(manager, runtime_script);
+            webkit_user_script_unref(runtime_script);
+            g_free(bootstrap);
+            g_free(manifest_json);
+            g_object_unref(manifest_generator);
 
             char **js_files = extension_json_string_array(entry, "js");
             for (guint j = 0; js_files && js_files[j]; j++) {
