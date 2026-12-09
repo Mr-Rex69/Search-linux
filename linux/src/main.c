@@ -1620,8 +1620,40 @@ static void profile_rename_finish(GtkButton *button, gpointer user_data) {
         g_object_unref(source_cache);
         g_object_unref(target_cache);
     }
+
+    if (!passwords_rename_profile(rename->old_name, new_name, &error)) {
+        GFile *rollback_data_source = g_file_new_for_path(new_data);
+        GFile *rollback_data_target = g_file_new_for_path(old_data);
+        GError *rollback_error = NULL;
+        if (!g_file_move(rollback_data_source, rollback_data_target,
+                         G_FILE_COPY_NONE, NULL, NULL, NULL, &rollback_error)) {
+            g_warning("Profile data rollback after credential migration failure: %s",
+                      rollback_error ? rollback_error->message : "unknown error");
+            g_clear_error(&rollback_error);
+        }
+        g_object_unref(rollback_data_source);
+        g_object_unref(rollback_data_target);
+        if (g_file_test(new_cache, G_FILE_TEST_EXISTS)) {
+            GFile *rollback_cache_source = g_file_new_for_path(new_cache);
+            GFile *rollback_cache_target = g_file_new_for_path(old_cache);
+            rollback_error = NULL;
+            if (!g_file_move(rollback_cache_source, rollback_cache_target,
+                             G_FILE_COPY_NONE, NULL, NULL, NULL, &rollback_error)) {
+                g_warning("Profile cache rollback after credential migration failure: %s",
+                          rollback_error ? rollback_error->message : "unknown error");
+                g_clear_error(&rollback_error);
+            }
+            g_object_unref(rollback_cache_source);
+            g_object_unref(rollback_cache_target);
+        }
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            error ? error->message : "Could not migrate saved profile credentials.");
+        g_clear_error(&error);
+        goto rename_cleanup;
+    }
+
     gtk_label_set_text(GTK_LABEL(rename->status),
-        "Profile renamed. Opening the renamed profile…");
+        "Profile renamed. Browsing data and saved credentials moved. Opening the renamed profile…");
     profile_launch(rename->manager, new_name);
 
 rename_cleanup:
