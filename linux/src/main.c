@@ -3137,11 +3137,21 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
     }
 
     if (g_str_equal(operation, "tabs-create")) {
-        const char *uri = json_object_has_member(request, "url")
-            ? json_object_get_string_member(request, "url") : "about:blank";
+        int previous_page = gtk_notebook_get_current_page(
+            GTK_NOTEBOOK(context->browser->tabs));
+        const char *uri = "about:blank";
+        JsonNode *url_node = json_object_get_member(request, "url");
+        if (url_node && JSON_NODE_HOLDS_VALUE(url_node) &&
+            json_node_get_value_type(url_node) == G_TYPE_STRING)
+            uri = json_node_get_string(url_node);
+        gboolean make_active = !json_object_has_member(request, "active") ||
+            json_object_get_boolean_member(request, "active");
         char *normalised = normalise_address(context->browser, uri);
         add_tab_full(context->browser, normalised, FALSE);
         g_free(normalised);
+        if (!make_active && previous_page >= 0)
+            gtk_notebook_set_current_page(GTK_NOTEBOOK(context->browser->tabs),
+                                          previous_page);
         WebKitWebView *created = current_view(context->browser);
         if (created) json_object_set_object_member(values, "tab",
             extension_tab_info(context->browser, created));
@@ -3201,14 +3211,15 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
         JsonArray *tabs = json_array_new();
         JsonObject *query = json_object_has_member(request, "queryInfo")
             ? json_object_get_object_member(request, "queryInfo") : NULL;
-        gboolean active_only = query && json_object_has_member(query, "active") &&
+        gboolean has_active_filter = query && json_object_has_member(query, "active");
+        gboolean active_filter = has_active_filter &&
             json_object_get_boolean_member(query, "active");
         for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
             WebKitWebView *view = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
                 GTK_NOTEBOOK(context->browser->tabs), i));
             if (!view || view_is_private(view)) continue;
             gboolean active = view == current_view(context->browser);
-            if (active_only && !active) continue;
+            if (has_active_filter && active != active_filter) continue;
             json_array_add_object_element(tabs,
                 extension_tab_info(context->browser, view));
         }
