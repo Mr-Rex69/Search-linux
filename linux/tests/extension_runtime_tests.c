@@ -7,6 +7,7 @@
 #include <glib/gstdio.h>
 #include <archive.h>
 #include <archive_entry.h>
+#include <string.h>
 
 static void test_install_and_uninstall(void) {
     GError *error = NULL;
