@@ -1478,15 +1478,17 @@ typedef struct {
 } ProfileDialog;
 
 static void profile_launch(ProfileDialog *context, const char *profile) {
-    char *executable = g_find_program_in_path(g_get_prgname());
+    char *executable = g_file_read_link("/proc/self/exe", NULL);
     if (!executable) {
         gtk_label_set_text(GTK_LABEL(context->status),
             "Could not locate the Search Linux executable in PATH.");
         return;
     }
     char *argv[] = { executable, NULL };
-    char **env = g_environ_setenv(g_get_environ(),
+    char **base_env = g_get_environ();
+    char **env = g_environ_setenv(base_env,
         "SEARCH_LINUX_PROFILE", profile, TRUE);
+    g_strfreev(base_env);
     GError *error = NULL;
     if (!g_spawn_async(NULL, argv, env, G_SPAWN_SEARCH_PATH,
                        NULL, NULL, NULL, &error)) {
