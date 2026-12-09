@@ -99,6 +99,19 @@ static void test_run_at_metadata(void) {
                     ==, USERSCRIPT_RUN_AT_DOCUMENT_END);
 }
 
+static void test_repeated_metadata_values(void) {
+    char **grants = userscript_metadata_values(
+        "// @grant GM_getValue\\n// @grant GM_setValue\\n// @grant none\\n", "grant");
+    g_assert_nonnull(grants);
+    g_assert_cmpstr(grants[0], ==, "GM_getValue");
+    g_assert_cmpstr(grants[1], ==, "GM_setValue");
+    g_assert_cmpstr(grants[2], ==, "none");
+    g_assert_null(grants[3]);
+    g_strfreev(grants);
+    g_assert_null(userscript_metadata_values("// @name Example\\n", "grant"));
+    g_assert_null(userscript_metadata_values(NULL, "grant"));
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/userscripts/http-https-expansion", test_http_https);
@@ -109,6 +122,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/userscripts/mixed-valid-invalid", test_mixed_valid_invalid);
     g_test_add_func("/userscripts/run-at-metadata", test_run_at_metadata);
     g_test_add_func("/userscripts/metadata-values", test_metadata_values);
+    g_test_add_func("/userscripts/repeated-metadata-values", test_repeated_metadata_values);
     g_test_add_func("/userscripts/exclude-patterns", test_exclude_patterns);
     return g_test_run();
 }
