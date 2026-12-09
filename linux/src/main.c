@@ -1668,6 +1668,129 @@ static void profile_rename_clicked(GtkButton *button, gpointer user_data) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
+
+typedef struct {
+    ProfileDialog *manager;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *status;
+    char *profile_name;
+} ProfileDeleteDialog;
+
+static gboolean profile_move_to_trash(const char *path, GError **error) {
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) return TRUE;
+    GFile *file = g_file_new_for_path(path);
+    gboolean ok = g_file_trash(file, NULL, error);
+    g_object_unref(file);
+    return ok;
+}
+
+static void profile_delete_confirm(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ProfileDeleteDialog *context = user_data;
+    const char *typed = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+    if (g_strcmp0(typed, context->profile_name) != 0) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "The name does not match. Nothing has been deleted.");
+        return;
+    }
+    if (g_str_equal(context->profile_name, "default") ||
+        g_str_equal(context->profile_name,
+                    context->manager->browser->profile_name)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "The default and currently active profiles are protected.");
+        return;
+    }
+    char *data_path = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", context->profile_name, NULL);
+    char *cache_path = g_build_filename(g_get_user_cache_dir(),
+        "search-linux", "profiles", context->profile_name, NULL);
+    if (!g_file_test(data_path, G_FILE_TEST_IS_DIR)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Profile data directory was not found; nothing was removed.");
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    GError *error = NULL;
+    if (!profile_move_to_trash(data_path, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message : "Could not move profile data to Trash.");
+        g_clear_error(&error);
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    if (!profile_move_to_trash(cache_path, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message :
+            "Profile data was moved to Trash, but its cache could not be moved.");
+        g_clear_error(&error);
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    if (!passwords_delete_profile(context->profile_name, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message :
+            "Profile data was moved to Trash, but keyring cleanup failed.");
+        g_clear_error(&error);
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    gtk_label_set_text(GTK_LABEL(context->status),
+        "Profile data and cache moved to desktop Trash; profile credentials cleared.");
+    g_free(data_path);
+    g_free(cache_path);
+    gtk_widget_set_sensitive(context->entry, FALSE);
+}
+
+static void profile_delete_clicked(GtkButton *button, gpointer user_data) {
+    ProfileDialog *manager = user_data;
+    const char *profile = g_object_get_data(G_OBJECT(button), "profile-name");
+    if (!profile || g_str_equal(profile, "default") ||
+        g_str_equal(profile, manager->browser->profile_name))
+        return;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Delete browser profile");
+    gtk_window_set_default_size(GTK_WINDOW(window), 390, 210);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(manager->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    char *warning = g_strdup_printf(
+        "Move profile ‘%s’ and its cache to desktop Trash? Type the exact profile name to confirm. Close all windows using it first.",
+        profile);
+    GtkWidget *label = gtk_label_new(warning);
+    g_free(warning);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(root), label);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Type profile name");
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *status = gtk_label_new(
+        "The profile's saved keyring credentials will also be cleared.");
+    gtk_label_set_wrap(GTK_LABEL(status), TRUE);
+    gtk_box_append(GTK_BOX(root), status);
+    GtkWidget *remove = gtk_button_new_with_label("Move to Trash");
+    gtk_widget_set_halign(remove, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(root), remove);
+    ProfileDeleteDialog *context = g_new0(ProfileDeleteDialog, 1);
+    context->manager = manager;
+    context->window = window;
+    context->entry = entry;
+    context->status = status;
+    context->profile_name = g_strdup(profile);
+    g_signal_connect(remove, "clicked",
+        G_CALLBACK(profile_delete_confirm), context);
+    g_object_set_data_full(G_OBJECT(window), "delete-context", context,
+        (GDestroyNotify)g_free);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
 static void show_profile_manager(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
@@ -1751,6 +1874,12 @@ static void show_profile_manager(GtkButton *button, Browser *browser) {
             g_signal_connect(rename, "clicked",
                 G_CALLBACK(profile_rename_clicked), context);
             gtk_box_append(GTK_BOX(row), rename);
+            GtkWidget *remove = gtk_button_new_with_label("Delete");
+            g_object_set_data_full(G_OBJECT(remove), "profile-name",
+                                   g_strdup(entry), g_free);
+            g_signal_connect(remove, "clicked",
+                G_CALLBACK(profile_delete_clicked), context);
+            gtk_box_append(GTK_BOX(row), remove);
         }
         gtk_box_append(GTK_BOX(row), open);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
