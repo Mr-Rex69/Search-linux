@@ -185,6 +185,42 @@ static void test_bookmark_title_storage(void) {
     g_clear_error(&error);
     g_free(hash); g_free(group); g_key_file_unref(state);
 }
+
+static void test_bookmark_folder_sort_keeps_titles_paired(void) {
+    GKeyFile *state = g_key_file_new();
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, "Reading", -1);
+    char *group = g_strdup_printf("bookmark-folder-%s", hash);
+    const char *urls[] = {"https://z.example", "https://a.example", "https://m.example", NULL};
+    const char *titles[] = {"Beta", "Zulu", "Alpha", NULL};
+    g_key_file_set_string_list(state, group, "items", urls, 3);
+    g_key_file_set_string_list(state, group, "titles", titles, 3);
+    GError *error = NULL;
+    g_assert_true(bookmark_folder_sort(state, "Reading", 0, &error));
+    g_assert_no_error(error);
+    gsize count = 0;
+    char **saved_urls = g_key_file_get_string_list(state, group, "items", &count, NULL);
+    g_assert_cmpuint(count, ==, 3);
+    g_assert_cmpstr(saved_urls[0], ==, "https://m.example");
+    g_assert_cmpstr(saved_urls[1], ==, "https://z.example");
+    g_assert_cmpstr(saved_urls[2], ==, "https://a.example");
+    char **saved_titles = g_key_file_get_string_list(state, group, "titles", &count, NULL);
+    g_assert_cmpstr(saved_titles[0], ==, "Alpha");
+    g_assert_cmpstr(saved_titles[1], ==, "Beta");
+    g_assert_cmpstr(saved_titles[2], ==, "Zulu");
+    g_strfreev(saved_urls);
+    g_strfreev(saved_titles);
+    g_assert_true(bookmark_folder_sort(state, "Reading", 3, &error));
+    g_assert_no_error(error);
+    saved_urls = g_key_file_get_string_list(state, group, "items", &count, NULL);
+    g_assert_cmpstr(saved_urls[0], ==, "https://z.example");
+    g_assert_cmpstr(saved_urls[2], ==, "https://a.example");
+    g_strfreev(saved_urls);
+    g_assert_false(bookmark_folder_sort(state, "Reading", 9, &error));
+    g_assert_error(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT);
+    g_clear_error(&error);
+    g_free(hash); g_free(group); g_key_file_unref(state);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/bookmarks/export-import-folders", test_export_import_folders);
@@ -195,5 +231,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/bookmarks/entry-update", test_bookmark_entry_update);
     g_test_add_func("/bookmarks/entry-move", test_bookmark_entry_move);
     g_test_add_func("/bookmarks/title-storage", test_bookmark_title_storage);
+    g_test_add_func("/bookmarks/folder-sort-paired", test_bookmark_folder_sort_keeps_titles_paired);
     return g_test_run();
 }
