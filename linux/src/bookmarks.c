@@ -16,6 +16,22 @@ void bookmark_folder_free(gpointer data) {
     g_free(folder);
 }
 
+static char *html_unescape(const char *text) {
+    const struct { const char *entity; const char *value; } entities[] = {
+        {"&quot;", "\""}, {"&#39;", "'"}, {"&apos;", "'"},
+        {"&lt;", "<"}, {"&gt;", ">"}, {"&amp;", "&"}, {NULL, NULL}
+    };
+    char *decoded = g_strdup(text ? text : "");
+    for (guint i = 0; entities[i].entity; i++) {
+        char **parts = g_strsplit(decoded, entities[i].entity, -1);
+        char *joined = g_strjoinv(entities[i].value, parts);
+        g_strfreev(parts);
+        g_free(decoded);
+        decoded = joined;
+    }
+    return decoded;
+}
+
 static gboolean bookmark_url_allowed(const char *url) {
     char *scheme = g_uri_parse_scheme(url);
     gboolean allowed = scheme &&
@@ -78,7 +94,7 @@ GPtrArray *bookmark_html_import(const char *html, GError **error) {
     while (g_match_info_matches(match)) {
         char *heading = g_match_info_fetch(match, 1);
         if (heading && *heading) {
-            char *decoded = g_markup_unescape_text(heading, -1);
+            char *decoded = html_unescape(heading);
             char *name = g_strstrip(decoded);
             if (*name) {
                 current = NULL;
@@ -98,7 +114,7 @@ GPtrArray *bookmark_html_import(const char *html, GError **error) {
         } else {
             char *raw_url = g_match_info_fetch(match, 2);
             char *raw_title = g_match_info_fetch(match, 3);
-            char *url = raw_url ? g_markup_unescape_text(raw_url, -1) : NULL;
+            char *url = raw_url ? html_unescape(raw_url) : NULL;
             if (url && bookmark_url_allowed(url)) {
                 if (!current) {
                     current = bookmark_folder_new("Bookmarks");
