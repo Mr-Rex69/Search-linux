@@ -24,3 +24,8 @@ gboolean bookmark_entry_update(GKeyFile *state, const char *folder,
 gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
                              const char *destination_folder, const char *url,
                              GError **error);
+
+/* Store a display title alongside an existing bookmark URL. */
+gboolean bookmark_entry_set_title(GKeyFile *state, const char *folder,
+                                  const char *url, const char *title,
+                                  GError **error);
