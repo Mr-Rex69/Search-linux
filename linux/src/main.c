@@ -362,7 +362,8 @@ static void bookmark_entry_edit_finish(GtkButton *button, gpointer user_data) {
 
 static void bookmark_entry_edit_clicked(GtkButton *button, gpointer user_data) {
     (void)user_data;
-    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row_box = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row = row_box ? gtk_widget_get_parent(row_box) : NULL;
     GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
     SavedListContext *saved = list ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
     const char *old_url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
@@ -426,7 +427,8 @@ static void bookmark_entry_move_finish(GtkButton *button, gpointer user_data) {
 
 static void bookmark_entry_move_clicked(GtkButton *button, gpointer user_data) {
     (void)user_data;
-    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row_box = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row = row_box ? gtk_widget_get_parent(row_box) : NULL;
     GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
     SavedListContext *saved = list ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
     const char *url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
