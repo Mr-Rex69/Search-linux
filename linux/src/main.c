@@ -2980,7 +2980,8 @@ static char *extension_runtime_bootstrap(const char *extension_id,
         "const storage=Object.freeze({local,onChanged:Object.freeze({addListener:fn=>{if(typeof fn==='function')changed.push(fn)},removeListener:fn=>{const i=changed.indexOf(fn);if(i>=0)changed.splice(i,1)}})});"
         "const onMessage={addListener:fn=>{if(typeof fn==='function')messageListeners.push(fn)},removeListener:fn=>{const i=messageListeners.indexOf(fn);if(i>=0)messageListeners.splice(i,1)}};"
         "const runtime={id,getManifest:()=>JSON.parse(JSON.stringify(manifest)),onMessage,sendMessage:message=>Promise.resolve().then(()=>{let response;for(const fn of messageListeners.slice()){let sent=false;const result=fn(message,{id},value=>{if(!sent){sent=true;response=value}});if(result&&typeof result.then==='function')return result; if(result!==undefined)response=result;}return response;})};"
-        "const api={runtime,storage};if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
+        "const api={runtime};if(Array.isArray(manifest.permissions)&&manifest.permissions.includes('storage'))api.storage=storage;"
+        "if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
         "if(!globalThis.browser)Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
         "})();", id_literal, manifest_literal, bridge_literal);
     g_free(id_literal);
@@ -3268,7 +3269,24 @@ static void apply_browser_extensions(Browser *browser,
             continue;
         }
         JsonObject *root = json_node_get_object(root_node);
-        register_extension_bridge(browser, manager, extension_id);
+        gboolean storage_permission = FALSE;
+        if (json_object_has_member(root, "permissions")) {
+            JsonNode *permissions_node = json_object_get_member(root, "permissions");
+            if (JSON_NODE_HOLDS_ARRAY(permissions_node)) {
+                JsonArray *permissions = json_node_get_array(permissions_node);
+                for (guint p = 0; p < json_array_get_length(permissions); p++) {
+                    JsonNode *permission = json_array_get_element(permissions, p);
+                    if (JSON_NODE_HOLDS_VALUE(permission) &&
+                        json_node_get_value_type(permission) == G_TYPE_STRING &&
+                        g_strcmp0(json_node_get_string(permission), "storage") == 0) {
+                        storage_permission = TRUE;
+                        break;
+                    }
+                }
+            }
+        }
+        if (storage_permission)
+            register_extension_bridge(browser, manager, extension_id);
         if (!json_object_has_member(root, "content_scripts")) {
             g_object_unref(parser);
             continue;
