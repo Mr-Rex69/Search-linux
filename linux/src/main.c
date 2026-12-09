@@ -3322,7 +3322,7 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), enabled);
         GtkWidget *remove = gtk_button_new_with_label("Remove");
         char *timing_label = NULL;
-        if (g_file_get_contents(script_path, &script_source, NULL, NULL)) {
+        if (script_source) {
             timing_label = g_strdup(userscript_run_at(script_source) ==
                 USERSCRIPT_RUN_AT_DOCUMENT_START ? "Document start" : "Document end");
         } else {
