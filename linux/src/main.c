@@ -3,6 +3,7 @@
 #include <string.h>
 #include <webkit/webkit.h>
 #include <libsoup/soup.h>
+#include <json-glib/json-glib.h>
 #include "passwords.h"
 #include "filters.h"
 #include "userscripts.h"
@@ -2897,6 +2898,149 @@ static gboolean handle_pdf_response(WebKitWebView *view,
     return TRUE;
 }
 
+
+static char **extension_json_string_array(JsonObject *object, const char *key) {
+    if (!json_object_has_member(object, key)) return NULL;
+    JsonNode *node = json_object_get_member(object, key);
+    if (!JSON_NODE_HOLDS_ARRAY(node)) return NULL;
+    JsonArray *array = json_node_get_array(node);
+    guint count = json_array_get_length(array);
+    char **values = g_new0(char *, count + 1);
+    for (guint i = 0; i < count; i++) {
+        const char *value = json_array_get_string_element(array, i);
+        if (!value) {
+            g_strfreev(values);
+            return NULL;
+        }
+        values[i] = g_strdup(value);
+    }
+    return values;
+}
+
+static char *extension_load_resource(const char *root, const char *relative) {
+    if (!relative || !*relative || g_path_is_absolute(relative)) return NULL;
+    char **parts = g_strsplit(relative, "/", -1);
+    gboolean safe = TRUE;
+    for (guint i = 0; parts[i]; i++)
+        if (!*parts[i] || g_str_equal(parts[i], ".") ||
+            g_str_equal(parts[i], "..") || strchr(parts[i], '\\'))
+            safe = FALSE;
+    g_strfreev(parts);
+    if (!safe) return NULL;
+
+    char *path = g_build_filename(root, relative, NULL);
+    GFile *file = g_file_new_for_path(path);
+    gboolean regular = g_file_query_file_type(
+        file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) == G_FILE_TYPE_REGULAR;
+    g_object_unref(file);
+    char *contents = NULL;
+    gsize length = 0;
+    if (!regular || !g_file_get_contents(path, &contents, &length, NULL) ||
+        length > 2 * 1024 * 1024 || !g_utf8_validate(contents, (gssize)length, NULL)) {
+        g_free(contents);
+        contents = NULL;
+    }
+    g_free(path);
+    return contents;
+}
+
+static void apply_browser_extensions(Browser *browser,
+                                     WebKitUserContentManager *manager,
+                                     gboolean private_tab) {
+    if (private_tab || !browser->extensions_path) return;
+    GDir *directory = g_dir_open(browser->extensions_path, 0, NULL);
+    if (!directory) return;
+    const char *extension_id;
+    while ((extension_id = g_dir_read_name(directory))) {
+        if (strlen(extension_id) != 32) continue;
+        gboolean enabled = g_key_file_has_key(browser->state, "extensions",
+            extension_id, NULL) &&
+            g_key_file_get_boolean(browser->state, "extensions", extension_id, NULL);
+        if (!enabled) continue;
+
+        char *manifest_path = g_build_filename(browser->extensions_path,
+            extension_id, "manifest.json", NULL);
+        JsonParser *parser = json_parser_new();
+        GError *error = NULL;
+        gboolean loaded = json_parser_load_from_file(parser, manifest_path, &error);
+        g_clear_error(&error);
+        g_free(manifest_path);
+        if (!loaded) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonNode *root_node = json_parser_get_root(parser);
+        if (!JSON_NODE_HOLDS_OBJECT(root_node)) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonObject *root = json_node_get_object(root_node);
+        if (!json_object_has_member(root, "content_scripts")) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonNode *scripts_node = json_object_get_member(root, "content_scripts");
+        if (!JSON_NODE_HOLDS_ARRAY(scripts_node)) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonArray *scripts = json_node_get_array(scripts_node);
+        char *extension_root = g_build_filename(browser->extensions_path,
+            extension_id, NULL);
+        for (guint i = 0; i < json_array_get_length(scripts); i++) {
+            JsonNode *entry_node = json_array_get_element(scripts, i);
+            if (!JSON_NODE_HOLDS_OBJECT(entry_node)) continue;
+            JsonObject *entry = json_node_get_object(entry_node);
+            char **matches = extension_json_string_array(entry, "matches");
+            char **excludes = extension_json_string_array(entry, "exclude_matches");
+            if (!matches) {
+                g_strfreev(excludes);
+                continue;
+            }
+            const char *run_at = json_object_has_member(entry, "run_at")
+                ? json_object_get_string_member(entry, "run_at") : "document_idle";
+            WebKitUserScriptInjectionTime timing =
+                g_strcmp0(run_at, "document_start") == 0
+                ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
+                : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
+
+            char **js_files = extension_json_string_array(entry, "js");
+            for (guint j = 0; js_files && js_files[j]; j++) {
+                char *source = extension_load_resource(extension_root, js_files[j]);
+                if (source) {
+                    WebKitUserScript *script = webkit_user_script_new_for_world(
+                        source, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, timing,
+                        "SearchLinuxExtension", (const char * const *)matches,
+                        (const char * const *)excludes);
+                    webkit_user_content_manager_add_script(manager, script);
+                    webkit_user_script_unref(script);
+                    g_free(source);
+                }
+            }
+            char **css_files = extension_json_string_array(entry, "css");
+            for (guint j = 0; css_files && css_files[j]; j++) {
+                char *source = extension_load_resource(extension_root, css_files[j]);
+                if (source) {
+                    WebKitUserStyleSheet *style = webkit_user_style_sheet_new_for_world(
+                        source, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                        WEBKIT_USER_STYLE_LEVEL_AUTHOR, "SearchLinuxExtension",
+                        (const char * const *)matches, (const char * const *)excludes);
+                    webkit_user_content_manager_add_style_sheet(manager, style);
+                    webkit_user_style_sheet_unref(style);
+                    g_free(source);
+                }
+            }
+            g_strfreev(matches);
+            g_strfreev(excludes);
+            g_strfreev(js_files);
+            g_strfreev(css_files);
+        }
+        g_free(extension_root);
+        g_object_unref(parser);
+    }
+    g_dir_close(directory);
+}
+
 static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab) {
     WebKitWebView *view = WEBKIT_WEB_VIEW(private_tab
         ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
@@ -2913,6 +3057,7 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
         webkit_user_content_manager_add_filter(manager, browser->content_filter);
     apply_custom_filters(browser, manager);
     apply_user_scripts(browser, manager, private_tab);
+    apply_browser_extensions(browser, manager, private_tab);
     g_object_unref(manager);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
@@ -4359,7 +4504,7 @@ static void extension_install_response(GObject *source, GAsyncResult *result,
         char *id = path ? browser_extension_install_directory(
             path, manager->browser->extensions_path, &error) : NULL;
         if (id) {
-            g_key_file_set_boolean(manager->browser->state, "extensions", id, TRUE);
+            g_key_file_set_boolean(manager->browser->state, "extensions", id, FALSE);
             g_key_file_save_to_file(manager->browser->state,
                                     manager->browser->state_path, NULL);
             gtk_label_set_text(GTK_LABEL(manager->browser->status),
@@ -4427,7 +4572,7 @@ static void extension_manager_refresh(ExtensionManager *manager) {
         g_signal_connect(enabled, "toggled",
                          G_CALLBACK(extension_enabled_toggled), row);
 
-        GtkWidget *details = gtk_label_new(manifest->version);
+        char *permission_text = g_strjoinv(", ", manifest->permissions);\n        GtkWidget *details = gtk_label_new(permission_text ? permission_text : manifest->version);\n        g_free(permission_text);
         gtk_widget_add_css_class(details, "dim-label");
         GtkWidget *remove = gtk_button_new_with_label("Remove");
         ExtensionRow *remove_row = g_new0(ExtensionRow, 1);
