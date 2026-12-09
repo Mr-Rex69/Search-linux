@@ -1541,6 +1541,133 @@ static void profile_create_clicked(GtkButton *button, gpointer user_data) {
     g_free(name);
 }
 
+
+typedef struct {
+    ProfileDialog *manager;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *status;
+    char *old_name;
+} ProfileRenameDialog;
+
+static void profile_rename_finish(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ProfileRenameDialog *rename = user_data;
+    char *new_name = g_ascii_strdown(
+        gtk_editable_get_text(GTK_EDITABLE(rename->entry)), -1);
+    if (!profile_name_is_valid(new_name) || g_str_equal(new_name, "default")) {
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            "Use 1–32 letters, digits or hyphens; begin with a letter.");
+        g_free(new_name);
+        return;
+    }
+    if (g_str_equal(new_name, rename->old_name)) {
+        gtk_label_set_text(GTK_LABEL(rename->status), "Choose a different name.");
+        g_free(new_name);
+        return;
+    }
+    char *data_root = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", NULL);
+    char *cache_root = g_build_filename(g_get_user_cache_dir(),
+        "search-linux", "profiles", NULL);
+    char *old_data = g_build_filename(data_root, rename->old_name, NULL);
+    char *new_data = g_build_filename(data_root, new_name, NULL);
+    char *old_cache = g_build_filename(cache_root, rename->old_name, NULL);
+    char *new_cache = g_build_filename(cache_root, new_name, NULL);
+    if (g_file_test(new_data, G_FILE_TEST_EXISTS)) {
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            "A profile with that name already exists.");
+        goto rename_cleanup;
+    }
+    GFile *source_data = g_file_new_for_path(old_data);
+    GFile *target_data = g_file_new_for_path(new_data);
+    GError *error = NULL;
+    if (!g_file_move(source_data, target_data, G_FILE_COPY_NONE,
+                     NULL, NULL, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            error ? error->message : "Could not rename the profile data.");
+        g_clear_error(&error);
+        g_object_unref(source_data);
+        g_object_unref(target_data);
+        goto rename_cleanup;
+    }
+    g_object_unref(source_data);
+    g_object_unref(target_data);
+    if (g_file_test(old_cache, G_FILE_TEST_EXISTS)) {
+        GFile *source_cache = g_file_new_for_path(old_cache);
+        GFile *target_cache = g_file_new_for_path(new_cache);
+        if (!g_file_move(source_cache, target_cache, G_FILE_COPY_NONE,
+                         NULL, NULL, NULL, &error)) {
+            GFile *rollback_source = g_file_new_for_path(new_data);
+            GFile *rollback_target = g_file_new_for_path(old_data);
+            GError *rollback_error = NULL;
+            g_file_move(rollback_source, rollback_target, G_FILE_COPY_NONE,
+                        NULL, NULL, NULL, &rollback_error);
+            gtk_label_set_text(GTK_LABEL(rename->status),
+                error ? error->message : "Could not rename the profile cache.");
+            if (rollback_error) {
+                g_warning("Profile rename rollback failed: %s",
+                          rollback_error->message);
+                g_clear_error(&rollback_error);
+            }
+            g_clear_error(&error);
+            g_object_unref(rollback_source);
+            g_object_unref(rollback_target);
+            g_object_unref(source_cache);
+            g_object_unref(target_cache);
+            goto rename_cleanup;
+        }
+        g_object_unref(source_cache);
+        g_object_unref(target_cache);
+    }
+    gtk_label_set_text(GTK_LABEL(rename->status),
+        "Profile renamed. Opening the renamed profile…");
+    profile_launch(rename->manager, new_name);
+
+rename_cleanup:
+    g_free(data_root); g_free(cache_root);
+    g_free(old_data); g_free(new_data);
+    g_free(old_cache); g_free(new_cache);
+    g_free(new_name);
+}
+
+static void profile_rename_clicked(GtkButton *button, gpointer user_data) {
+    ProfileDialog *manager = user_data;
+    const char *old_name = g_object_get_data(G_OBJECT(button), "profile-name");
+    if (!old_name || g_str_equal(old_name, manager->browser->profile_name))
+        return;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Rename browser profile");
+    gtk_window_set_default_size(GTK_WINDOW(window), 360, 150);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(manager->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry), old_name);
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *status = gtk_label_new(
+        "Close this profile in other windows before renaming it.");
+    gtk_label_set_wrap(GTK_LABEL(status), TRUE);
+    gtk_box_append(GTK_BOX(root), status);
+    GtkWidget *rename_button = gtk_button_new_with_label("Rename");
+    gtk_widget_set_halign(rename_button, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(root), rename_button);
+    ProfileRenameDialog *context = g_new0(ProfileRenameDialog, 1);
+    context->manager = manager;
+    context->window = window;
+    context->entry = entry;
+    context->status = status;
+    context->old_name = g_strdup(old_name);
+    g_signal_connect(rename_button, "clicked",
+                     G_CALLBACK(profile_rename_finish), context);
+    g_object_set_data_full(G_OBJECT(window), "rename-context", context,
+        (GDestroyNotify)g_free);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
 static void show_profile_manager(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
@@ -1617,6 +1744,14 @@ static void show_profile_manager(GtkButton *button, Browser *browser) {
         g_signal_connect(open, "clicked",
                          G_CALLBACK(profile_launch_clicked), context);
         gtk_box_append(GTK_BOX(row), label);
+        if (!active) {
+            GtkWidget *rename = gtk_button_new_with_label("Rename");
+            g_object_set_data_full(G_OBJECT(rename), "profile-name",
+                                   g_strdup(entry), g_free);
+            g_signal_connect(rename, "clicked",
+                G_CALLBACK(profile_rename_clicked), context);
+            gtk_box_append(GTK_BOX(row), rename);
+        }
         gtk_box_append(GTK_BOX(row), open);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
     }
