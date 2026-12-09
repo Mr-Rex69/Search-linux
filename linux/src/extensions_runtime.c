@@ -72,6 +72,26 @@ static gboolean copy_tree_safe(GFile *source, GFile *destination,
     return g_file_copy(source, destination, G_FILE_COPY_NONE, NULL, NULL, NULL, error);
 }
 
+static gboolean remove_tree(GFile *file) {
+    GFileType type = g_file_query_file_type(file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL);
+    if (type == G_FILE_TYPE_DIRECTORY) {
+        GFileEnumerator *enumerator = g_file_enumerate_children(
+            file, G_FILE_ATTRIBUTE_STANDARD_NAME,
+            G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+        if (enumerator) {
+            GFileInfo *info = NULL;
+            while ((info = g_file_enumerator_next_file(enumerator, NULL, NULL))) {
+                GFile *child = g_file_get_child(file, g_file_info_get_name(info));
+                remove_tree(child);
+                g_object_unref(child);
+                g_object_unref(info);
+            }
+            g_object_unref(enumerator);
+        }
+    }
+    return g_file_delete(file, NULL, NULL);
+}
+
 char *browser_extension_install_directory(const char *source_directory,
                                           const char *extensions_directory,
                                           GError **error) {
@@ -87,6 +107,14 @@ char *browser_extension_install_directory(const char *source_directory,
     }
 
     GFile *manifest_file = g_file_get_child(source, "manifest.json");
+    if (g_file_query_file_type(manifest_file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) !=
+        G_FILE_TYPE_REGULAR) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "manifest.json must be a regular file, not a symlink.");
+        g_object_unref(manifest_file);
+        g_object_unref(source);
+        return NULL;
+    }
     char *manifest_data = NULL;
     gsize manifest_length = 0;
     if (!g_file_load_contents(manifest_file, NULL, &manifest_data,
@@ -133,7 +161,7 @@ char *browser_extension_install_directory(const char *source_directory,
     }
     if (ok) ok = g_file_move(stage, target, G_FILE_COPY_NONE, NULL, NULL, NULL, error);
     if (!ok && g_file_query_exists(stage, NULL))
-        g_file_delete(stage, NULL, NULL);
+        remove_tree(stage);
 
     g_object_unref(stage);
     g_object_unref(target);
