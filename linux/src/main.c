@@ -3044,12 +3044,6 @@ static gboolean extension_storage_save(Browser *browser, const char *extension_i
     return ok;
 }
 
-static JsonNode *extension_json_string_node(const char *value) {
-    JsonNode *node = json_node_new(JSON_NODE_VALUE);
-    json_node_set_string(node, value);
-    return node;
-}
-
 static void extension_storage_reply(JSCValue *message, WebKitScriptMessageReply *reply,
                                     const char *json) {
     JSCContext *context = jsc_value_get_context(message);
@@ -3090,7 +3084,13 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
     if (g_str_equal(operation, "get")) {
         JsonNode *keys = json_object_get_member(request, "keys");
         if (!keys || JSON_NODE_HOLDS_NULL(keys)) {
-            /* Return the complete extension-local store. */
+            GList *members = json_object_get_members(store);
+            for (GList *item = members; item; item = item->next) {
+                const char *key = item->data;
+                json_object_set_member(values, key,
+                    json_node_copy(json_object_get_member(store, key)));
+            }
+            g_list_free(members);
         } else if (JSON_NODE_HOLDS_VALUE(keys) &&
                    json_node_get_value_type(keys) == G_TYPE_STRING) {
             const char *key = json_node_get_string(keys);
