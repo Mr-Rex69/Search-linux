@@ -45,6 +45,7 @@ static gboolean valid_match_pattern(const char *pattern) {
     const char *authority = NULL;
     if (g_str_has_prefix(pattern, "https://")) authority = pattern + 8;
     else if (g_str_has_prefix(pattern, "http://")) authority = pattern + 7;
+    else if (g_str_has_prefix(pattern, "*://")) authority = pattern + 4;
     else return FALSE;
 
     const char *slash = strchr(authority, '/');
@@ -223,6 +224,15 @@ BrowserExtensionManifest *browser_extension_manifest_parse(const char *data,
     if (!manifest->permissions) goto fail;
     manifest->host_permissions = read_string_array(object, "host_permissions", TRUE, error);
     if (!manifest->host_permissions) goto fail;
+    for (guint i = 0; manifest->host_permissions[i]; i++) {
+        if (!valid_match_pattern(manifest->host_permissions[i])) {
+            g_set_error(error, BROWSER_EXTENSION_ERROR,
+                        BROWSER_EXTENSION_ERROR_INVALID_PATTERN,
+                        "Unsupported or invalid host permission pattern: %s",
+                        manifest->host_permissions[i]);
+            goto fail;
+        }
+    }
     if (!validate_content_scripts(object, &manifest->content_script_count, error))
         goto fail;
 
