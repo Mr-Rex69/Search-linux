@@ -61,6 +61,18 @@ static void test_mixed_valid_invalid(void) {
     assert_patterns("// @match file:///tmp/*\n// @match https://valid.example/*", expected);
 }
 
+
+static void test_run_at_metadata(void) {
+    g_assert_cmpint(userscript_run_at("// @run-at document-start\\n// @match https://example.com/*"),
+                    ==, USERSCRIPT_RUN_AT_DOCUMENT_START);
+    g_assert_cmpint(userscript_run_at("// @run-at document-end"),
+                    ==, USERSCRIPT_RUN_AT_DOCUMENT_END);
+    g_assert_cmpint(userscript_run_at("// @run-at document-idle"),
+                    ==, USERSCRIPT_RUN_AT_DOCUMENT_END);
+    g_assert_cmpint(userscript_run_at("// @match https://example.com/*"),
+                    ==, USERSCRIPT_RUN_AT_DOCUMENT_END);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/userscripts/http-https-expansion", test_http_https);
@@ -69,5 +81,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/userscripts/reject-invalid", test_reject_unsafe_or_malformed);
     g_test_add_func("/userscripts/ports-and-host-labels", test_ports_and_bad_host_labels);
     g_test_add_func("/userscripts/mixed-valid-invalid", test_mixed_valid_invalid);
+    g_test_add_func("/userscripts/run-at-metadata", test_run_at_metadata);
     return g_test_run();
 }
