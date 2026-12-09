@@ -29,6 +29,11 @@ static void test_leading_wildcard(void) {
 static void test_reject_unsafe_or_malformed(void) {
     assert_patterns("// @match file:///etc/*\n// @match javascript:alert(1)\n// @match https://user@example.com/*\n// @match https://example.com?x=1\n// @match https://example.com/#frag\n// @match https://bad host/*\n// @match https://*bad.example/*", NULL);
 }
+static void test_ports_and_bad_host_labels(void) {
+    const char *expected[] = { "https://example.com:8443/*", NULL };
+    assert_patterns("// @match https://example.com:8443/*", expected);
+    assert_patterns("// @match https://example..com/*\\n// @match https://-bad.example/*\\n// @match https://example.com:70000/*\\n// @match https://example.com:0/*", NULL);
+}
 static void test_mixed_valid_invalid(void) {
     const char *expected[] = { "https://valid.example/*", NULL };
     assert_patterns("// @match file:///tmp/*\n// @match https://valid.example/*", expected);
@@ -39,6 +44,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/userscripts/exact-schemes", test_exact_schemes);
     g_test_add_func("/userscripts/leading-wildcard", test_leading_wildcard);
     g_test_add_func("/userscripts/reject-invalid", test_reject_unsafe_or_malformed);
+    g_test_add_func("/userscripts/ports-and-host-labels", test_ports_and_bad_host_labels);
     g_test_add_func("/userscripts/mixed-valid-invalid", test_mixed_valid_invalid);
     return g_test_run();
 }
