@@ -19,6 +19,6 @@
   </developer>
   <provides>
     <mediatype>text/html</mediatype>
-    < mediatype>application/xhtml+xml</mediatype>
+    <mediatype>application/xhtml+xml</mediatype>
   </provides>
 </component>
