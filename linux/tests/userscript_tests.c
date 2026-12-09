@@ -108,6 +108,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/userscripts/ports-and-host-labels", test_ports_and_bad_host_labels);
     g_test_add_func("/userscripts/mixed-valid-invalid", test_mixed_valid_invalid);
     g_test_add_func("/userscripts/run-at-metadata", test_run_at_metadata);
-    g_test_add_func("/userscripts/metadata-values", test_metadata_values);\n    g_test_add_func("/userscripts/exclude-patterns", test_exclude_patterns);
+    g_test_add_func("/userscripts/metadata-values", test_metadata_values);
+    g_test_add_func("/userscripts/exclude-patterns", test_exclude_patterns);
     return g_test_run();
 }
