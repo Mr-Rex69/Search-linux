@@ -18,26 +18,49 @@ static void test_http_https(void) {
     const char *expected[] = { "http://example.com/*", "https://example.com/*", NULL };
     assert_patterns("// @match *://example.com/*", expected);
 }
+
 static void test_exact_schemes(void) {
     const char *expected[] = { "https://example.org/article/*", "http://example.net/*", NULL };
     assert_patterns("// @match https://example.org/article/*\n// @match http://example.net/*", expected);
 }
+
 static void test_leading_wildcard(void) {
     const char *expected[] = { "https://*.example.com/*", NULL };
     assert_patterns("// @match https://*.example.com/*", expected);
 }
+
 static void test_reject_unsafe_or_malformed(void) {
-    assert_patterns("// @match file:///etc/*\n// @match javascript:alert(1)\n// @match https://user@example.com/*\n// @match https://example.com?x=1\n// @match https://example.com/#frag\n// @match https://bad host/*\n// @match https://*bad.example/*", NULL);
+    assert_patterns(
+        "// @match file:///etc/*\n"
+        "// @match javascript:alert(1)\n"
+        "// @match https://user@example.com/*\n"
+        "// @match https://example.com?x=1\n"
+        "// @match https://example.com/#frag\n"
+        "// @match https://bad host/*\n"
+        "// @match https://*bad.example/*\n"
+        "// @match https://example.com\\\\private/*",
+        NULL);
 }
+
 static void test_ports_and_bad_host_labels(void) {
     const char *expected[] = { "https://example.com:8443/*", NULL };
     assert_patterns("// @match https://example.com:8443/*", expected);
-    assert_patterns("// @match https://example..com/*\\n// @match https://-bad.example/*\\n// @match https://example.com:70000/*\\n// @match https://example.com:0/*", NULL);
+    assert_patterns(
+        "// @match https://example..com/*\n"
+        "// @match https://-bad.example/*\n"
+        "// @match https://bad-.example/*\n"
+        "// @match https://example.com:70000/*\n"
+        "// @match https://example.com:0/*\n"
+        "// @match https://example.com:abc/*\n"
+        "// @match https://example.com:65536/*",
+        NULL);
 }
+
 static void test_mixed_valid_invalid(void) {
     const char *expected[] = { "https://valid.example/*", NULL };
     assert_patterns("// @match file:///tmp/*\n// @match https://valid.example/*", expected);
 }
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/userscripts/http-https-expansion", test_http_https);
