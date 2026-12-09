@@ -14,6 +14,7 @@ gtk = dependency('gtk4', version: '>=4.12')
 webkit = dependency('webkitgtk-6.0', version: '>=2.42')
 secret = dependency('libsecret-1', version: '>=0.20')
 soup = dependency('libsoup-3.0', version: '>=3.0')
+json_glib = dependency('json-glib-1.0', version: '>=1.6')
 
 # WebKitGTK native web-process extension module. This API is distinct from
 # Chrome/Firefox WebExtensions and executes inside WebKit's web process.
@@ -45,7 +46,8 @@ executable(
   'src/filters.c',
   'src/userscripts.c',
   'src/bookmarks.c',
-  dependencies: [gtk, webkit, secret, soup],
+  'src/extensions.c',
+  dependencies: [gtk, webkit, secret, soup, json_glib],
   install: true,
   install_dir: get_option('bindir'),
 )
@@ -96,3 +98,13 @@ password_tests = executable(
   dependencies: [gtk, webkit, secret],
 )
 test('secure password generation', password_tests)
+
+
+extension_tests = executable(
+  'extension-tests',
+  'tests/extension_tests.c',
+  'src/extensions.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('glib-2.0'), json_glib],
+)
+test('WebExtensions manifest validation', extension_tests)
