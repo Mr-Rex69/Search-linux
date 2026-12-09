@@ -108,6 +108,58 @@ static void test_folder_delete_moves_bookmarks(void) {
     g_key_file_unref(state);
 }
 
+
+static void test_bookmark_entry_update(void) {
+    GKeyFile *state = g_key_file_new();
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, "Reading", -1);
+    char *group = g_strdup_printf("bookmark-folder-%s", hash);
+    const char *urls[] = {"https://old.example", "https://other.example", NULL};
+    g_key_file_set_string_list(state, group, "items", urls, 2);
+    GError *error = NULL;
+    g_assert_true(bookmark_entry_update(state, "Reading", urls[0],
+                                        "https://new.example/path", &error));
+    g_assert_no_error(error);
+    gsize count = 0;
+    char **saved = g_key_file_get_string_list(state, group, "items", &count, NULL);
+    g_assert_cmpuint(count, ==, 2);
+    g_assert_cmpstr(saved[0], ==, "https://new.example/path");
+    g_strfreev(saved);
+    g_assert_false(bookmark_entry_update(state, "Reading", urls[1],
+                                         "javascript:alert(1)", &error));
+    g_assert_error(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT);
+    g_clear_error(&error);
+    g_free(hash); g_free(group); g_key_file_unref(state);
+}
+static void test_bookmark_entry_move(void) {
+    GKeyFile *state = g_key_file_new();
+    char *source_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, "Later", -1);
+    char *dest_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, "Work", -1);
+    char *source = g_strdup_printf("bookmark-folder-%s", source_hash);
+    char *dest = g_strdup_printf("bookmark-folder-%s", dest_hash);
+    const char *from[] = {"https://one.example", "https://two.example", NULL};
+    const char *to[] = {"https://one.example", NULL};
+    g_key_file_set_string_list(state, source, "items", from, 2);
+    g_key_file_set_string_list(state, dest, "items", to, 1);
+    GError *error = NULL;
+    g_assert_true(bookmark_entry_move(state, "Later", "Work", from[0], &error));
+    g_assert_no_error(error);
+    gsize count = 0;
+    char **saved = g_key_file_get_string_list(state, source, "items", &count, NULL);
+    g_assert_cmpuint(count, ==, 1);
+    g_assert_cmpstr(saved[0], ==, "https://two.example");
+    g_strfreev(saved);
+    saved = g_key_file_get_string_list(state, dest, "items", &count, NULL);
+    g_assert_cmpuint(count, ==, 1);
+    g_strfreev(saved);
+    g_assert_true(bookmark_entry_move(state, "Later", "Work",
+                                      "https://two.example", &error));
+    g_assert_no_error(error);
+    saved = g_key_file_get_string_list(state, source, "items", &count, NULL);
+    g_assert_cmpuint(count, ==, 0);
+    g_strfreev(saved);
+    g_free(source_hash); g_free(dest_hash); g_free(source); g_free(dest);
+    g_key_file_unref(state);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/bookmarks/export-import-folders", test_export_import_folders);
@@ -115,5 +167,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/bookmarks/invalid-input", test_invalid_input);
     g_test_add_func("/bookmarks/folder-rename", test_folder_rename_and_guards);
     g_test_add_func("/bookmarks/folder-delete-moves", test_folder_delete_moves_bookmarks);
+    g_test_add_func("/bookmarks/entry-update", test_bookmark_entry_update);
+    g_test_add_func("/bookmarks/entry-move", test_bookmark_entry_move);
     return g_test_run();
 }
