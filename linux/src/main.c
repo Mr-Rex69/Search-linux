@@ -215,23 +215,33 @@ typedef struct {
 } SavedListContext;
 
 static void remove_saved_uri(SavedListContext *context, const char *uri) {
-    gsize count = 0;
+    gsize count = 0, title_count = 0;
     char **items = g_key_file_get_string_list(context->browser->state,
         context->group, "items", &count, NULL);
+    char **titles = g_key_file_get_string_list(context->browser->state,
+        context->group, "titles", &title_count, NULL);
     GPtrArray *kept = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *kept_titles = g_ptr_array_new_with_free_func(g_free);
     for (gsize i = 0; items && i < count; i++) {
-        if (g_strcmp0(items[i], uri) != 0)
+        if (g_strcmp0(items[i], uri) != 0) {
             g_ptr_array_add(kept, g_strdup(items[i]));
+            if (g_str_has_prefix(context->group, "bookmark-folder-"))
+                g_ptr_array_add(kept_titles, g_strdup(i < title_count && titles[i]
+                    ? titles[i] : items[i]));
+        }
     }
-    g_ptr_array_add(kept, NULL);
-    if (kept->len > 1) {
+    if (kept->len) {
         g_key_file_set_string_list(context->browser->state, context->group,
-            "items", (const gchar * const *)kept->pdata, kept->len - 1);
+            "items", (const gchar * const *)kept->pdata, kept->len);
+        if (g_str_has_prefix(context->group, "bookmark-folder-"))
+            g_key_file_set_string_list(context->browser->state, context->group,
+                "titles", (const gchar * const *)kept_titles->pdata, kept_titles->len);
     } else {
         g_key_file_remove_key(context->browser->state, context->group, "items", NULL);
+        g_key_file_remove_key(context->browser->state, context->group, "titles", NULL);
     }
-    g_strfreev(items);
-    g_ptr_array_unref(kept);
+    g_strfreev(items); g_strfreev(titles);
+    g_ptr_array_unref(kept); g_ptr_array_unref(kept_titles);
     save_session(context->browser);
 }
 
@@ -239,15 +249,19 @@ static gboolean saved_row_filter(GtkListBoxRow *row, gpointer user_data) {
     SavedListContext *context = user_data;
     GtkWidget *box = gtk_list_box_row_get_child(row);
     GtkWidget *label = box ? gtk_widget_get_first_child(box) : NULL;
-    const char *uri = label ? gtk_label_get_text(GTK_LABEL(label)) : "";
+    const char *display = label ? gtk_label_get_text(GTK_LABEL(label)) : "";
+    const char *uri = g_object_get_data(G_OBJECT(row), "saved-uri");
     GtkWidget *list = gtk_widget_get_parent(GTK_WIDGET(row));
     GtkWidget *search = list ? g_object_get_data(G_OBJECT(list), "saved-search") : NULL;
     const char *query = search
         ? gtk_editable_get_text(GTK_EDITABLE(search)) : "";
     if (!query || !*query) return TRUE;
-    char *folded_uri = g_utf8_casefold(uri, -1);
+    char *folded_display = g_utf8_casefold(display, -1);
+    char *folded_uri = g_utf8_casefold(uri ? uri : "", -1);
     char *folded_query = g_utf8_casefold(query, -1);
-    gboolean visible = strstr(folded_uri, folded_query) != NULL;
+    gboolean visible = strstr(folded_display, folded_query) != NULL ||
+                       strstr(folded_uri, folded_query) != NULL;
+    g_free(folded_display);
     g_free(folded_uri);
     g_free(folded_query);
     (void)context;
@@ -289,6 +303,7 @@ static void clear_saved_items(GtkButton *button, gpointer user_data) {
         g_object_get_data(G_OBJECT(list), "saved-context");
     if (!context) return;
     g_key_file_remove_key(context->browser->state, context->group, "items", NULL);
+    g_key_file_remove_key(context->browser->state, context->group, "titles", NULL);
     save_session(context->browser);
     GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(list));
     while (child) {
