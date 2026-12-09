@@ -47,6 +47,7 @@ executable(
   'src/userscripts.c',
   'src/bookmarks.c',
   'src/extensions.c',
+  'src/extensions_runtime.c',
   dependencies: [gtk, webkit, secret, soup, json_glib],
   install: true,
   install_dir: get_option('bindir'),
