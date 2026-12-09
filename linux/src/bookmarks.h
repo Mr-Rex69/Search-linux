@@ -15,3 +15,11 @@ GPtrArray *bookmark_html_import(const char *html, GError **error);
 gboolean bookmark_folder_rename(GKeyFile *state, const char *old_name,
                                 const char *new_name, GError **error);
 gboolean bookmark_folder_delete(GKeyFile *state, const char *name, GError **error);
+
+/* Edit a bookmark URL in place or move it between named folders. */
+gboolean bookmark_entry_update(GKeyFile *state, const char *folder,
+                               const char *old_url, const char *new_url,
+                               GError **error);
+gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
+                             const char *destination_folder, const char *url,
+                             GError **error);
