@@ -15,6 +15,29 @@ webkit = dependency('webkitgtk-6.0', version: '>=2.42')
 secret = dependency('libsecret-1', version: '>=0.20')
 soup = dependency('libsoup-3.0', version: '>=3.0')
 
+# WebKitGTK native web-process extension module. This API is distinct from
+# Chrome/Firefox WebExtensions and executes inside WebKit's web process.
+webkit_extension = dependency('webkitgtk-web-process-extension-6.0', version: '>=2.42')
+
+extension_dir = join_paths(
+  get_option('prefix'),
+  get_option('libdir'),
+  'search-linux',
+  'web-process-extensions',
+)
+
+config = configuration_data()
+config.set_quoted('SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR', extension_dir)
+configure_file(output: 'config.h', configuration: config)
+
+shared_module(
+  'search-linux-web-process-extension',
+  'src/web_process_extension.c',
+  dependencies: [webkit_extension],
+  install: true,
+  install_dir: extension_dir,
+)
+
 executable(
   'search-linux',
   'src/main.c',
