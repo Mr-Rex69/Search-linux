@@ -38,7 +38,9 @@ jobs:
           runuser -u builder -- bash -lc "cd '$GITHUB_WORKSPACE/linux' && makepkg --nodeps --noconfirm"
       - name: Verify packaged native extension
         run: |
-          bsdtar -tf linux/*.pkg.tar.zst | grep -Fq 'usr/lib/search-linux/web-process-extensions/libsearch-linux-web-process-extension.so'
+          package=$(find linux -maxdepth 1 -name 'search-linux-[0-9]*.pkg.tar.zst' ! -name '*-debug-*' -print -quit)
+          test -n "$package"
+          bsdtar -tf "$package" | grep -Fq 'usr/lib/search-linux/web-process-extensions/libsearch-linux-web-process-extension.so'
       - name: Upload Arch package
         uses: actions/upload-artifact@v4
         with:
