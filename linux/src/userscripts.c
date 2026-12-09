@@ -136,6 +136,35 @@ char *userscript_metadata_value(const char *source, const char *key) {
     return NULL;
 }
 
+
+char **userscript_metadata_values(const char *source, const char *key) {
+    if (!source || !key || !*key || strchr(key, ' ')) return NULL;
+    char *prefix = g_strdup_printf("// @%s ", key);
+    GPtrArray *values = g_ptr_array_new_with_free_func(g_free);
+    const char *line = source;
+    while (*line) {
+        const char *end = strchr(line, '\n');
+        char *entry = g_strndup(line, end ? (gsize)(end - line) : strlen(line));
+        g_strstrip(entry);
+        if (g_str_has_prefix(entry, prefix)) {
+            char *value = g_strdup(entry + strlen(prefix));
+            g_strstrip(value);
+            if (*value) g_ptr_array_add(values, value);
+            else g_free(value);
+        }
+        g_free(entry);
+        if (!end) break;
+        line = end + 1;
+    }
+    g_free(prefix);
+    if (!values->len) {
+        g_ptr_array_unref(values);
+        return NULL;
+    }
+    g_ptr_array_add(values, NULL);
+    return (char **)g_ptr_array_free(values, FALSE);
+}
+
 UserScriptRunAt userscript_run_at(const char *source) {
     if (!source) return USERSCRIPT_RUN_AT_DOCUMENT_END;
     const char *line = source;
