@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "extensions_runtime.h"
 
 #include <gio/gio.h>
