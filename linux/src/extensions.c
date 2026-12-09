@@ -111,6 +111,38 @@ static char **read_string_array(JsonObject *object, const char *key,
     return values;
 }
 
+static gboolean valid_extension_resource_path(const char *path) {
+    if (!path || !*path || g_path_is_absolute(path)) return FALSE;
+    char **parts = g_strsplit(path, "/", -1);
+    gboolean valid = TRUE;
+    for (guint i = 0; parts[i]; i++) {
+        if (!*parts[i] || g_str_equal(parts[i], ".") ||
+            g_str_equal(parts[i], "..") || strchr(parts[i], '\\\\')) {
+            valid = FALSE;
+            break;
+        }
+    }
+    g_strfreev(parts);
+    return valid;
+}
+
+static gboolean validate_pattern_array(JsonObject *script, const char *key,
+                                        gboolean required, GError **error) {
+    char **patterns = read_string_array(script, key, required, error);
+    if (!patterns) return !required && (!error || !*error);
+    for (guint i = 0; patterns[i]; i++) {
+        if (!valid_match_pattern(patterns[i])) {
+            g_set_error(error, BROWSER_EXTENSION_ERROR,
+                        BROWSER_EXTENSION_ERROR_INVALID_PATTERN,
+                        "Unsupported or invalid %s pattern: %s", key, patterns[i]);
+            g_strfreev(patterns);
+            return FALSE;
+        }
+    }
+    g_strfreev(patterns);
+    return TRUE;
+}
+
 static gboolean validate_content_scripts(JsonObject *object,
                                          guint *script_count,
                                          GError **error) {
@@ -134,27 +166,63 @@ static gboolean validate_content_scripts(JsonObject *object,
             return FALSE;
         }
         JsonObject *script = json_node_get_object(entry);
-        char **matches = read_string_array(script, "matches", FALSE, error);
-        if (!matches) return FALSE;
-        for (guint j = 0; matches[j]; j++) {
-            if (!valid_match_pattern(matches[j])) {
-                g_set_error(error, BROWSER_EXTENSION_ERROR,
-                            BROWSER_EXTENSION_ERROR_INVALID_PATTERN,
-                            "Unsupported or invalid content-script match pattern: %s",
-                            matches[j]);
-                g_strfreev(matches);
+        if (!validate_pattern_array(script, "matches", TRUE, error) ||
+            !validate_pattern_array(script, "exclude_matches", FALSE, error))
+            return FALSE;
+
+        if (json_object_has_member(script, "all_frames")) {
+            JsonNode *all_frames = json_object_get_member(script, "all_frames");
+            if (!JSON_NODE_HOLDS_VALUE(all_frames) ||
+                json_node_get_value_type(all_frames) != G_TYPE_BOOLEAN) {
+                g_set_error_literal(error, BROWSER_EXTENSION_ERROR,
+                                    BROWSER_EXTENSION_ERROR_INVALID_MANIFEST,
+                                    "'all_frames' must be a boolean.");
                 return FALSE;
             }
         }
-        g_strfreev(matches);
+        if (json_object_has_member(script, "run_at")) {
+            JsonNode *run_at = json_object_get_member(script, "run_at");
+            if (!JSON_NODE_HOLDS_VALUE(run_at) ||
+                json_node_get_value_type(run_at) != G_TYPE_STRING) {
+                g_set_error_literal(error, BROWSER_EXTENSION_ERROR,
+                                    BROWSER_EXTENSION_ERROR_INVALID_MANIFEST,
+                                    "'run_at' must be a string.");
+                return FALSE;
+            }
+            const char *value = json_node_get_string(run_at);
+            if (g_strcmp0(value, "document_start") != 0 &&
+                g_strcmp0(value, "document_end") != 0 &&
+                g_strcmp0(value, "document_idle") != 0) {
+                g_set_error_literal(error, BROWSER_EXTENSION_ERROR,
+                                    BROWSER_EXTENSION_ERROR_INVALID_MANIFEST,
+                                    "Unsupported content-script run_at value.");
+                return FALSE;
+            }
+        }
 
+        gboolean has_resource = FALSE;
         const char *file_keys[] = { "js", "css" };
         for (guint k = 0; k < G_N_ELEMENTS(file_keys); k++) {
-            if (json_object_has_member(script, file_keys[k])) {
-                char **files = read_string_array(script, file_keys[k], FALSE, error);
-                if (!files) return FALSE;
-                g_strfreev(files);
+            if (!json_object_has_member(script, file_keys[k])) continue;
+            char **files = read_string_array(script, file_keys[k], TRUE, error);
+            if (!files) return FALSE;
+            for (guint j = 0; files[j]; j++) {
+                if (!valid_extension_resource_path(files[j])) {
+                    g_set_error(error, BROWSER_EXTENSION_ERROR,
+                                BROWSER_EXTENSION_ERROR_INVALID_MANIFEST,
+                                "Invalid extension resource path: %s", files[j]);
+                    g_strfreev(files);
+                    return FALSE;
+                }
+                has_resource = TRUE;
             }
+            g_strfreev(files);
+        }
+        if (!has_resource) {
+            g_set_error_literal(error, BROWSER_EXTENSION_ERROR,
+                                BROWSER_EXTENSION_ERROR_INVALID_MANIFEST,
+                                "A content script must declare at least one JS or CSS file.");
+            return FALSE;
         }
     }
     return TRUE;
