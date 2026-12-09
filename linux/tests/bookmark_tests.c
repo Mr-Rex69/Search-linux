@@ -6,6 +6,7 @@ static void test_export_import_folders(void) {
     GPtrArray *input = g_ptr_array_new_with_free_func(bookmark_folder_free);
     BookmarkFolder *work = bookmark_folder_new("Work & Research");
     g_ptr_array_add(work->urls, g_strdup("https://example.com/a?x=1&y=2"));
+    g_ptr_array_add(work->titles, g_strdup("Research & Notes"));
     g_ptr_array_add(input, work);
     BookmarkFolder *personal = bookmark_folder_new("Personal");
     g_ptr_array_add(personal->urls, g_strdup("https://example.org/"));
@@ -23,6 +24,7 @@ static void test_export_import_folders(void) {
     g_assert_cmpuint(first->urls->len, ==, 1);
     g_assert_cmpstr(g_ptr_array_index(first->urls, 0), ==,
                     "https://example.com/a?x=1&y=2");
+    g_assert_cmpstr(g_ptr_array_index(first->titles, 0), ==, "Research & Notes");
     g_ptr_array_unref(output);
     g_free(html);
     g_ptr_array_unref(input);
@@ -43,6 +45,7 @@ static void test_reject_unsafe_and_duplicate_urls(void) {
     g_assert_cmpuint(folder->urls->len, ==, 1);
     g_assert_cmpstr(g_ptr_array_index(folder->urls, 0), ==,
                     "https://example.com");
+    g_assert_cmpstr(g_ptr_array_index(folder->titles, 0), ==, "one");
     g_ptr_array_unref(folders);
 }
 
