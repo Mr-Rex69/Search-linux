@@ -163,6 +163,28 @@ static void test_bookmark_entry_move(void) {
     g_free(source_hash); g_free(dest_hash); g_free(source); g_free(dest);
     g_key_file_unref(state);
 }
+
+static void test_bookmark_title_storage(void) {
+    GKeyFile *state = g_key_file_new();
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, "Reading", -1);
+    char *group = g_strdup_printf("bookmark-folder-%s", hash);
+    const char *urls[] = {"https://example.com", NULL};
+    g_key_file_set_string_list(state, group, "items", urls, 1);
+    GError *error = NULL;
+    g_assert_true(bookmark_entry_set_title(state, "Reading", urls[0],
+                                           "Example — Research", &error));
+    g_assert_no_error(error);
+    gsize count = 0;
+    char **titles = g_key_file_get_string_list(state, group, "titles", &count, NULL);
+    g_assert_cmpuint(count, ==, 1);
+    g_assert_cmpstr(titles[0], ==, "Example — Research");
+    g_strfreev(titles);
+    g_assert_false(bookmark_entry_set_title(state, "Reading", "https://missing.example",
+                                            "Missing", &error));
+    g_assert_error(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT);
+    g_clear_error(&error);
+    g_free(hash); g_free(group); g_key_file_unref(state);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/bookmarks/export-import-folders", test_export_import_folders);
@@ -172,5 +194,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/bookmarks/folder-delete-moves", test_folder_delete_moves_bookmarks);
     g_test_add_func("/bookmarks/entry-update", test_bookmark_entry_update);
     g_test_add_func("/bookmarks/entry-move", test_bookmark_entry_move);
+    g_test_add_func("/bookmarks/title-storage", test_bookmark_title_storage);
     return g_test_run();
 }
