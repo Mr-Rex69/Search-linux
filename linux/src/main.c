@@ -3097,6 +3097,12 @@ static JsonObject *extension_tab_info(Browser *browser, WebKitWebView *view) {
 }
 
 
+static void register_extension_bridge(Browser *browser,
+                                      WebKitUserContentManager *manager,
+                                      const char *extension_id,
+                                      gboolean storage_permission,
+                                      gboolean tabs_permission);
+
 typedef struct {
     gint refs;
     Browser *browser;
@@ -3193,6 +3199,7 @@ static void ensure_extension_background(Browser *browser,
                                         const char *extension_root,
                                         gboolean storage_permission,
                                         gboolean tabs_permission) {
+    (void)view;
     if (!browser->extension_backgrounds ||
         g_hash_table_contains(browser->extension_backgrounds, extension_id) ||
         !json_object_has_member(manifest, "background")) return;
@@ -3373,7 +3380,9 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
         json_object_set_array_member(values, "tabs", tabs);
     } else if (g_str_equal(operation, "tabs-getCurrent")) {
         WebKitWebView *view = context->source_view;
-        if (view && !view_is_private(view)) {
+        if (view && !view_is_private(view) &&
+            gtk_notebook_page_num(GTK_NOTEBOOK(context->browser->tabs),
+                                  GTK_WIDGET(view)) >= 0) {
             JsonObject *tab = json_object_new();
             json_object_set_int_member(tab, "id",
                 GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "tab-id")));
@@ -3416,6 +3425,20 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
                 webkit_web_view_evaluate_javascript(target, script, -1,
                     context->extension_id, NULL, NULL, NULL, NULL);
                 g_free(script);
+            }
+            if (g_str_equal(operation, "runtime-sendMessage")) {
+                WebKitWebView *background_view = g_hash_table_lookup(
+                    context->browser->extension_backgrounds, context->extension_id);
+                if (background_view && background_view != context->source_view) {
+                    char *script = g_strdup_printf(
+                        "(()=>{const r=globalThis.chrome&&globalThis.chrome.runtime;"
+                        "if(r&&typeof r._dispatchMessage==='function')r._dispatchMessage(%s,{tab:%s});})();",
+                        message_json ? message_json : "null",
+                        sender_json ? sender_json : "{}");
+                    webkit_web_view_evaluate_javascript(background_view, script, -1,
+                        context->extension_id, NULL, NULL, NULL, NULL);
+                    g_free(script);
+                }
             }
             g_free(sender_json);
             g_object_unref(sender_generator);
