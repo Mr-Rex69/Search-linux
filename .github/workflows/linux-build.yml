@@ -26,6 +26,9 @@ jobs:
         run: meson setup build-linux linux
       - name: Compile
         run: meson compile -C build-linux
+      - name: Verify native extension entry point
+        run: |
+          nm -D --defined-only build-linux/libsearch-linux-web-process-extension.so | grep -q 'webkit_web_process_extension_initialize'
       - name: Run tests
         run: meson test -C build-linux --print-errorlogs
 
@@ -34,6 +37,16 @@ jobs:
           useradd --create-home builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
           runuser -u builder -- bash -lc "cd '$GITHUB_WORKSPACE/linux' && makepkg --nodeps --noconfirm"
+      - name: Verify packaged native extension
+        run: |
+          bsdtar -tf linux/*.pkg.tar.zst | grep -Eq '^usr/lib/search-linux/web-process-extensions/libsearch-linux-web-process-extension.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-linux-arch-package
+          path: linux/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload Arch package
         uses: actions/upload-artifact@v4
         with:
