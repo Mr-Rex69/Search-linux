@@ -5249,8 +5249,11 @@ static void extension_popup_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
     ExtensionRow *row = user_data;
     Browser *browser = row->manager->browser;
-    if (!g_key_file_get_boolean(browser->state, "extensions",
-                                row->extension_id, NULL)) {
+    gboolean enabled = !g_key_file_has_key(browser->state, "extensions",
+        row->extension_id, NULL) ||
+        g_key_file_get_boolean(browser->state, "extensions",
+                               row->extension_id, NULL);
+    if (!enabled) {
         extension_show_error(GTK_WINDOW(row->manager->window),
                              "Enable this extension before opening its popup.");
         return;
