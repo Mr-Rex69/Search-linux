@@ -62,6 +62,7 @@ typedef struct {
     char *extensions_path;
     char *shortcuts[5];
     int next_tab_id;
+    GHashTable *extension_backgrounds;
 } Browser;
 
 typedef struct {
@@ -3095,6 +3096,152 @@ static JsonObject *extension_tab_info(Browser *browser, WebKitWebView *view) {
     return tab;
 }
 
+
+typedef struct {
+    gint refs;
+    Browser *browser;
+    char *extension_id;
+    GPtrArray *scripts;
+    guint next_script;
+    char *bootstrap;
+    gboolean started;
+} ExtensionBackground;
+
+static ExtensionBackground *extension_background_ref(ExtensionBackground *background) {
+    g_atomic_int_inc(&background->refs);
+    return background;
+}
+
+static void extension_background_unref(gpointer data) {
+    ExtensionBackground *background = data;
+    if (!background || !g_atomic_int_dec_and_test(&background->refs)) return;
+    g_free(background->extension_id);
+    g_free(background->bootstrap);
+    g_ptr_array_unref(background->scripts);
+    g_free(background);
+}
+
+static void extension_background_evaluate_next(ExtensionBackground *background);
+
+static void extension_background_script_finished(GObject *object,
+                                                   GAsyncResult *result,
+                                                   gpointer user_data) {
+    ExtensionBackground *background = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    if (!value && error)
+        g_warning("Extension %s background script failed: %s",
+                  background->extension_id, error->message);
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+    background->next_script++;
+    extension_background_evaluate_next(background);
+    extension_background_unref(background);
+}
+
+static void extension_background_evaluate_next(ExtensionBackground *background) {
+    if (background->next_script >= background->scripts->len) return;
+    const char *source = g_ptr_array_index(background->scripts,
+                                            background->next_script);
+    WebKitWebView *view = g_hash_table_lookup(background->browser->extension_backgrounds,
+                                               background->extension_id);
+    if (!view) return;
+    webkit_web_view_evaluate_javascript(view, source, -1,
+        background->extension_id, NULL, NULL,
+        extension_background_script_finished,
+        extension_background_ref(background));
+}
+
+static void extension_background_bootstrap_finished(GObject *object,
+                                                      GAsyncResult *result,
+                                                      gpointer user_data) {
+    ExtensionBackground *background = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    if (!value && error)
+        g_warning("Extension %s background runtime failed: %s",
+                  background->extension_id, error->message);
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+    extension_background_evaluate_next(background);
+    extension_background_unref(background);
+}
+
+static void extension_background_load_changed(WebKitWebView *view,
+                                               WebKitLoadEvent event,
+                                               gpointer user_data) {
+    (void)view;
+    ExtensionBackground *background = user_data;
+    if (event != WEBKIT_LOAD_FINISHED || background->started) return;
+    background->started = TRUE;
+    WebKitWebView *background_view = g_hash_table_lookup(
+        background->browser->extension_backgrounds, background->extension_id);
+    if (!background_view) return;
+    webkit_web_view_evaluate_javascript(background_view, background->bootstrap, -1,
+        background->extension_id, NULL, NULL,
+        extension_background_bootstrap_finished,
+        extension_background_ref(background));
+}
+
+static void ensure_extension_background(Browser *browser,
+                                        WebKitWebView *view,
+                                        const char *extension_id,
+                                        JsonObject *manifest,
+                                        const char *manifest_json,
+                                        const char *extension_root,
+                                        gboolean storage_permission,
+                                        gboolean tabs_permission) {
+    if (!browser->extension_backgrounds ||
+        g_hash_table_contains(browser->extension_backgrounds, extension_id) ||
+        !json_object_has_member(manifest, "background")) return;
+    JsonNode *background_node = json_object_get_member(manifest, "background");
+    if (!JSON_NODE_HOLDS_OBJECT(background_node)) return;
+    JsonObject *background_manifest = json_node_get_object(background_node);
+    JsonNode *scripts_node = json_object_get_member(background_manifest, "scripts");
+    if (!scripts_node || !JSON_NODE_HOLDS_ARRAY(scripts_node)) return;
+
+    ExtensionBackground *background = g_new0(ExtensionBackground, 1);
+    background->refs = 1;
+    background->browser = browser;
+    background->extension_id = g_strdup(extension_id);
+    background->scripts = g_ptr_array_new_with_free_func(g_free);
+    background->bootstrap = extension_runtime_bootstrap(extension_id, manifest_json);
+    JsonArray *script_array = json_node_get_array(scripts_node);
+    for (guint i = 0; i < json_array_get_length(script_array); i++) {
+        JsonNode *script_node = json_array_get_element(script_array, i);
+        if (!JSON_NODE_HOLDS_VALUE(script_node) ||
+            json_node_get_value_type(script_node) != G_TYPE_STRING) continue;
+        const char *relative_path = json_node_get_string(script_node);
+        char *source = extension_load_resource(extension_root, relative_path);
+        if (source) g_ptr_array_add(background->scripts, source);
+    }
+    if (background->scripts->len == 0) {
+        extension_background_unref(background);
+        return;
+    }
+
+    WebKitUserContentManager *manager = webkit_user_content_manager_new();
+    WebKitWebView *background_view = WEBKIT_WEB_VIEW(g_object_new(
+        WEBKIT_TYPE_WEB_VIEW,
+        "user-content-manager", manager,
+        "network-session", browser->network_session,
+        NULL));
+    g_object_ref_sink(background_view);
+    g_object_set_data(G_OBJECT(manager), "browser-view", background_view);
+    register_extension_bridge(browser, manager, extension_id,
+                              storage_permission, tabs_permission);
+    g_object_unref(manager);
+    g_hash_table_insert(browser->extension_backgrounds,
+                        g_strdup(extension_id), background_view);
+    g_signal_connect(background_view, "load-changed",
+        G_CALLBACK(extension_background_load_changed), background);
+    g_object_set_data_full(G_OBJECT(background_view), "extension-background",
+                           background, extension_background_unref);
+    webkit_web_view_load_uri(background_view, "about:blank");
+}
+
 static gboolean extension_storage_message(WebKitUserContentManager *manager,
                                           JSCValue *message,
                                           WebKitScriptMessageReply *reply,
@@ -3495,6 +3642,15 @@ static void apply_browser_extensions(Browser *browser,
         JsonArray *scripts = json_node_get_array(scripts_node);
         char *extension_root = g_build_filename(browser->extensions_path,
             extension_id, NULL);
+        JsonGenerator *background_generator = json_generator_new();
+        json_generator_set_root(background_generator, root_node);
+        char *background_manifest_json = json_generator_to_data(background_generator, NULL);
+        ensure_extension_background(browser,
+            g_object_get_data(G_OBJECT(manager), "browser-view"),
+            extension_id, root, background_manifest_json, extension_root,
+            storage_permission, tabs_permission);
+        g_free(background_manifest_json);
+        g_object_unref(background_generator);
         for (guint i = 0; i < json_array_get_length(scripts); i++) {
             JsonNode *entry_node = json_array_get_element(scripts, i);
             if (!JSON_NODE_HOLDS_OBJECT(entry_node)) continue;
@@ -5418,6 +5574,8 @@ int main(int argc, char **argv) {
     browser.custom_filters = g_ptr_array_new_with_free_func(g_object_unref);
     browser.filter_entries = g_ptr_array_new_with_free_func(imported_filter_free);
     browser.downloads = g_ptr_array_new_with_free_func(download_item_free);
+    browser.extension_backgrounds = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_object_unref);
     browser.http_session = soup_session_new();
 
     char *profiles_root = g_build_filename(g_get_user_data_dir(),
@@ -5501,6 +5659,7 @@ int main(int argc, char **argv) {
     if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
     if (browser.filter_entries) g_ptr_array_unref(browser.filter_entries);
     if (browser.downloads) g_ptr_array_unref(browser.downloads);
+    if (browser.extension_backgrounds) g_hash_table_unref(browser.extension_backgrounds);
     g_free(browser.filter_lists_path);
     g_free(browser.data_dir);
     g_free(browser.profile_name);
