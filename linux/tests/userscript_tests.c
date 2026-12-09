@@ -63,8 +63,8 @@ static void test_mixed_valid_invalid(void) {
 
 
 static void test_metadata_values(void) {
-    char *name = userscript_metadata_value("// @name Example Helper\\n// @version 1.2\\n// @description  Adds useful helpers", "name");
-    char *version = userscript_metadata_value("// @name Example Helper\\n// @version 1.2", "version");
+    char *name = userscript_metadata_value("// @name Example Helper\n// @version 1.2\n// @description  Adds useful helpers", "name");
+    char *version = userscript_metadata_value("// @name Example Helper\n// @version 1.2", "version");
     char *description = userscript_metadata_value("// @description  Adds useful helpers", "description");
     g_assert_cmpstr(name, ==, "Example Helper");
     g_assert_cmpstr(version, ==, "1.2");
@@ -75,7 +75,7 @@ static void test_metadata_values(void) {
 }
 
 static void test_run_at_metadata(void) {
-    g_assert_cmpint(userscript_run_at("// @run-at document-start\\n// @match https://example.com/*"),
+    g_assert_cmpint(userscript_run_at("// @run-at document-start\n// @match https://example.com/*"),
                     ==, USERSCRIPT_RUN_AT_DOCUMENT_START);
     g_assert_cmpint(userscript_run_at("// @run-at document-end"),
                     ==, USERSCRIPT_RUN_AT_DOCUMENT_END);
