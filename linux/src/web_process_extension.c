@@ -20,4 +20,9 @@ G_MODULE_EXPORT void
 webkit_web_process_extension_initialize(WebKitWebProcessExtension *extension) {
     g_signal_connect(extension, "page-created",
                      G_CALLBACK(web_page_created), NULL);
+
+    WebKitUserMessage *message = webkit_user_message_new(
+        "search-linux-native-extension-ready", NULL);
+    webkit_web_process_extension_send_message_to_context(
+        extension, message, NULL, NULL, NULL);
 }
