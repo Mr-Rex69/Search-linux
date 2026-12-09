@@ -2968,14 +2968,255 @@ static char *extension_runtime_bootstrap(const char *extension_id,
     char *manifest_literal = g_strdup(manifest_json ? manifest_json : "{}");
     char *script = g_strdup_printf(
         "(()=>{const id=%s;const manifest=%s;"
-        "const runtime=Object.freeze({id,getManifest:()=>JSON.parse(JSON.stringify(manifest))});"
-        "const api=Object.freeze({runtime});"
-        "if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
+        "const bridge=()=>window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.searchExtensionBridge;"
+        "const changed=[];const messageListeners=[];"
+        "const storageCall=(op,payload={})=>{const h=bridge();if(!h)return Promise.reject(new Error('Extension storage bridge unavailable'));"
+        "return h.postMessage(Object.assign({op},payload)).then(r=>{if(!r||!r.ok)throw new Error(r&&r.error||'Extension storage failed');"
+        "if(r.changes&&Object.keys(r.changes).length)changed.slice().forEach(fn=>{try{fn(r.changes,'local')}catch(e){}});return r.value||{};});};"
+        "const local=Object.freeze({get:keys=>storageCall('get',{keys:keys==null?null:typeof keys==='string'?keys:Array.isArray(keys)?keys:Object.keys(keys)}).then(v=>{if(keys&&typeof keys==='object'&&!Array.isArray(keys))for(const k of Object.keys(keys))if(!(k in v))v[k]=keys[k];return v;}),"
+        "set:items=>storageCall('set',{items}),remove:keys=>storageCall('remove',{keys}),clear:()=>storageCall('clear')});"
+        "const storage=Object.freeze({local,onChanged:Object.freeze({addListener:fn=>{if(typeof fn==='function')changed.push(fn)},removeListener:fn=>{const i=changed.indexOf(fn);if(i>=0)changed.splice(i,1)}})});"
+        "const onMessage={addListener:fn=>{if(typeof fn==='function')messageListeners.push(fn)},removeListener:fn=>{const i=messageListeners.indexOf(fn);if(i>=0)messageListeners.splice(i,1)}};"
+        "const runtime={id,getManifest:()=>JSON.parse(JSON.stringify(manifest)),onMessage,sendMessage:message=>Promise.resolve().then(()=>{let response;for(const fn of messageListeners.slice()){let sent=false;const result=fn(message,{id},value=>{if(!sent){sent=true;response=value}});if(result&&typeof result.then==='function')return result; if(result!==undefined)response=result;}return response;})};"
+        "const api={runtime,storage};if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
         "if(!globalThis.browser)Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
         "})();", id_literal, manifest_literal);
     g_free(id_literal);
     g_free(manifest_literal);
     return script;
+}
+
+
+typedef struct {
+    Browser *browser;
+    char *extension_id;
+} ExtensionBridgeContext;
+
+static void extension_bridge_context_free(gpointer data) {
+    ExtensionBridgeContext *context = data;
+    if (!context) return;
+    g_free(context->extension_id);
+    g_free(context);
+}
+
+static JsonObject *extension_storage_load(Browser *browser, const char *extension_id) {
+    char *directory = g_build_filename(browser->data_dir, "extensions-storage", NULL);
+    char *path = g_strdup_printf("%s/%s.json", directory, extension_id);
+    JsonObject *object = json_object_new();
+    char *contents = NULL;
+    gsize length = 0;
+    if (g_file_get_contents(path, &contents, &length, NULL) &&
+        length <= 5 * 1024 * 1024) {
+        JsonParser *parser = json_parser_new();
+        if (json_parser_load_from_data(parser, contents, (gssize)length, NULL) &&
+            JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+            json_object_unref(object);
+            object = json_object_ref(json_node_get_object(json_parser_get_root(parser)));
+        }
+        g_object_unref(parser);
+    }
+    g_free(contents);
+    g_free(path);
+    g_free(directory);
+    return object;
+}
+
+static gboolean extension_storage_save(Browser *browser, const char *extension_id,
+                                       JsonObject *object) {
+    char *directory = g_build_filename(browser->data_dir, "extensions-storage", NULL);
+    char *path = g_strdup_printf("%s/%s.json", directory, extension_id);
+    gboolean ok = g_mkdir_with_parents(directory, 0700) == 0;
+    if (ok) g_chmod(directory, 0700);
+    JsonNode *root = json_node_new(JSON_NODE_OBJECT);
+    json_node_set_object(root, object);
+    JsonGenerator *generator = json_generator_new();
+    json_generator_set_root(generator, root);
+    char *contents = json_generator_to_data(generator, NULL);
+    if (ok && contents) ok = g_file_set_contents(path, contents, -1, NULL);
+    if (ok) ok = g_chmod(path, 0600) == 0;
+    g_free(contents);
+    g_object_unref(generator);
+    json_node_free(root);
+    g_free(path);
+    g_free(directory);
+    return ok;
+}
+
+static JsonNode *extension_json_string_node(const char *value) {
+    JsonNode *node = json_node_new(JSON_NODE_VALUE);
+    json_node_set_string(node, value);
+    return node;
+}
+
+static void extension_storage_reply(JSCValue *message, WebKitScriptMessageReply *reply,
+                                    const char *json) {
+    JSCContext *context = jsc_value_get_context(message);
+    JSCValue *result = jsc_value_new_from_json(context, json ? json : "{\"ok\":false}");
+    if (result) {
+        webkit_script_message_reply_return_value(reply, result);
+        g_object_unref(result);
+    } else {
+        webkit_script_message_reply_return_error_message(reply, "Invalid extension storage response");
+    }
+}
+
+static gboolean extension_storage_message(WebKitUserContentManager *manager,
+                                          JSCValue *message,
+                                          WebKitScriptMessageReply *reply,
+                                          gpointer user_data) {
+    (void)manager;
+    ExtensionBridgeContext *context = user_data;
+    char *payload = jsc_value_to_json(message, 0);
+    JsonParser *parser = json_parser_new();
+    if (!payload || strlen(payload) > 5 * 1024 * 1024 ||
+        !json_parser_load_from_data(parser, payload, -1, NULL) ||
+        !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+        extension_storage_reply(message, reply, "{\"ok\":false,\"error\":\"invalid-message\"}");
+        g_free(payload);
+        g_object_unref(parser);
+        return TRUE;
+    }
+    JsonObject *request = json_node_get_object(json_parser_get_root(parser));
+    const char *operation = json_object_get_string_member_with_default(request, "op", "");
+    JsonObject *store = extension_storage_load(context->browser, context->extension_id);
+    JsonObject *changes = json_object_new();
+    gboolean changed = FALSE;
+    gboolean ok = TRUE;
+
+    if (g_str_equal(operation, "get")) {
+        JsonNode *keys = json_object_get_member(request, "keys");
+        if (!keys || JSON_NODE_HOLDS_NULL(keys)) {
+            /* Return the complete extension-local store. */
+        } else if (JSON_NODE_HOLDS_VALUE(keys) &&
+                   json_node_get_value_type(keys) == G_TYPE_STRING) {
+            const char *key = json_node_get_string(keys);
+            JsonNode *value = json_object_get_member(store, key);
+            if (value) json_object_set_member(changes, key, json_node_copy(value));
+        } else if (JSON_NODE_HOLDS_ARRAY(keys)) {
+            JsonArray *array = json_node_get_array(keys);
+            for (guint i = 0; i < json_array_get_length(array); i++) {
+                JsonNode *item = json_array_get_element(array, i);
+                if (!JSON_NODE_HOLDS_VALUE(item) ||
+                    json_node_get_value_type(item) != G_TYPE_STRING) continue;
+                const char *key = json_node_get_string(item);
+                JsonNode *value = json_object_get_member(store, key);
+                if (value) json_object_set_member(changes, key, json_node_copy(value));
+            }
+        } else {
+            ok = FALSE;
+        }
+    } else if (g_str_equal(operation, "set")) {
+        JsonNode *items_node = json_object_get_member(request, "items");
+        if (!items_node || !JSON_NODE_HOLDS_OBJECT(items_node)) {
+            ok = FALSE;
+        } else {
+            JsonObject *items = json_node_get_object(items_node);
+            GList *members = json_object_get_members(items);
+            for (GList *item = members; item; item = item->next) {
+                const char *key = item->data;
+                JsonNode *next = json_object_get_member(items, key);
+                JsonNode *previous = json_object_get_member(store, key);
+                JsonObject *change = json_object_new();
+                if (previous) json_object_set_member(change, "oldValue", json_node_copy(previous));
+                json_object_set_member(change, "newValue", json_node_copy(next));
+                json_object_set_object_member(changes, key, change);
+                json_object_set_member(store, key, json_node_copy(next));
+                changed = TRUE;
+            }
+            g_list_free(members);
+        }
+    } else if (g_str_equal(operation, "remove")) {
+        JsonNode *keys = json_object_get_member(request, "keys");
+        if (!keys) ok = FALSE;
+        else {
+            GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+            if (JSON_NODE_HOLDS_VALUE(keys) &&
+                json_node_get_value_type(keys) == G_TYPE_STRING) {
+                g_ptr_array_add(names, g_strdup(json_node_get_string(keys)));
+            } else if (JSON_NODE_HOLDS_ARRAY(keys)) {
+                JsonArray *array = json_node_get_array(keys);
+                for (guint i = 0; i < json_array_get_length(array); i++) {
+                    JsonNode *item = json_array_get_element(array, i);
+                    if (JSON_NODE_HOLDS_VALUE(item) &&
+                        json_node_get_value_type(item) == G_TYPE_STRING)
+                        g_ptr_array_add(names, g_strdup(json_node_get_string(item)));
+                }
+            } else ok = FALSE;
+            for (guint i = 0; ok && i < names->len; i++) {
+                const char *key = g_ptr_array_index(names, i);
+                JsonNode *previous = json_object_get_member(store, key);
+                if (previous) {
+                    JsonObject *change = json_object_new();
+                    json_object_set_member(change, "oldValue", json_node_copy(previous));
+                    json_object_set_object_member(changes, key, change);
+                    json_object_remove_member(store, key);
+                    changed = TRUE;
+                }
+            }
+            g_ptr_array_unref(names);
+        }
+    } else if (g_str_equal(operation, "clear")) {
+        GList *members = json_object_get_members(store);
+        for (GList *item = members; item; item = item->next) {
+            const char *key = item->data;
+            JsonObject *change = json_object_new();
+            json_object_set_member(change, "oldValue",
+                                   json_node_copy(json_object_get_member(store, key)));
+            json_object_set_object_member(changes, key, change);
+        }
+        changed = members != NULL;
+        g_list_free(members);
+        json_object_remove_all_members(store);
+    } else {
+        ok = FALSE;
+    }
+
+    if (ok && changed) ok = extension_storage_save(context->browser,
+                                                    context->extension_id, store);
+    JsonObject *response = json_object_new();
+    json_object_set_boolean_member(response, "ok", ok);
+    json_object_set_object_member(response, "value",
+        g_str_equal(operation, "get") ? json_object_ref(changes) : json_object_new());
+    json_object_set_object_member(response, "changes", changes);
+    JsonNode *response_root = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(response_root, response);
+    JsonGenerator *generator = json_generator_new();
+    json_generator_set_root(generator, response_root);
+    char *response_json = json_generator_to_data(generator, NULL);
+    extension_storage_reply(message, reply, response_json);
+    g_free(response_json);
+    g_object_unref(generator);
+    json_node_free(response_root);
+    json_object_unref(store);
+    g_object_unref(parser);
+    g_free(payload);
+    return TRUE;
+}
+
+static void register_extension_bridge(Browser *browser,
+                                      WebKitUserContentManager *manager,
+                                      const char *extension_id) {
+    char *world_key = g_strdup_printf("extension-bridge-%s", extension_id);
+    if (g_object_get_data(G_OBJECT(manager), world_key)) {
+        g_free(world_key);
+        return;
+    }
+    ExtensionBridgeContext *context = g_new0(ExtensionBridgeContext, 1);
+    context->browser = browser;
+    context->extension_id = g_strdup(extension_id);
+    g_signal_connect_data(manager,
+        "script-message-with-reply-received::searchExtensionBridge",
+        G_CALLBACK(extension_storage_message), context,
+        (GClosureNotify)extension_bridge_context_free, 0);
+    if (webkit_user_content_manager_register_script_message_handler_with_reply(
+            manager, "searchExtensionBridge", extension_id)) {
+        g_object_set_data(G_OBJECT(manager), world_key, GINT_TO_POINTER(1));
+    } else {
+        g_warning("Could not register extension bridge for %s", extension_id);
+        g_signal_handlers_disconnect_by_func(manager,
+            G_CALLBACK(extension_storage_message), context);
+    }
+    g_free(world_key);
 }
 
 static void apply_browser_extensions(Browser *browser,
@@ -3009,6 +3250,7 @@ static void apply_browser_extensions(Browser *browser,
             continue;
         }
         JsonObject *root = json_node_get_object(root_node);
+        register_extension_bridge(browser, manager, extension_id);
         if (!json_object_has_member(root, "content_scripts")) {
             g_object_unref(parser);
             continue;
