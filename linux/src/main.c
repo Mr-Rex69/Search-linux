@@ -1631,6 +1631,13 @@ rename_cleanup:
     g_free(new_name);
 }
 
+static void profile_rename_dialog_free(gpointer data) {
+    ProfileRenameDialog *context = data;
+    if (!context) return;
+    g_free(context->old_name);
+    g_free(context);
+}
+
 static void profile_rename_clicked(GtkButton *button, gpointer user_data) {
     ProfileDialog *manager = user_data;
     const char *old_name = g_object_get_data(G_OBJECT(button), "profile-name");
@@ -1664,7 +1671,7 @@ static void profile_rename_clicked(GtkButton *button, gpointer user_data) {
     g_signal_connect(rename_button, "clicked",
                      G_CALLBACK(profile_rename_finish), context);
     g_object_set_data_full(G_OBJECT(window), "rename-context", context,
-        (GDestroyNotify)g_free);
+        profile_rename_dialog_free);
     gtk_window_present(GTK_WINDOW(window));
 }
 
@@ -1713,18 +1720,18 @@ static void profile_delete_confirm(GtkButton *button, gpointer user_data) {
         return;
     }
     GError *error = NULL;
-    if (!profile_move_to_trash(data_path, &error)) {
+    if (!profile_move_to_trash(cache_path, &error)) {
         gtk_label_set_text(GTK_LABEL(context->status),
-            error ? error->message : "Could not move profile data to Trash.");
+            error ? error->message : "Could not move profile cache to Trash.");
         g_clear_error(&error);
         g_free(data_path);
         g_free(cache_path);
         return;
     }
-    if (!profile_move_to_trash(cache_path, &error)) {
+    if (!profile_move_to_trash(data_path, &error)) {
         gtk_label_set_text(GTK_LABEL(context->status),
             error ? error->message :
-            "Profile data was moved to Trash, but its cache could not be moved.");
+            "The cache was moved to Trash, but profile data could not be moved.");
         g_clear_error(&error);
         g_free(data_path);
         g_free(cache_path);
@@ -1744,6 +1751,13 @@ static void profile_delete_confirm(GtkButton *button, gpointer user_data) {
     g_free(data_path);
     g_free(cache_path);
     gtk_widget_set_sensitive(context->entry, FALSE);
+}
+
+static void profile_delete_dialog_free(gpointer data) {
+    ProfileDeleteDialog *context = data;
+    if (!context) return;
+    g_free(context->profile_name);
+    g_free(context);
 }
 
 static void profile_delete_clicked(GtkButton *button, gpointer user_data) {
@@ -1787,7 +1801,7 @@ static void profile_delete_clicked(GtkButton *button, gpointer user_data) {
     g_signal_connect(remove, "clicked",
         G_CALLBACK(profile_delete_confirm), context);
     g_object_set_data_full(G_OBJECT(window), "delete-context", context,
-        (GDestroyNotify)g_free);
+        profile_delete_dialog_free);
     gtk_window_present(GTK_WINDOW(window));
 }
 
