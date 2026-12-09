@@ -524,6 +524,8 @@ static void bookmark_entry_move_clicked(GtkButton *button, gpointer user_data) {
     g_ptr_array_unref(destinations); g_strfreev(names);
 }
 
+static void show_saved_items(Browser *browser, const char *group, const char *title);
+
 static void bookmark_sort_changed(GObject *object, GParamSpec *pspec,
                                     gpointer user_data) {
     (void)pspec;
@@ -532,24 +534,27 @@ static void bookmark_sort_changed(GObject *object, GParamSpec *pspec,
     SavedListContext *saved = g_object_get_data(G_OBJECT(list), "saved-context");
     guint selected = gtk_drop_down_get_selected(dropdown);
     if (!saved || selected == GTK_INVALID_LIST_POSITION || selected == 0) return;
-    char *folder = bookmark_folder_from_group(saved->browser, saved->group);
-    if (!folder) return;
+    Browser *browser = saved->browser;
+    char *group = g_strdup(saved->group);
+    char *folder = bookmark_folder_from_group(browser, group);
+    if (!folder) { g_free(group); return; }
     GError *error = NULL;
-    if (bookmark_folder_sort(saved->browser->state, folder, selected - 1, &error)) {
-        save_session(saved->browser);
+    if (bookmark_folder_sort(browser->state, folder, selected - 1, &error)) {
+        save_session(browser);
         char *window_title = g_strdup_printf("Bookmarks — %s", folder);
         GtkRoot *root = gtk_widget_get_root(list);
         if (root && GTK_IS_WINDOW(root)) gtk_window_destroy(GTK_WINDOW(root));
-        show_saved_items(saved->browser, saved->group, window_title);
+        show_saved_items(browser, group, window_title);
         g_free(window_title);
-        gtk_label_set_text(GTK_LABEL(saved->browser->status),
+        gtk_label_set_text(GTK_LABEL(browser->status),
                            "Bookmark order updated and saved");
     } else {
-        gtk_label_set_text(GTK_LABEL(saved->browser->status),
+        gtk_label_set_text(GTK_LABEL(browser->status),
             error ? error->message : "Could not sort bookmarks");
     }
     g_clear_error(&error);
     g_free(folder);
+    g_free(group);
 }
 
 static void show_saved_items(Browser *browser, const char *group,
