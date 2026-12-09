@@ -3199,9 +3199,11 @@ static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manag
         if (!g_str_has_suffix(name, ".js")) continue;
         char *path = g_build_filename(browser->userscripts_path, name, NULL);
         char *source = NULL;
+        gsize source_length = 0;
         gboolean enabled = !g_key_file_has_key(browser->state, "userscripts", name, NULL) ||
             g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
-        if (enabled && g_file_get_contents(path, &source, NULL, NULL)) {
+        if (enabled && g_file_get_contents(path, &source, &source_length, NULL) &&
+            userscript_source_is_valid(source, source_length)) {
             char **allow = userscript_allow_list(source);
             char **block = userscript_block_list(source);
             if (allow) {
@@ -3239,10 +3241,14 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
     char *name = g_file_get_basename(file);
     char *file_path = g_file_get_path(file);
     char *contents = NULL;
+    gsize contents_length = 0;
     char *destination = name ? g_build_filename(browser->userscripts_path, name, NULL) : NULL;
     if (!name || !g_str_has_suffix(name, ".js") || !file_path ||
-        !g_file_get_contents(file_path, &contents, NULL, &error)) {
+        !g_file_get_contents(file_path, &contents, &contents_length, &error)) {
         gtk_label_set_text(GTK_LABEL(browser->status), "Choose a readable .js userscript");
+    } else if (!userscript_source_is_valid(contents, contents_length)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            "Userscript must be valid UTF-8 text no larger than 2 MiB");
     } else {
         char **patterns = userscript_allow_list(contents);
         if (!patterns) {
