@@ -20,6 +20,7 @@ executable(
   'src/main.c',
   'src/passwords.c',
   'src/filters.c',
+  'src/userscripts.c',
   dependencies: [gtk, webkit, secret, soup],
   install: true,
   install_dir: get_option('bindir'),
@@ -39,3 +40,12 @@ filter_tests = executable(
   dependencies: [dependency('glib-2.0')],
 )
 test('ABP filter subset parser', filter_tests)
+
+userscript_tests = executable(
+  'userscript-tests',
+  'tests/userscript_tests.c',
+  'src/userscripts.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('glib-2.0')],
+)
+test('userscript match parser', userscript_tests)
