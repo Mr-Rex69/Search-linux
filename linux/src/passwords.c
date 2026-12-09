@@ -68,6 +68,68 @@ gboolean passwords_delete_profile(const char *profile_name, GError **error) {
                                       "profile", profile_name, NULL);
 }
 
+/*
+ * Move credentials only after every destination item has been stored. If any
+ * item cannot be read or copied, the source entries are retained so a failed
+ * profile rename never destroys the only copy of a saved password.
+ */
+gboolean passwords_rename_profile(const char *old_name, const char *new_name,
+                                  GError **error) {
+    if (!old_name || !*old_name || !new_name || !*new_name ||
+        g_str_equal(old_name, "default") || g_str_equal(new_name, "default") ||
+        g_str_equal(old_name, new_name)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "Invalid profile credential rename.");
+        return FALSE;
+    }
+
+    GList *items = secret_password_search_sync(
+        &profile_password_schema,
+        SECRET_SEARCH_ALL | SECRET_SEARCH_LOAD_SECRETS,
+        NULL, error, "profile", old_name, NULL);
+    if (error && *error) return FALSE;
+
+    gboolean copied = TRUE;
+    for (GList *node = items; node; node = node->next) {
+        SecretRetrievable *item = SECRET_RETRIEVABLE(node->data);
+        GHashTable *source_attributes = secret_retrievable_get_attributes(item);
+        GHashTable *target_attributes = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, g_free);
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, source_attributes);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            g_hash_table_insert(target_attributes, g_strdup(key),
+                                g_strdup(value));
+        }
+        g_hash_table_replace(target_attributes, g_strdup("profile"),
+                             g_strdup(new_name));
+
+        SecretValue *secret = secret_retrievable_retrieve_secret_sync(item,
+                                                                       NULL,
+                                                                       error);
+        if (!secret) {
+            copied = FALSE;
+        } else {
+            const char *label = secret_retrievable_get_label(item);
+            copied = secret_password_storev_binary_sync(
+                &profile_password_schema, target_attributes, NULL,
+                label && *label ? label : "Search Linux saved login",
+                secret, NULL, error);
+            secret_value_unref(secret);
+        }
+        g_hash_table_unref(target_attributes);
+        if (!copied) break;
+    }
+
+    g_list_free_full(items, g_object_unref);
+    if (!copied) return FALSE;
+
+    /* Source entries are removed only after all destination writes succeed. */
+    return secret_password_clear_sync(&profile_password_schema, NULL, error,
+                                      "profile", old_name, NULL);
+}
+
 typedef struct {
     GtkWidget *status;
     GtkWidget *password;
