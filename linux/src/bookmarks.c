@@ -151,3 +151,106 @@ GPtrArray *bookmark_html_import(const char *html, GError **error) {
     }
     return folders;
 }
+
+static char **folder_names(GKeyFile *state, gsize *count) {
+    return g_key_file_get_string_list(state, "bookmark-folders", "names", count, NULL);
+}
+static gboolean folder_name_exists(char **names, gsize count, const char *name) {
+    for (gsize i = 0; names && i < count; i++)
+        if (g_ascii_strcasecmp(names[i], name) == 0) return TRUE;
+    return FALSE;
+}
+static void set_folder_names(GKeyFile *state, GPtrArray *names) {
+    g_ptr_array_add(names, NULL);
+    g_key_file_set_string_list(state, "bookmark-folders", "names",
+        (const gchar * const *)names->pdata, names->len - 1);
+}
+static char *folder_group_name(const char *name) {
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, name, -1);
+    char *group = g_strdup_printf("bookmark-folder-%s", hash);
+    g_free(hash);
+    return group;
+}
+gboolean bookmark_folder_rename(GKeyFile *state, const char *old_name,
+                                const char *new_name, GError **error) {
+    char *clean = g_strdup(new_name ? new_name : "");
+    g_strstrip(clean);
+    if (!state || !old_name || !*old_name || !*clean) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "Folder names cannot be empty");
+        g_free(clean); return FALSE;
+    }
+    if (g_ascii_strcasecmp(old_name, "Bookmarks") == 0) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "The default Bookmarks folder cannot be renamed");
+        g_free(clean); return FALSE;
+    }
+    gsize count = 0;
+    char **names = folder_names(state, &count);
+    if (!folder_name_exists(names, count, old_name)) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_NOT_FOUND,
+                            "Bookmark folder was not found");
+        g_strfreev(names); g_free(clean); return FALSE;
+    }
+    if (folder_name_exists(names, count, clean)) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_EXISTS,
+                            "A folder with that name already exists");
+        g_strfreev(names); g_free(clean); return FALSE;
+    }
+    char *old_group = folder_group_name(old_name);
+    char *new_group = folder_group_name(clean);
+    gsize url_count = 0;
+    char **urls = g_key_file_get_string_list(state, old_group, "items", &url_count, NULL);
+    if (url_count)
+        g_key_file_set_string_list(state, new_group, "items",
+            (const gchar * const *)urls, url_count);
+    g_key_file_remove_group(state, old_group, NULL);
+    GPtrArray *updated = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < count; i++)
+        g_ptr_array_add(updated, g_strdup(g_strcmp0(names[i], old_name) == 0 ? clean : names[i]));
+    set_folder_names(state, updated);
+    g_ptr_array_unref(updated); g_strfreev(urls); g_strfreev(names);
+    g_free(old_group); g_free(new_group); g_free(clean);
+    return TRUE;
+}
+gboolean bookmark_folder_delete(GKeyFile *state, const char *name, GError **error) {
+    if (!state || !name || !*name || g_ascii_strcasecmp(name, "Bookmarks") == 0) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "The default Bookmarks folder cannot be deleted");
+        return FALSE;
+    }
+    gsize count = 0;
+    char **names = folder_names(state, &count);
+    if (!folder_name_exists(names, count, name)) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_NOT_FOUND,
+                            "Bookmark folder was not found");
+        g_strfreev(names); return FALSE;
+    }
+    char *source_group = folder_group_name(name);
+    char *default_group = folder_group_name("Bookmarks");
+    gsize source_count = 0, default_count = 0;
+    char **source_urls = g_key_file_get_string_list(state, source_group, "items", &source_count, NULL);
+    char **default_urls = g_key_file_get_string_list(state, default_group, "items", &default_count, NULL);
+    GPtrArray *merged = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < default_count; i++) g_ptr_array_add(merged, g_strdup(default_urls[i]));
+    for (gsize i = 0; i < source_count; i++) {
+        gboolean duplicate = FALSE;
+        for (guint j = 0; j < merged->len; j++)
+            if (g_strcmp0(g_ptr_array_index(merged, j), source_urls[i]) == 0) duplicate = TRUE;
+        if (!duplicate) g_ptr_array_add(merged, g_strdup(source_urls[i]));
+    }
+    if (merged->len)
+        g_key_file_set_string_list(state, default_group, "items",
+            (const gchar * const *)merged->pdata, merged->len);
+    else
+        g_key_file_remove_key(state, default_group, "items", NULL);
+    g_key_file_remove_group(state, source_group, NULL);
+    GPtrArray *updated = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; i < count; i++)
+        if (g_strcmp0(names[i], name) != 0) g_ptr_array_add(updated, g_strdup(names[i]));
+    set_folder_names(state, updated);
+    g_ptr_array_unref(updated); g_ptr_array_unref(merged);
+    g_strfreev(source_urls); g_strfreev(default_urls); g_strfreev(names);
+    g_free(source_group); g_free(default_group);
+    return TRUE;
+}
