@@ -2979,13 +2979,17 @@ static char *extension_runtime_bootstrap(const char *extension_id,
         "const local=Object.freeze({get:keys=>storageCall('get',{keys:keys==null?null:typeof keys==='string'?keys:Array.isArray(keys)?keys:Object.keys(keys)}).then(v=>{if(keys&&typeof keys==='object'&&!Array.isArray(keys))for(const k of Object.keys(keys))if(!(k in v))v[k]=keys[k];return v;}),"
         "set:items=>storageCall('set',{items}),remove:keys=>storageCall('remove',{keys}),clear:()=>storageCall('clear')});"
         "const storage=Object.freeze({local,onChanged:Object.freeze({addListener:fn=>{if(typeof fn==='function')changed.push(fn)},removeListener:fn=>{const i=changed.indexOf(fn);if(i>=0)changed.splice(i,1)}})});"
+        "const nativeCall=(op,payload={})=>{const h=bridge();if(!h)return Promise.reject(new Error('Extension bridge unavailable'));"
+        "return h.postMessage(Object.assign({op},payload)).then(r=>{if(!r||!r.ok)throw new Error(r&&r.error||'Extension request failed');return r.value||{};});};"
         "const onMessage={addListener:fn=>{if(typeof fn==='function'&&!messageListeners.includes(fn))messageListeners.push(fn)},removeListener:fn=>{const i=messageListeners.indexOf(fn);if(i>=0)messageListeners.splice(i,1)},hasListener:fn=>messageListeners.includes(fn),hasListeners:()=>messageListeners.length>0};"
-        "const runtime={id,getManifest:()=>JSON.parse(JSON.stringify(manifest)),onMessage,sendMessage:message=>new Promise((resolve,reject)=>{let settled=false,pending=false;"
-        "const respond=value=>{if(!settled){settled=true;resolve(value)}};for(const fn of messageListeners.slice()){try{const result=fn(message,{id},respond);"
-        "if(result&&typeof result.then==='function'){pending=true;result.then(value=>{if(value!==undefined)respond(value)},reject)}"
-        "else if(result===true)pending=true;else if(result!==undefined)respond(result)}catch(error){reject(error);return}}"
-        "if(!pending&&!settled)resolve(undefined)})};"
+        "const dispatchMessage=(message,sender)=>{for(const fn of messageListeners.slice()){try{const result=fn(message,sender||{id},()=>{});if(result&&typeof result.then==='function')result.catch(()=>{});}catch(e){}}};"
+        "const runtime={id,getManifest:()=>JSON.parse(JSON.stringify(manifest)),onMessage,_dispatchMessage:dispatchMessage,"
+        "sendMessage:message=>nativeCall('runtime-sendMessage',{message}).then(()=>undefined)};"
         "const api={runtime};if(Array.isArray(manifest.permissions)&&manifest.permissions.includes('storage'))api.storage=storage;"
+        "if(Array.isArray(manifest.permissions)&&manifest.permissions.includes('tabs'))api.tabs=Object.freeze({"
+        "query:queryInfo=>nativeCall('tabs-query',{queryInfo:queryInfo||{}}).then(v=>v.tabs||[]),"
+        "getCurrent:()=>nativeCall('tabs-getCurrent').then(v=>v.tab),"
+        "sendMessage:(tabId,message)=>nativeCall('tabs-sendMessage',{tabId,message}).then(()=>undefined)});"
         "if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
         "if(!globalThis.browser)Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
         "})();", id_literal, manifest_literal, bridge_literal);
@@ -3357,25 +3361,18 @@ static void apply_browser_extensions(Browser *browser,
                 for (guint p = 0; p < json_array_get_length(permissions); p++) {
                     JsonNode *permission = json_array_get_element(permissions, p);
                     if (JSON_NODE_HOLDS_VALUE(permission) &&
-                        json_node_get_value_type(permission) == G_TYPE_STRING &&
-                        g_strcmp0(json_node_get_string(permission), "storage") == 0) {
-                        storage_permission = TRUE;
+                        json_node_get_value_type(permission) == G_TYPE_STRING) {
+                        const char *permission_name = json_node_get_string(permission);
+                        if (g_strcmp0(permission_name, "storage") == 0)
+                            storage_permission = TRUE;
+                        else if (g_strcmp0(permission_name, "tabs") == 0)
+                            tabs_permission = TRUE;
                     }
-                    if (JSON_NODE_HOLDS_VALUE(permission) &&
-                        json_node_get_value_type(permission) == G_TYPE_STRING &&
-                        g_strcmp0(json_node_get_string(permission), "tabs") == 0)
-                        tabs_permission = TRUE;
                     if (storage_permission && tabs_permission) break;
-                    /* Continue scanning declared permissions. */
-                    if (FALSE) {
-                        storage_permission = TRUE;
-                        break;
-                    }
                 }
             }
         }
-        if (storage_permission || tabs_permission)
-            register_extension_bridge(browser, manager, extension_id);
+        register_extension_bridge(browser, manager, extension_id);
         if (!json_object_has_member(root, "content_scripts")) {
             g_object_unref(parser);
             continue;
