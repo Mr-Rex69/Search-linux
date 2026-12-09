@@ -65,8 +65,8 @@ static void test_mixed_valid_invalid(void) {
 static void test_exclude_patterns(void) {
     const char *expected[] = { "https://ads.example/*", "http://tracker.example/*", NULL };
     char **actual = userscript_block_list(
-        "// @match https://site.example/*\\n"
-        "// @exclude https://ads.example/*\\n"
+        "// @match https://site.example/*\n"
+        "// @exclude https://ads.example/*\n"
         "// @exclude http://tracker.example/*");
     g_assert_nonnull(actual);
     for (gsize i = 0; expected[i]; i++)
