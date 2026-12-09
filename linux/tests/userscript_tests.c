@@ -101,19 +101,19 @@ static void test_run_at_metadata(void) {
 
 static void test_repeated_metadata_values(void) {
     char **grants = userscript_metadata_values(
-        "// @grant GM_getValue\\n// @grant GM_setValue\\n// @grant none\\n", "grant");
+        "// @grant GM_getValue\n// @grant GM_setValue\n// @grant none\n", "grant");
     g_assert_nonnull(grants);
     g_assert_cmpstr(grants[0], ==, "GM_getValue");
     g_assert_cmpstr(grants[1], ==, "GM_setValue");
     g_assert_cmpstr(grants[2], ==, "none");
     g_assert_null(grants[3]);
     g_strfreev(grants);
-    g_assert_null(userscript_metadata_values("// @name Example\\n", "grant"));
+    g_assert_null(userscript_metadata_values("// @name Example\n", "grant"));
     g_assert_null(userscript_metadata_values(NULL, "grant"));
 }
 
 static void test_source_validation(void) {
-    const char valid[] = "// @name Example\\nconsole.log('ok');";
+    const char valid[] = "// @name Example\nconsole.log('ok');";
     const char invalid_utf8[] = { (char)0xff, 0 };
     const char embedded_nul[] = { 'a', 0, 'b' };
     g_assert_true(userscript_source_is_valid(valid, sizeof(valid) - 1));
