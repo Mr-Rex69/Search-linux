@@ -2413,7 +2413,9 @@ static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manag
         if (!g_str_has_suffix(name, ".js")) continue;
         char *path = g_build_filename(browser->userscripts_path, name, NULL);
         char *source = NULL;
-        if (g_file_get_contents(path, &source, NULL, NULL)) {
+        gboolean enabled = !g_key_file_has_key(browser->state, "userscripts", name, NULL) ||
+            g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
+        if (enabled && g_file_get_contents(path, &source, NULL, NULL)) {
             char **allow = userscript_allow_list(source);
             if (allow) {
                 WebKitUserScript *script = webkit_user_script_new(source,
@@ -2445,7 +2447,7 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
     char *file_path = g_file_get_path(file);
     char *contents = NULL;
     char *destination = name ? g_build_filename(browser->userscripts_path, name, NULL) : NULL;
-    if (!name || !g_str_has_suffix(name, ".js") ||
+    if (!name || !g_str_has_suffix(name, ".js") || !file_path ||
         !g_file_get_contents(file_path, &contents, NULL, &error)) {
         gtk_label_set_text(GTK_LABEL(browser->status), "Choose a readable .js userscript");
     } else if (!strstr(contents, "// @match ")) {
@@ -2453,6 +2455,7 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
     } else if (!g_file_set_contents(destination, contents, -1, &error)) {
         gtk_label_set_text(GTK_LABEL(browser->status), error->message);
     } else {
+        g_key_file_set_boolean(browser->state, "userscripts", name, TRUE);
         int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
         for (int i = 0; i < count; i++) {
             GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
@@ -2471,6 +2474,116 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
     }
     g_clear_error(&error); g_free(contents); g_free(destination); g_free(file_path);
     g_free(name); g_object_unref(file); g_object_unref(source);
+}
+
+
+typedef struct { Browser *browser; char *filename; } UserScriptAction;
+
+static void user_script_action_free(gpointer data) {
+    UserScriptAction *action = data;
+    if (!action) return;
+    g_free(action->filename);
+    g_free(action);
+}
+
+static void refresh_user_scripts(Browser *browser) {
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager) {
+            webkit_user_content_manager_remove_all_scripts(manager);
+            apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(page)));
+        }
+    }
+    if (browser->split_view) {
+        WebKitWebView *view = WEBKIT_WEB_VIEW(browser->split_view);
+        WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
+        webkit_user_content_manager_remove_all_scripts(manager);
+        apply_user_scripts(browser, manager, view_is_private(view));
+    }
+}
+
+static void user_script_toggle(GtkCheckButton *button, gpointer user_data) {
+    UserScriptAction *action = user_data;
+    g_key_file_set_boolean(action->browser->state, "userscripts", action->filename,
+                           gtk_check_button_get_active(button));
+    save_session(action->browser);
+    refresh_user_scripts(action->browser);
+}
+
+static void user_script_remove(GtkButton *button, gpointer user_data) {
+    UserScriptAction *action = user_data;
+    char *path = g_build_filename(action->browser->userscripts_path, action->filename, NULL);
+    if (g_remove(path) == 0) {
+        g_key_file_remove_key(action->browser->state, "userscripts", action->filename, NULL);
+        save_session(action->browser);
+        GtkWidget *row = g_object_get_data(G_OBJECT(button), "script-row");
+        GtkWidget *parent = row ? gtk_widget_get_parent(row) : NULL;
+        if (parent && GTK_IS_LIST_BOX(parent)) gtk_list_box_remove(GTK_LIST_BOX(parent), row);
+        refresh_user_scripts(action->browser);
+        gtk_label_set_text(GTK_LABEL(action->browser->status), "Userscript removed");
+    } else {
+        gtk_label_set_text(GTK_LABEL(action->browser->status), "Could not remove userscript file");
+    }
+    g_free(path);
+}
+
+static void show_userscript_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Userscripts");
+    gtk_window_set_default_size(GTK_WINDOW(window), 620, 440);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    GtkWidget *description = gtk_label_new(
+        "Enable or disable imported scripts. Scripts run only on declared @match sites, "
+        "at document end, and never in private tabs. Reload pages after changing scripts.");
+    gtk_label_set_wrap(GTK_LABEL(description), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
+    gtk_box_append(GTK_BOX(box), description);
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(box), scroll);
+    GDir *dir = g_dir_open(browser->userscripts_path, 0, NULL);
+    const char *name;
+    while (dir && (name = g_dir_read_name(dir))) {
+        if (!g_str_has_suffix(name, ".js")) continue;
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *toggle = gtk_check_button_new_with_label(name);
+        gboolean enabled = !g_key_file_has_key(browser->state, "userscripts", name, NULL) ||
+            g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), enabled);
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        UserScriptAction *toggle_action = g_new0(UserScriptAction, 1);
+        toggle_action->browser = browser;
+        toggle_action->filename = g_strdup(name);
+        g_signal_connect_data(toggle, "toggled", G_CALLBACK(user_script_toggle),
+                              toggle_action, user_script_action_free, 0);
+        UserScriptAction *remove_action = g_new0(UserScriptAction, 1);
+        remove_action->browser = browser;
+        remove_action->filename = g_strdup(name);
+        g_signal_connect_data(remove, "clicked", G_CALLBACK(user_script_remove),
+                              remove_action, user_script_action_free, 0);
+        g_object_set_data(G_OBJECT(remove), "script-row", row);
+        gtk_widget_set_hexpand(toggle, TRUE);
+        gtk_box_append(GTK_BOX(row), toggle);
+        gtk_box_append(GTK_BOX(row), remove);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    if (dir) g_dir_close(dir);
+    GtkWidget *import = gtk_button_new_with_label("Import userscript…");
+    g_signal_connect(import, "clicked", G_CALLBACK(import_userscript_clicked), browser);
+    gtk_box_append(GTK_BOX(box), import);
+    gtk_window_present(GTK_WINDOW(window));
 }
 
 static void import_userscript_clicked(GtkButton *button, Browser *browser) {
@@ -2752,7 +2865,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
     GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
     GtkWidget *userscripts = gtk_button_new_from_icon_name("application-x-javascript-symbolic");
-    gtk_widget_set_tooltip_text(userscripts, "Import a JavaScript userscript");
+    gtk_widget_set_tooltip_text(userscripts, "Manage JavaScript userscripts");
     GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
     GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
     GtkWidget *settings = gtk_button_new_from_icon_name("emblem-system-symbolic");
@@ -2827,7 +2940,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
     g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
     g_signal_connect(filters, "clicked", G_CALLBACK(show_filter_manager), browser);
-    g_signal_connect(userscripts, "clicked", G_CALLBACK(import_userscript_clicked), browser);
+    g_signal_connect(userscripts, "clicked", G_CALLBACK(show_userscript_manager), browser);
     g_signal_connect(site_permissions, "clicked",
                      G_CALLBACK(show_site_permissions), browser);
     g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
