@@ -2546,7 +2546,8 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
 
 typedef struct { Browser *browser; char *filename; } UserScriptAction;
 
-static void user_script_action_free(gpointer data) {
+static void user_script_action_free(gpointer data, GClosure *closure) {
+    (void)closure;
     UserScriptAction *action = data;
     if (!action) return;
     g_free(action->filename);
