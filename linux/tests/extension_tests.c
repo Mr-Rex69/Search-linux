@@ -97,6 +97,31 @@ static void test_reject_missing_required_fields(void) {
     g_clear_error(&error);
 }
 
+
+static void test_reject_content_script_path_traversal(void) {
+    const char *json =
+        "{\"manifest_version\":3,\"name\":\"Bad path\",\"version\":\"1\","
+        "\"content_scripts\":[{\"matches\":[\"https://example.com/*\"],"
+        "\"js\":[\"../outside.js\"]}]}";
+    GError *error = NULL;
+    g_assert_null(browser_extension_manifest_parse(json, -1, &error));
+    g_assert_error(error, BROWSER_EXTENSION_ERROR,
+                   BROWSER_EXTENSION_ERROR_INVALID_MANIFEST);
+    g_clear_error(&error);
+}
+
+static void test_reject_invalid_run_at(void) {
+    const char *json =
+        "{\"manifest_version\":3,\"name\":\"Bad timing\",\"version\":\"1\","
+        "\"content_scripts\":[{\"matches\":[\"https://example.com/*\"],"
+        "\"js\":[\"content.js\"],\"run_at\":\"before_everything\"}]}";
+    GError *error = NULL;
+    g_assert_null(browser_extension_manifest_parse(json, -1, &error));
+    g_assert_error(error, BROWSER_EXTENSION_ERROR,
+                   BROWSER_EXTENSION_ERROR_INVALID_MANIFEST);
+    g_clear_error(&error);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/extensions/manifest-v3", test_manifest_v3);
@@ -107,5 +132,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/extensions/bad-match-pattern", test_reject_bad_content_script_pattern);
     g_test_add_func("/extensions/malformed-manifest", test_reject_malformed_manifest);
     g_test_add_func("/extensions/missing-required-fields", test_reject_missing_required_fields);
+    g_test_add_func("/extensions/content-script-path-traversal", test_reject_content_script_path_traversal);
+    g_test_add_func("/extensions/invalid-run-at", test_reject_invalid_run_at);
     return g_test_run();
 }
