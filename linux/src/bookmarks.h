@@ -30,6 +30,10 @@ gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
 gboolean bookmark_folder_sort(GKeyFile *state, const char *folder, guint mode,
                               GError **error);
 
+/* Move a bookmark one position up (-1) or down (+1), preserving its title. */
+gboolean bookmark_entry_reorder(GKeyFile *state, const char *folder,
+                                const char *url, gint offset, GError **error);
+
 /* Store a display title alongside an existing bookmark URL. */
 gboolean bookmark_entry_set_title(GKeyFile *state, const char *folder,
                                   const char *url, const char *title,
