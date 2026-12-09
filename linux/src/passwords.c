@@ -252,8 +252,9 @@ static void generate_password(GtkButton *button, gpointer user_data) {
     gtk_editable_set_text(GTK_EDITABLE(dialog->password), generated);
     gtk_label_set_text(GTK_LABEL(dialog->status),
                        "Generated a secure 24-character password. Save it to your keyring.");
+    gsize generated_length = strlen(generated);
     volatile char *wipe = (volatile char *)generated;
-    for (gsize i = 0; i < strlen(generated); i++) wipe[i] = 0;
+    for (gsize i = 0; i < generated_length; i++) wipe[i] = 0;
     g_free(generated);
 }
 
