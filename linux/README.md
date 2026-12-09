@@ -61,7 +61,7 @@ File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG 
 3. Built-in WebKit content-extension filters are compiled and applied. A local-list manager supports import, enable/disable, removal, and startup reload. A restricted ABP parser supports simple domain-block rules (`||domain^` and `||domain^$third-party`). Exceptions, cosmetic rules, other options, and complex ABP syntax are intentionally skipped; full ABP/uBlock compatibility is not claimed. Imported lists can be enabled, disabled, and removed. Remote HTTP(S) lists refresh at startup and cached rules are used if the network is unavailable.
 4. Reader view extracts article headings, paragraphs, lists and quotations while removing common page chrome. Browser settings include search-engine, homepage, new-tab and startup-behavior preferences. PDF viewing is delegated to WebKitGTK when supported, with a downloads-manager fallback for unsupported PDF MIME responses. Downloads manager, split view, pinned tabs, ephemeral private tabs, site permission prompts and popup controls are implemented. PiP depends on WebKitGTK and site support and still needs runtime validation.
 5. Secret Service password storage is implemented for manual save/retrieve/delete. Automatic credential capture, automatic submission and password import/export remain future work.
-6. Extension support investigation against WebKitGTK's supported extension APIs.
+6. Native WebKit web-process extension loading is now wired into the Linux build. A small lifecycle-observer module is installed and loaded by WebKit before page creation; this is an integration foundation, not a general extension manager.
 7. Arch packaging, Flatpak packaging, accessibility and automated tests.
 
 Some macOS-specific services do not have direct Linux equivalents. iCloud sync, Handoff, Apple passkeys/keychain integration and Apple's WebKit extension engine will not be copied; Linux-native alternatives will be evaluated separately.
@@ -71,6 +71,10 @@ Some macOS-specific services do not have direct Linux equivalents. iCloud sync, 
 The Linux implementation should keep browsing data local by default. No analytics, telemetry, or remote account service is planned.
 
 
+
+### Native WebKit extensions
+
+The Linux build now compiles and installs a small native WebKit web-process extension module under the application's library directory. WebKit loads it in its web process, and its initial page-created hook is a smoke-test for the native module ABI and lifecycle. The module currently logs page creation only; it does not add user-facing features. Native modules are trusted compiled code running inside WebKit's web process and must not be treated as safe user-installed plugins. This API is distinct from Chrome/Firefox WebExtensions: Manifest V2/V3 packages, extension stores, background workers, content-script permissions and browser-action popups are not supported. WebKitGTK's migration guide also warns that the web-process extension API may be removed in a future release, so this integration must remain version-checked and may need replacement later. The extension directory can be overridden for development with `SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR`; the installed library path is used by default.
 
 ### Userscripts
 
