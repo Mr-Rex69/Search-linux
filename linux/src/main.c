@@ -6,6 +6,7 @@
 #include "passwords.h"
 #include "filters.h"
 #include "userscripts.h"
+#include "bookmarks.h"
 
 #define APP_ID "com.mrrex.SearchLinux"
 #define SEARCH_URL "https://duckduckgo.com/?q="
@@ -603,6 +604,157 @@ static void bookmark_folder_open(GtkButton *button, gpointer user_data) {
     (void)user_data;
 }
 
+
+static GPtrArray *bookmark_folders_snapshot(Browser *browser) {
+    gsize count = 0;
+    char **names = bookmark_folders_load(browser, &count);
+    GPtrArray *folders = g_ptr_array_new_with_free_func(bookmark_folder_free);
+    for (gsize i = 0; names && i < count; i++) {
+        BookmarkFolder *folder = bookmark_folder_new(names[i]);
+        char *group = bookmark_folder_group(names[i]);
+        gsize url_count = 0;
+        char **urls = g_key_file_get_string_list(browser->state, group,
+                                                   "items", &url_count, NULL);
+        for (gsize j = 0; urls && j < url_count; j++)
+            g_ptr_array_add(folder->urls, g_strdup(urls[j]));
+        g_strfreev(urls);
+        g_free(group);
+        g_ptr_array_add(folders, folder);
+    }
+    g_strfreev(names);
+    return folders;
+}
+
+static void bookmark_export_saved(GObject *source, GAsyncResult *result,
+                                  gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (!file) {
+        if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error);
+        g_object_unref(source);
+        return;
+    }
+    GPtrArray *folders = bookmark_folders_snapshot(browser);
+    char *html = bookmark_html_export(folders);
+    char *path = g_file_get_path(file);
+    if (path && g_file_set_contents(path, html, -1, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Bookmarks exported");
+    } else {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Choose a local file to export bookmarks");
+    }
+    g_clear_error(&error);
+    g_free(path);
+    g_free(html);
+    g_ptr_array_unref(folders);
+    g_object_unref(file);
+    g_object_unref(source);
+}
+
+static void bookmark_export_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Export bookmarks");
+    gtk_file_dialog_set_initial_name(dialog, "bookmarks.html");
+    gtk_file_dialog_save(dialog, GTK_WINDOW(browser->window), NULL,
+                         bookmark_export_saved, browser);
+}
+
+static void bookmark_import_opened(GObject *source, GAsyncResult *result,
+                                   gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (!file) {
+        if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error);
+        g_object_unref(source);
+        return;
+    }
+    char *path = g_file_get_path(file);
+    char *contents = NULL;
+    if (!path || !g_file_get_contents(path, &contents, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Choose a local bookmark HTML file");
+    } else {
+        GPtrArray *imported = bookmark_html_import(contents, &error);
+        if (!imported) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                error ? error->message : "Could not read bookmark file");
+        } else {
+            gsize name_count = 0;
+            char **old_names = bookmark_folders_load(browser, &name_count);
+            GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+            for (gsize i = 0; old_names && i < name_count; i++)
+                g_ptr_array_add(names, g_strdup(old_names[i]));
+            guint added = 0;
+            for (guint i = 0; i < imported->len; i++) {
+                BookmarkFolder *incoming = g_ptr_array_index(imported, i);
+                char *group = bookmark_folder_group(incoming->name);
+                gboolean folder_exists = FALSE;
+                for (gsize j = 0; j < name_count; j++)
+                    if (g_strcmp0(old_names[j], incoming->name) == 0)
+                        folder_exists = TRUE;
+                if (!folder_exists) {
+                    g_ptr_array_add(names, g_strdup(incoming->name));
+                    name_count++;
+                }
+                gsize existing_count = 0;
+                char **existing = g_key_file_get_string_list(browser->state,
+                    group, "items", &existing_count, NULL);
+                GPtrArray *merged = g_ptr_array_new_with_free_func(g_free);
+                for (gsize j = 0; existing && j < existing_count; j++)
+                    g_ptr_array_add(merged, g_strdup(existing[j]));
+                for (guint j = 0; j < incoming->urls->len; j++) {
+                    const char *url = g_ptr_array_index(incoming->urls, j);
+                    gboolean duplicate = FALSE;
+                    for (guint k = 0; k < merged->len; k++)
+                        if (g_strcmp0(g_ptr_array_index(merged, k), url) == 0)
+                            duplicate = TRUE;
+                    if (!duplicate) {
+                        g_ptr_array_add(merged, g_strdup(url));
+                        added++;
+                    }
+                }
+                if (merged->len)
+                    g_key_file_set_string_list(browser->state, group, "items",
+                        (const gchar * const *)merged->pdata, merged->len);
+                g_ptr_array_unref(merged);
+                g_strfreev(existing);
+                g_free(group);
+            }
+            g_ptr_array_add(names, NULL);
+            g_key_file_set_string_list(browser->state, "bookmark-folders", "names",
+                (const gchar * const *)names->pdata, names->len - 1);
+            save_session(browser);
+            char *message = g_strdup_printf("Imported %u new bookmark%s",
+                added, added == 1 ? "" : "s");
+            gtk_label_set_text(GTK_LABEL(browser->status), message);
+            g_free(message);
+            g_ptr_array_unref(names);
+            g_strfreev(old_names);
+            g_ptr_array_unref(imported);
+        }
+    }
+    g_clear_error(&error);
+    g_free(contents);
+    g_free(path);
+    g_object_unref(file);
+    g_object_unref(source);
+}
+
+static void bookmark_import_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Import bookmarks (HTML)");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(browser->window), NULL,
+                         bookmark_import_opened, browser);
+}
+
 static void show_bookmarks(GtkButton *button, Browser *browser) {
     (void)button;
     GtkWidget *window = gtk_window_new();
@@ -615,6 +767,14 @@ static void show_bookmarks(GtkButton *button, Browser *browser) {
     gtk_widget_set_margin_top(root, 12);
     gtk_widget_set_margin_bottom(root, 12);
     gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *transfer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *import = gtk_button_new_with_label("Import HTML…");
+    GtkWidget *export = gtk_button_new_with_label("Export HTML…");
+    gtk_box_append(GTK_BOX(transfer), import);
+    gtk_box_append(GTK_BOX(transfer), export);
+    gtk_box_append(GTK_BOX(root), transfer);
+    g_signal_connect(import, "clicked", G_CALLBACK(bookmark_import_clicked), browser);
+    g_signal_connect(export, "clicked", G_CALLBACK(bookmark_export_clicked), browser);
     GtkWidget *list = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
     gtk_widget_set_vexpand(list, TRUE);
