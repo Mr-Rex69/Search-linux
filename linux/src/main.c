@@ -58,8 +58,10 @@ typedef struct {
     char *path;
     char *filename;
     char *error;
+    char *url;
     gboolean finished;
     gboolean failed;
+    gboolean historical;
     GtkWidget *row;
     GtkWidget *status;
     GtkWidget *progress;
@@ -751,6 +753,61 @@ static const char *privacy_script =
 "const s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);"
 "})();";
 
+
+static char *download_state_group(const char *path) {
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path ? path : "", -1);
+    char *group = g_strdup_printf("download-%s", hash);
+    g_free(hash);
+    return group;
+}
+
+static void persist_download_item(DownloadItem *item) {
+    if (!item || !item->browser || !item->browser->state) return;
+    char *group = download_state_group(item->path);
+    g_key_file_set_string(item->browser->state, group, "filename",
+                          item->filename ? item->filename : "Download");
+    g_key_file_set_string(item->browser->state, group, "path",
+                          item->path ? item->path : "");
+    g_key_file_set_string(item->browser->state, group, "url",
+                          item->url ? item->url : "");
+    g_key_file_set_boolean(item->browser->state, group, "finished", item->finished);
+    g_key_file_set_boolean(item->browser->state, group, "failed", item->failed);
+    g_key_file_set_string(item->browser->state, group, "error",
+                          item->error ? item->error : "");
+    gsize length = 0;
+    char *data = g_key_file_to_data(item->browser->state, &length, NULL);
+    if (data) {
+        g_file_set_contents(item->browser->state_path, data, (gssize)length, NULL);
+        g_free(data);
+    }
+    g_free(group);
+}
+
+static void load_download_history(Browser *browser) {
+    gsize count = 0;
+    char **groups = g_key_file_get_groups(browser->state, &count);
+    for (gsize i = 0; groups && i < count; i++) {
+        if (!g_str_has_prefix(groups[i], "download-")) continue;
+        DownloadItem *item = g_new0(DownloadItem, 1);
+        item->browser = browser;
+        item->historical = TRUE;
+        item->filename = g_key_file_get_string(browser->state, groups[i], "filename", NULL);
+        item->path = g_key_file_get_string(browser->state, groups[i], "path", NULL);
+        item->url = g_key_file_get_string(browser->state, groups[i], "url", NULL);
+        item->finished = g_key_file_get_boolean(browser->state, groups[i], "finished", NULL);
+        item->failed = g_key_file_get_boolean(browser->state, groups[i], "failed", NULL);
+        item->error = g_key_file_get_string(browser->state, groups[i], "error", NULL);
+        if (!item->finished && !item->failed) {
+            item->failed = TRUE;
+            g_free(item->error);
+            item->error = g_strdup("Interrupted before completion");
+            persist_download_item(item);
+        }
+        g_ptr_array_add(browser->downloads, item);
+    }
+    g_strfreev(groups);
+}
+
 static void download_item_update(DownloadItem *item) {
     if (!item) return;
     if (item->status) {
@@ -759,6 +816,8 @@ static void download_item_update(DownloadItem *item) {
             text = g_strdup_printf("Failed: %s", item->error ? item->error : "Download failed");
         else if (item->finished)
             text = g_strdup("Completed");
+        else if (item->historical)
+            text = g_strdup("Interrupted");
         else
             text = g_strdup_printf("Downloading · %.0f%%",
                 webkit_download_get_estimated_progress(item->download) * 100.0);
@@ -767,7 +826,8 @@ static void download_item_update(DownloadItem *item) {
     }
     if (item->progress) {
         double fraction = item->finished ? 1.0 :
-            (item->failed ? 0.0 : webkit_download_get_estimated_progress(item->download));
+            (item->failed || item->historical ? 0.0 :
+             webkit_download_get_estimated_progress(item->download));
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(item->progress),
                                       CLAMP(fraction, 0.0, 1.0));
         if (!item->finished && !item->failed)
@@ -794,6 +854,7 @@ static void download_item_free(gpointer data) {
     g_free(item->path);
     g_free(item->filename);
     g_free(item->error);
+    g_free(item->url);
     g_free(item);
 }
 
@@ -807,6 +868,7 @@ static void download_received_data(WebKitDownload *download, guint64 data_length
 static void download_finished(WebKitDownload *download, DownloadItem *item) {
     (void)download;
     item->finished = TRUE;
+    persist_download_item(item);
     download_item_update(item);
     gtk_label_set_text(GTK_LABEL(item->browser->status), "Download completed");
 }
@@ -817,6 +879,8 @@ static gboolean download_failed(WebKitDownload *download, GError *error,
     item->failed = TRUE;
     g_free(item->error);
     item->error = g_strdup(error ? error->message : "Unknown error");
+    item->historical = TRUE;
+    persist_download_item(item);
     download_item_update(item);
     gtk_label_set_text(GTK_LABEL(item->browser->status),
                        error ? error->message : "Download failed");
@@ -826,7 +890,7 @@ static gboolean download_failed(WebKitDownload *download, GError *error,
 static void cancel_download(GtkButton *button, gpointer user_data) {
     (void)button;
     DownloadItem *item = user_data;
-    if (item && !item->finished && !item->failed)
+    if (item && !item->finished && !item->failed && !item->historical)
         webkit_download_cancel(item->download);
 }
 
@@ -988,6 +1052,8 @@ static void download_started(WebKitNetworkSession *session, WebKitDownload *down
     if (!browser->downloads)
         browser->downloads = g_ptr_array_new_with_free_func(download_item_free);
     g_ptr_array_add(browser->downloads, item);
+    item->url = g_strdup(download_uri ? download_uri : "");
+    persist_download_item(item);
     g_signal_connect(download, "received-data",
                      G_CALLBACK(download_received_data), item);
     g_signal_connect(download, "finished", G_CALLBACK(download_finished), item);
@@ -2977,6 +3043,7 @@ int main(int argc, char **argv) {
     g_mkdir_with_parents(data_dir, 0700);
     browser.state_path = g_build_filename(data_dir, "state.ini", NULL);
     g_key_file_load_from_file(browser.state, browser.state_path, G_KEY_FILE_KEEP_COMMENTS, NULL);
+    load_download_history(&browser);
     browser.allow_popups = g_key_file_get_boolean(browser.state,
         "settings", "allow-popups", NULL);
     browser.search_engine = g_key_file_get_string(browser.state,
