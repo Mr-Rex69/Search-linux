@@ -3284,8 +3284,8 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
     gtk_widget_set_margin_bottom(box, 12);
     gtk_window_set_child(GTK_WINDOW(window), box);
     GtkWidget *description = gtk_label_new(
-        "Enable or disable imported scripts. Scripts run only on declared @match sites, "
-        "at document end, and never in private tabs. Reload pages after changing scripts.");
+        "Enable or disable imported scripts. Scripts run on declared @match sites at their "
+        "configured document start/end timing, and never in private tabs. Reload pages after changes.");
     gtk_label_set_wrap(GTK_LABEL(description), TRUE);
     gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
     gtk_box_append(GTK_BOX(box), description);
@@ -3300,13 +3300,27 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
     while (dir && (name = g_dir_read_name(dir))) {
         if (!g_str_has_suffix(name, ".js")) continue;
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        GtkWidget *toggle = gtk_check_button_new_with_label(name);
+        char *script_path = g_build_filename(browser->userscripts_path, name, NULL);
+        char *script_source = NULL;
+        char *script_title = NULL;
+        char *script_version = NULL;
+        char *script_description = NULL;
+        if (g_file_get_contents(script_path, &script_source, NULL, NULL)) {
+            script_title = userscript_metadata_value(script_source, "name");
+            script_version = userscript_metadata_value(script_source, "version");
+            script_description = userscript_metadata_value(script_source, "description");
+        }
+        char *display_label = script_title
+            ? (script_version ? g_strdup_printf("%s (%s)", script_title, script_version)
+                              : g_strdup(script_title))
+            : g_strdup(name);
+        GtkWidget *toggle = gtk_check_button_new_with_label(display_label);
+        if (script_description)
+            gtk_widget_set_tooltip_text(toggle, script_description);
         gboolean enabled = !g_key_file_has_key(browser->state, "userscripts", name, NULL) ||
             g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), enabled);
         GtkWidget *remove = gtk_button_new_with_label("Remove");
-        char *script_path = g_build_filename(browser->userscripts_path, name, NULL);
-        char *script_source = NULL;
         char *timing_label = NULL;
         if (g_file_get_contents(script_path, &script_source, NULL, NULL)) {
             timing_label = g_strdup(userscript_run_at(script_source) ==
@@ -3320,6 +3334,10 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         gtk_widget_set_valign(timing, GTK_ALIGN_CENTER);
         g_free(script_path);
         g_free(script_source);
+        g_free(script_title);
+        g_free(script_version);
+        g_free(script_description);
+        g_free(display_label);
         g_free(timing_label);
         UserScriptAction *toggle_action = g_new0(UserScriptAction, 1);
         toggle_action->browser = browser;
