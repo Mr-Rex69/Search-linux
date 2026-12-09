@@ -188,12 +188,12 @@ gboolean bookmark_folder_rename(GKeyFile *state, const char *old_name,
     gsize count = 0;
     char **names = folder_names(state, &count);
     if (!folder_name_exists(names, count, old_name)) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
                             "Bookmark folder was not found");
         g_strfreev(names); g_free(clean); return FALSE;
     }
     if (folder_name_exists(names, count, clean)) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_EXISTS,
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
                             "A folder with that name already exists");
         g_strfreev(names); g_free(clean); return FALSE;
     }
@@ -222,7 +222,7 @@ gboolean bookmark_folder_delete(GKeyFile *state, const char *name, GError **erro
     gsize count = 0;
     char **names = folder_names(state, &count);
     if (!folder_name_exists(names, count, name)) {
-        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_NOT_FOUND,
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
                             "Bookmark folder was not found");
         g_strfreev(names); return FALSE;
     }
