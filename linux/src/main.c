@@ -3032,7 +3032,9 @@ static gboolean extension_storage_save(Browser *browser, const char *extension_i
     JsonGenerator *generator = json_generator_new();
     json_generator_set_root(generator, root);
     char *contents = json_generator_to_data(generator, NULL);
-    if (ok && contents) ok = g_file_set_contents(path, contents, -1, NULL);
+    if (ok && contents && strlen(contents) <= 5 * 1024 * 1024)
+        ok = g_file_set_contents(path, contents, -1, NULL);
+    else if (ok) ok = FALSE;
     if (ok) ok = g_chmod(path, 0600) == 0;
     g_free(contents);
     g_object_unref(generator);
@@ -3077,9 +3079,11 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
         return TRUE;
     }
     JsonObject *request = json_node_get_object(json_parser_get_root(parser));
-    const char *operation = json_object_get_string_member_with_default(request, "op", "");
+    const char *operation = json_object_has_member(request, "op")
+        ? json_object_get_string_member(request, "op") : "";
     JsonObject *store = extension_storage_load(context->browser, context->extension_id);
     JsonObject *changes = json_object_new();
+    JsonObject *values = json_object_new();
     gboolean changed = FALSE;
     gboolean ok = TRUE;
 
@@ -3091,7 +3095,7 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
                    json_node_get_value_type(keys) == G_TYPE_STRING) {
             const char *key = json_node_get_string(keys);
             JsonNode *value = json_object_get_member(store, key);
-            if (value) json_object_set_member(changes, key, json_node_copy(value));
+            if (value) json_object_set_member(values, key, json_node_copy(value));
         } else if (JSON_NODE_HOLDS_ARRAY(keys)) {
             JsonArray *array = json_node_get_array(keys);
             for (guint i = 0; i < json_array_get_length(array); i++) {
@@ -3100,7 +3104,7 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
                     json_node_get_value_type(item) != G_TYPE_STRING) continue;
                 const char *key = json_node_get_string(item);
                 JsonNode *value = json_object_get_member(store, key);
-                if (value) json_object_set_member(changes, key, json_node_copy(value));
+                if (value) json_object_set_member(values, key, json_node_copy(value));
             }
         } else {
             ok = FALSE;
@@ -3176,7 +3180,8 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
     JsonObject *response = json_object_new();
     json_object_set_boolean_member(response, "ok", ok);
     json_object_set_object_member(response, "value",
-        g_str_equal(operation, "get") ? json_object_ref(changes) : json_object_new());
+        g_str_equal(operation, "get") ? values : json_object_new());
+    if (!g_str_equal(operation, "get")) json_object_unref(values);
     json_object_set_object_member(response, "changes", changes);
     JsonNode *response_root = json_node_new(JSON_NODE_OBJECT);
     json_node_take_object(response_root, response);
