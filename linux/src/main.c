@@ -3305,6 +3305,22 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
             g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), enabled);
         GtkWidget *remove = gtk_button_new_with_label("Remove");
+        char *script_path = g_build_filename(browser->userscripts_path, name, NULL);
+        char *script_source = NULL;
+        char *timing_label = NULL;
+        if (g_file_get_contents(script_path, &script_source, NULL, NULL)) {
+            timing_label = g_strdup(userscript_run_at(script_source) ==
+                USERSCRIPT_RUN_AT_DOCUMENT_START ? "Document start" : "Document end");
+        } else {
+            timing_label = g_strdup("Unavailable");
+        }
+        GtkWidget *timing = gtk_label_new(timing_label);
+        gtk_widget_set_tooltip_text(timing,
+            "WebKitGTK injection timing from userscript @run-at metadata");
+        gtk_widget_set_valign(timing, GTK_ALIGN_CENTER);
+        g_free(script_path);
+        g_free(script_source);
+        g_free(timing_label);
         UserScriptAction *toggle_action = g_new0(UserScriptAction, 1);
         toggle_action->browser = browser;
         toggle_action->filename = g_strdup(name);
@@ -3318,6 +3334,7 @@ static void show_userscript_manager(GtkButton *button, Browser *browser) {
         g_object_set_data(G_OBJECT(remove), "script-row", row);
         gtk_widget_set_hexpand(toggle, TRUE);
         gtk_box_append(GTK_BOX(row), toggle);
+        gtk_box_append(GTK_BOX(row), timing);
         gtk_box_append(GTK_BOX(row), remove);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
     }
