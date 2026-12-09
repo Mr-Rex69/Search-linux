@@ -3190,28 +3190,35 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
     if (!name || !g_str_has_suffix(name, ".js") || !file_path ||
         !g_file_get_contents(file_path, &contents, NULL, &error)) {
         gtk_label_set_text(GTK_LABEL(browser->status), "Choose a readable .js userscript");
-    } else if (!userscript_allow_list(contents)) {
-        gtk_label_set_text(GTK_LABEL(browser->status),
-            "Userscript needs a valid HTTP(S) // @match pattern");
-    } else if (!g_file_set_contents(destination, contents, -1, &error)) {
-        gtk_label_set_text(GTK_LABEL(browser->status), error->message);
     } else {
-        g_key_file_set_boolean(browser->state, "userscripts", name, TRUE);
-        int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
-        for (int i = 0; i < count; i++) {
-            GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
-            WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
-            if (manager) {
-                webkit_user_content_manager_remove_all_scripts(manager);
-                apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(page)));
+        char **patterns = userscript_allow_list(contents);
+        if (!patterns) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                "Userscript needs a valid HTTP(S) // @match pattern");
+        } else if (g_file_test(destination, G_FILE_TEST_EXISTS)) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                "A userscript with that filename is already installed");
+        } else if (!g_file_set_contents(destination, contents, -1, &error)) {
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        } else {
+            g_key_file_set_boolean(browser->state, "userscripts", name, TRUE);
+            int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+            for (int i = 0; i < count; i++) {
+                GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+                WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+                if (manager) {
+                    webkit_user_content_manager_remove_all_scripts(manager);
+                    apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(page)));
+                }
             }
+            if (browser->split_view) {
+                WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
+                webkit_user_content_manager_remove_all_scripts(manager);
+                apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(browser->split_view)));
+            }
+            gtk_label_set_text(GTK_LABEL(browser->status), "Userscript imported; reload matching pages to apply it");
         }
-        if (browser->split_view) {
-            WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
-            webkit_user_content_manager_remove_all_scripts(manager);
-            apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(browser->split_view)));
-        }
-        gtk_label_set_text(GTK_LABEL(browser->status), "Userscript imported; reload matching pages to apply it");
+        g_strfreev(patterns);
     }
     g_clear_error(&error); g_free(contents); g_free(destination); g_free(file_path);
     g_free(name); g_object_unref(file); g_object_unref(source);
