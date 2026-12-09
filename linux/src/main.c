@@ -2999,6 +2999,27 @@ static void apply_browser_extensions(Browser *browser,
             }
             const char *run_at = json_object_has_member(entry, "run_at")
                 ? json_object_get_string_member(entry, "run_at") : "document_idle";
+            if (g_strcmp0(run_at, "document_start") != 0 &&
+                g_strcmp0(run_at, "document_end") != 0 &&
+                g_strcmp0(run_at, "document_idle") != 0) {
+                g_strfreev(matches);
+                g_strfreev(excludes);
+                continue;
+            }
+            gboolean all_frames = FALSE;
+            if (json_object_has_member(entry, "all_frames")) {
+                JsonNode *all_frames_node = json_object_get_member(entry, "all_frames");
+                if (!JSON_NODE_HOLDS_VALUE(all_frames_node) ||
+                    json_node_get_value_type(all_frames_node) != G_TYPE_BOOLEAN) {
+                    g_strfreev(matches);
+                    g_strfreev(excludes);
+                    continue;
+                }
+                all_frames = json_node_get_boolean(all_frames_node);
+            }
+            WebKitUserContentInjectedFrames frames = all_frames
+                ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES
+                : WEBKIT_USER_CONTENT_INJECT_TOP_FRAME;
             WebKitUserScriptInjectionTime timing =
                 g_strcmp0(run_at, "document_start") == 0
                 ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
@@ -3009,8 +3030,8 @@ static void apply_browser_extensions(Browser *browser,
                 char *source = extension_load_resource(extension_root, js_files[j]);
                 if (source) {
                     WebKitUserScript *script = webkit_user_script_new_for_world(
-                        source, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, timing,
-                        "SearchLinuxExtension", (const char * const *)matches,
+                        source, frames, timing,
+                        extension_id, (const char * const *)matches,
                         (const char * const *)excludes);
                     webkit_user_content_manager_add_script(manager, script);
                     webkit_user_script_unref(script);
@@ -3022,8 +3043,8 @@ static void apply_browser_extensions(Browser *browser,
                 char *source = extension_load_resource(extension_root, css_files[j]);
                 if (source) {
                     WebKitUserStyleSheet *style = webkit_user_style_sheet_new_for_world(
-                        source, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                        WEBKIT_USER_STYLE_LEVEL_AUTHOR, "SearchLinuxExtension",
+                        source, frames,
+                        WEBKIT_USER_STYLE_LEVEL_AUTHOR, extension_id,
                         (const char * const *)matches, (const char * const *)excludes);
                     webkit_user_content_manager_add_style_sheet(manager, style);
                     webkit_user_style_sheet_unref(style);
