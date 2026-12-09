@@ -696,13 +696,11 @@ static void bookmark_import_opened(GObject *source, GAsyncResult *result,
                 BookmarkFolder *incoming = g_ptr_array_index(imported, i);
                 char *group = bookmark_folder_group(incoming->name);
                 gboolean folder_exists = FALSE;
-                for (gsize j = 0; j < name_count; j++)
-                    if (g_strcmp0(old_names[j], incoming->name) == 0)
+                for (guint j = 0; j < names->len; j++)
+                    if (g_strcmp0(g_ptr_array_index(names, j), incoming->name) == 0)
                         folder_exists = TRUE;
-                if (!folder_exists) {
+                if (!folder_exists)
                     g_ptr_array_add(names, g_strdup(incoming->name));
-                    name_count++;
-                }
                 gsize existing_count = 0;
                 char **existing = g_key_file_get_string_list(browser->state,
                     group, "items", &existing_count, NULL);
