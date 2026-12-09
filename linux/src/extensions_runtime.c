@@ -192,12 +192,17 @@ gboolean browser_extension_uninstall(const char *extensions_directory,
     }
     GFile *root = g_file_new_for_path(extensions_directory);
     GFile *target = g_file_get_child(root, extension_id);
-    gboolean ok = g_file_delete(target, NULL, error);
-    if (!ok && g_file_query_file_type(target, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) ==
-                   G_FILE_TYPE_DIRECTORY) {
-        g_clear_error(error);
-        ok = g_file_delete(target, NULL, error);
+    if (!g_file_query_exists(target, NULL)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                            "Extension is not installed.");
+        g_object_unref(target);
+        g_object_unref(root);
+        return FALSE;
     }
+    gboolean ok = remove_tree(target);
+    if (!ok)
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                            "Could not remove extension files.");
     g_object_unref(target);
     g_object_unref(root);
     return ok;
