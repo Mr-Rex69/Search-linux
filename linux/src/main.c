@@ -2483,8 +2483,8 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
     gboolean has_host_char = FALSE;
     for (const char *p = authority; p < host_end; p++) {
         if (g_ascii_isalnum(*p) || *p == '.' || *p == '-') has_host_char = TRUE;
-        else if (*p == '*' && (p == authority ||
-                 (p == authority + 1 && authority[0] == '.'))) {
+        else if (*p == '*' && p == authority &&
+                 (p + 1 == host_end || p[1] == '.')) {
             /* A wildcard is allowed only as the complete host or leading label. */
         } else return FALSE;
     }
