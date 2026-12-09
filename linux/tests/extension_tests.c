@@ -33,6 +33,30 @@ static void test_manifest_v2(void) {
     browser_extension_manifest_free(manifest);
 }
 
+static void test_wildcard_host_scheme(void) {
+    const char *json =
+        "{\"manifest_version\":3,\"name\":\"Wildcard\",\"version\":\"1\","
+        "\"host_permissions\":[\"*://*.example.com/*\"],"
+        "\"content_scripts\":[{\"matches\":[\"*://*/*\"],\"js\":[\"x.js\"]}]}";
+    GError *error = NULL;
+    BrowserExtensionManifest *manifest =
+        browser_extension_manifest_parse(json, -1, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(manifest);
+    browser_extension_manifest_free(manifest);
+}
+
+static void test_reject_invalid_host_permission(void) {
+    const char *json =
+        "{\"manifest_version\":3,\"name\":\"Bad host\",\"version\":\"1\","
+        "\"host_permissions\":[\"file:///private/*\"]}";
+    GError *error = NULL;
+    g_assert_null(browser_extension_manifest_parse(json, -1, &error));
+    g_assert_error(error, BROWSER_EXTENSION_ERROR,
+                   BROWSER_EXTENSION_ERROR_INVALID_PATTERN);
+    g_clear_error(&error);
+}
+
 static void test_reject_unsupported_version(void) {
     const char *json = "{\"manifest_version\":4,\"name\":\"Future\",\"version\":\"1\"}";
     GError *error = NULL;
@@ -77,6 +101,8 @@ int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/extensions/manifest-v3", test_manifest_v3);
     g_test_add_func("/extensions/manifest-v2", test_manifest_v2);
+    g_test_add_func("/extensions/wildcard-host-scheme", test_wildcard_host_scheme);
+    g_test_add_func("/extensions/invalid-host-permission", test_reject_invalid_host_permission);
     g_test_add_func("/extensions/unsupported-version", test_reject_unsupported_version);
     g_test_add_func("/extensions/bad-match-pattern", test_reject_bad_content_script_pattern);
     g_test_add_func("/extensions/malformed-manifest", test_reject_malformed_manifest);
