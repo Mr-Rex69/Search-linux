@@ -109,3 +109,13 @@ extension_tests = executable(
   dependencies: [dependency('glib-2.0'), json_glib],
 )
 test('WebExtensions manifest validation', extension_tests)
+
+extension_runtime_tests = executable(
+  'extension-runtime-tests',
+  'tests/extension_runtime_tests.c',
+  'src/extensions_runtime.c',
+  'src/extensions.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('gio-2.0'), dependency('json-glib-1.0')],
+)
+test('WebExtensions safe installation', extension_runtime_tests)
