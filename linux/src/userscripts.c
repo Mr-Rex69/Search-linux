@@ -1,6 +1,30 @@
 #include "userscripts.h"
 #include <string.h>
 
+static gboolean userscript_host_is_valid(const char *host, gsize length) {
+    if (length == 1 && host[0] == '*') return TRUE;
+    if (length > 2 && host[0] == '*' && host[1] == '.') {
+        host += 2;
+        length -= 2;
+    } else if (memchr(host, '*', length)) {
+        return FALSE;
+    }
+
+    if (!length || host[0] == '.' || host[length - 1] == '.') return FALSE;
+    gsize label_start = 0;
+    for (gsize i = 0; i <= length; i++) {
+        if (i < length && host[i] != '.') {
+            if (!g_ascii_isalnum(host[i]) && host[i] != '-') return FALSE;
+            continue;
+        }
+        gsize label_length = i - label_start;
+        if (!label_length || host[label_start] == '-' || host[i - 1] == '-')
+            return FALSE;
+        label_start = i + 1;
+    }
+    return TRUE;
+}
+
 static gboolean userscript_pattern_is_valid(const char *pattern) {
     const char *authority = NULL;
     if (g_str_has_prefix(pattern, "http://")) authority = pattern + 7;
@@ -9,7 +33,7 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
 
     const char *path = strchr(authority, '/');
     if (!path || path == authority || strchr(path, '?') || strchr(path, '#') ||
-        strchr(path, '\\')) return FALSE;
+        strchr(path, '\\\\')) return FALSE;
     for (const char *p = authority; p < path; p++) {
         if (g_ascii_isspace(*p) || *p == '@' || *p == '%' || *p == '[' || *p == ']')
             return FALSE;
@@ -19,27 +43,23 @@ static gboolean userscript_pattern_is_valid(const char *pattern) {
     const char *port = memchr(authority, ':', (gsize)(host_end - authority));
     if (port) {
         if (port == authority || port + 1 == host_end) return FALSE;
-        for (const char *p = port + 1; p < host_end; p++)
+        guint64 port_number = 0;
+        for (const char *p = port + 1; p < host_end; p++) {
             if (!g_ascii_isdigit(*p)) return FALSE;
+            port_number = port_number * 10 + (guint)(*p - '0');
+            if (port_number > 65535) return FALSE;
+        }
+        if (port_number == 0) return FALSE;
         host_end = port;
     }
-    if (host_end == authority) return FALSE;
-    gboolean has_host_char = FALSE;
-    for (const char *p = authority; p < host_end; p++) {
-        if (g_ascii_isalnum(*p) || *p == '.' || *p == '-') has_host_char = TRUE;
-        else if (*p == '*' && p == authority &&
-                 (p + 1 == host_end || p[1] == '.')) {
-            /* A wildcard is allowed only as the complete host or leading label. */
-        } else return FALSE;
-    }
-    if (!has_host_char && !(host_end - authority == 1 && authority[0] == '*'))
+    if (!userscript_host_is_valid(authority, (gsize)(host_end - authority)))
         return FALSE;
+
     for (const char *p = path; *p; p++) {
-        if (g_ascii_isspace(*p) || *p == '\\') return FALSE;
+        if (g_ascii_isspace(*p) || *p == '\\\\') return FALSE;
     }
     return TRUE;
 }
-
 char **userscript_allow_list(const char *source) {
     GPtrArray *patterns = g_ptr_array_new_with_free_func(g_free);
     const char *line = source;
