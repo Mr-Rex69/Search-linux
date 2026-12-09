@@ -4013,7 +4013,6 @@ int main(int argc, char **argv) {
     for (guint i = 0; i < 5; i++)
         browser.shortcuts[i] = g_key_file_get_string(browser.state, "shortcuts",
                                                        shortcut_keys[i], NULL);
-    g_free(data_dir);
 
     char *application_id = g_str_equal(browser.profile_name, "default")
         ? g_strdup(APP_ID)
