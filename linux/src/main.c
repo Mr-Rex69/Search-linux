@@ -4572,7 +4572,18 @@ static void extension_manager_refresh(ExtensionManager *manager) {
         g_signal_connect(enabled, "toggled",
                          G_CALLBACK(extension_enabled_toggled), row);
 
-        char *permission_text = g_strjoinv(", ", manifest->permissions);\n        GtkWidget *details = gtk_label_new(permission_text ? permission_text : manifest->version);\n        g_free(permission_text);
+        char *permission_text = g_strjoinv(", ", manifest->permissions);
+        char *host_text = g_strjoinv(", ", manifest->host_permissions);
+        char *details_text = g_strdup_printf("v%s · permissions: %s · sites: %s",
+            manifest->version ? manifest->version : "?",
+            permission_text && *permission_text ? permission_text : "none",
+            host_text && *host_text ? host_text : "none");
+        GtkWidget *details = gtk_label_new(details_text);
+        gtk_label_set_ellipsize(GTK_LABEL(details), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_size_request(details, 180, -1);
+        g_free(details_text);
+        g_free(permission_text);
+        g_free(host_text);
         gtk_widget_add_css_class(details, "dim-label");
         GtkWidget *remove = gtk_button_new_with_label("Remove");
         ExtensionRow *remove_row = g_new0(ExtensionRow, 1);
