@@ -840,8 +840,10 @@ static void folder_delete_finish(GtkButton *button, gpointer user_data) {
         GError *error = NULL;
         if (bookmark_folder_delete(context->browser->state, context->old_name, &error)) {
             save_session(context->browser);
-            GtkWidget *parent = gtk_widget_get_parent(context->row);
-            if (parent) gtk_list_box_remove(GTK_LIST_BOX(parent), context->row);
+            GtkWidget *list_row = gtk_widget_get_parent(context->row);
+            GtkWidget *list = list_row ? gtk_widget_get_parent(list_row) : NULL;
+            if (list && GTK_IS_LIST_BOX(list))
+                gtk_list_box_remove(GTK_LIST_BOX(list), list_row);
             gtk_label_set_text(GTK_LABEL(context->browser->status),
                 "Folder deleted; its bookmarks were moved to Bookmarks");
         } else {
