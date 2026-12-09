@@ -128,7 +128,7 @@ static gboolean valid_extension_resource_path(const char *path) {
 
 static gboolean validate_pattern_array(JsonObject *script, const char *key,
                                         gboolean required, GError **error) {
-    char **patterns = read_string_array(script, key, required, error);
+    char **patterns = read_string_array(script, key, !required, error);
     if (!patterns) return !required && (!error || !*error);
     for (guint i = 0; patterns[i]; i++) {
         if (!valid_match_pattern(patterns[i])) {
