@@ -432,3 +432,73 @@ gboolean bookmark_entry_set_title(GKeyFile *state, const char *folder,
     g_ptr_array_unref(updated); g_strfreev(urls); g_strfreev(titles); g_free(group);
     return TRUE;
 }
+
+typedef struct {
+    char *url;
+    char *title;
+} BookmarkSortItem;
+
+static void bookmark_sort_item_free(gpointer data) {
+    BookmarkSortItem *item = data;
+    if (!item) return;
+    g_free(item->url);
+    g_free(item->title);
+    g_free(item);
+}
+
+static gint bookmark_sort_compare(gconstpointer a, gconstpointer b,
+                                  gpointer user_data) {
+    const BookmarkSortItem *left = *(BookmarkSortItem * const *)a;
+    const BookmarkSortItem *right = *(BookmarkSortItem * const *)b;
+    guint mode = GPOINTER_TO_UINT(user_data);
+    const char *left_value = mode < 2 ? left->title : left->url;
+    const char *right_value = mode < 2 ? right->title : right->url;
+    char *left_folded = g_utf8_casefold(left_value ? left_value : "", -1);
+    char *right_folded = g_utf8_casefold(right_value ? right_value : "", -1);
+    gint result = g_utf8_collate(left_folded, right_folded);
+    g_free(left_folded);
+    g_free(right_folded);
+    return (mode == 1 || mode == 3) ? -result : result;
+}
+
+gboolean bookmark_folder_sort(GKeyFile *state, const char *folder, guint mode,
+                              GError **error) {
+    if (!state || !folder || !*folder || mode > 3) {
+        g_set_error_literal(error, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                            "Choose a valid bookmark folder and sort order");
+        return FALSE;
+    }
+    char *group = entry_folder_group(folder);
+    gsize url_count = 0, title_count = 0;
+    char **urls = g_key_file_get_string_list(state, group, "items", &url_count, NULL);
+    char **titles = g_key_file_get_string_list(state, group, "titles", &title_count, NULL);
+    GPtrArray *items = g_ptr_array_new_with_free_func(bookmark_sort_item_free);
+    for (gsize i = 0; i < url_count; i++) {
+        BookmarkSortItem *item = g_new0(BookmarkSortItem, 1);
+        item->url = g_strdup(urls[i]);
+        item->title = g_strdup(i < title_count && titles[i] && *titles[i]
+            ? titles[i] : urls[i]);
+        g_ptr_array_add(items, item);
+    }
+    g_ptr_array_sort_with_data(items, bookmark_sort_compare, GUINT_TO_POINTER(mode));
+    if (items->len) {
+        GPtrArray *sorted_urls = g_ptr_array_new_with_free_func(g_free);
+        GPtrArray *sorted_titles = g_ptr_array_new_with_free_func(g_free);
+        for (guint i = 0; i < items->len; i++) {
+            BookmarkSortItem *item = g_ptr_array_index(items, i);
+            g_ptr_array_add(sorted_urls, g_strdup(item->url));
+            g_ptr_array_add(sorted_titles, g_strdup(item->title));
+        }
+        g_key_file_set_string_list(state, group, "items",
+            (const gchar * const *)sorted_urls->pdata, sorted_urls->len);
+        g_key_file_set_string_list(state, group, "titles",
+            (const gchar * const *)sorted_titles->pdata, sorted_titles->len);
+        g_ptr_array_unref(sorted_urls);
+        g_ptr_array_unref(sorted_titles);
+    }
+    g_ptr_array_unref(items);
+    g_strfreev(urls);
+    g_strfreev(titles);
+    g_free(group);
+    return TRUE;
+}
