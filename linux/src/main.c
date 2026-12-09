@@ -309,6 +309,9 @@ static void saved_context_free(gpointer data) {
 }
 
 
+static char **bookmark_folders_load(Browser *browser, gsize *count);
+static char *bookmark_folder_group(const char *name);
+
 typedef struct {
     Browser *browser;
     GtkWidget *window;
