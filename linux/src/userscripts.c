@@ -141,7 +141,7 @@ char *userscript_metadata_value(const char *source, const char *key) {
 gboolean userscript_source_is_valid(const char *source, gsize length) {
     const gsize maximum_size = 2 * 1024 * 1024;
     if (!source || length == 0 || length > maximum_size) return FALSE;
-    if (memchr(source, '\\0', length) != NULL) return FALSE;
+    if (memchr(source, '\0', length) != NULL) return FALSE;
     return g_utf8_validate(source, (gssize)length, NULL);
 }
 
