@@ -72,7 +72,7 @@ jobs:
       - name: Install WebKitGTK and test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsecret-1-dev libsoup-3.0-dev libjson-glib-dev libarchive-dev xvfb xauth dbus-x11
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsecret-1-dev libsoup-3.0-dev libjson-glib-dev libarchive-dev xvfb xauth dbus-x11 apparmor
       - name: Test the browser with local pages
         env:
           GDK_BACKEND: x11
@@ -84,4 +84,16 @@ jobs:
         run: |
           meson setup build-linux linux
           meson compile -C build-linux browser-tests search-linux-web-process-extension
+          # Ubuntu's default profile denies the user namespaces used by WebKit.
+          # Give only this test executable that permission for the duration of the run.
+          profile="$RUNNER_TEMP/search-browser-test.apparmor"
+          cat > "$profile" <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile search-browser-test "$PWD/build-linux/browser-tests" flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -a "$profile"
+          trap 'sudo apparmor_parser -R "$profile"' EXIT
           xvfb-run -a dbus-run-session -- meson test -C build-linux --suite webkit --print-errorlogs
