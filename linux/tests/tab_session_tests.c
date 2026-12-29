@@ -50,9 +50,12 @@ static void save_excludes_private(void) {
     SessionTab *first = session_tab_new("https://first.example/a;b", FALSE);
     first->title = g_strdup("Test; a\nb");
     first->group = g_strdup("Research");
+    first->space_id = g_strdup("work");
+    first->last_used = 42;
     SessionTab *secret = session_tab_new("https://secret.example/", TRUE);
     secret->title = g_strdup("secret tab");
     secret->pinned = TRUE;
+    secret->space_id = g_strdup("secret-space");
     SessionTab *last = session_tab_new("https://last.example", FALSE);
     last->pinned = TRUE;
     g_ptr_array_add(tabs, first);
@@ -69,6 +72,8 @@ static void save_excludes_private(void) {
     g_assert_cmpstr(selected->title, ==, first->title);
     g_assert_cmpstr(selected->uri, ==, first->uri);
     g_assert_cmpstr(selected->group, ==, first->group);
+    g_assert_cmpstr(selected->space_id, ==, "work");
+    g_assert_cmpuint(selected->last_used, ==, 42);
     g_assert_false(selected->pinned);
     g_ptr_array_remove_index(tabs, 2);
     g_ptr_array_remove_index(tabs, 0);

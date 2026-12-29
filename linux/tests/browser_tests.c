@@ -106,6 +106,92 @@ static void test_tab_actions(Browser *browser) {
     g_assert_true(current_tab(browser) == tab);
 }
 
+static DownloadItem *wait_for_download(Browser *browser, WebKitDownload *download) {
+    gint64 end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < end) {
+        g_main_context_iteration(NULL, FALSE);
+        for (guint i = 0; i < browser->downloads->len; i++) {
+            DownloadItem *item = g_ptr_array_index(browser->downloads, i);
+            if (item->download == download && (item->finished || item->failed)) return item;
+        }
+        g_usleep(1000);
+    }
+    g_error("Download did not finish");
+}
+
+static void test_space_download(Browser *browser, Space *work) {
+    g_autofree char *dir = g_build_filename(browser->data_dir, "test downloads", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_assert_true(spaces_edit(browser->spaces, work, work->name, dir, NULL));
+    g_autofree char *file = g_build_filename(dir, "sample.txt", NULL);
+    g_assert_true(g_file_set_contents(file, "local fixture", -1, NULL));
+    g_autofree char *uri = g_filename_to_uri(file, NULL, NULL);
+    g_autoptr(WebKitDownload) transfer = webkit_web_view_download_uri(current_view(browser), uri);
+    DownloadItem *item = wait_for_download(browser, transfer);
+    if (item->failed) g_error("Local download failed: %s", item->error);
+    g_assert_true(item->finished);
+    g_autofree char *expected = g_build_filename(dir, "sample (1).txt", NULL);
+    g_assert_cmpstr(item->path, ==, expected);
+    g_autofree char *copy = NULL;
+    g_assert_true(g_file_get_contents(item->path, &copy, NULL, NULL));
+    g_assert_cmpstr(copy, ==, "local fixture");
+    g_autofree char *safe = download_unique_path(browser, dir, "../..");
+    g_autofree char *safe_expected = g_build_filename(dir, "download", NULL);
+    g_assert_cmpstr(safe, ==, safe_expected);
+    g_autoptr(WebKitDownload) cancelled = webkit_web_view_download_uri(current_view(browser), uri);
+    webkit_download_cancel(cancelled);
+    item = wait_for_download(browser, cancelled);
+    g_assert_true(item->failed);
+    g_assert_false(item->finished);
+}
+
+static void test_spaces(Browser *browser) {
+    g_assert_false(gtk_widget_get_visible(browser->space_panel.button));
+    BrowserTab *home = current_tab(browser);
+    WebKitWebView *home_view = home->view;
+    Space *personal = browser->spaces->active;
+    Space *work = spaces_add(browser->spaces, "Work", FALSE, NULL);
+    Space *shared = spaces_add(browser->spaces, "Personal projects", TRUE, NULL);
+    g_assert_cmpstr(home->state->space_id, ==, PERSONAL_SPACE_ID);
+    switch_space(browser, work);
+    g_assert_true(gtk_widget_get_visible(browser->space_panel.button));
+    g_assert_false(gtk_widget_get_visible(home->page));
+    g_assert_null(g_object_get_data(G_OBJECT(home->page), "sidebar-button"));
+    BrowserTab *first = current_tab(browser);
+    g_assert_true(visible_tab(browser, 0) == first);
+    g_assert_false(join_split(home, first));
+    g_assert_null(tab_by_id(browser, home->id));
+    g_autoptr(Suggestions) results = lookup_suggestions(browser, "", TRUE);
+    g_assert_cmpuint(results->items->len, ==, 1);
+    WebKitNetworkSession *session = webkit_web_view_get_network_session(first->view);
+    g_assert_true(session != browser->network_session);
+    g_assert_false(webkit_network_session_is_ephemeral(session));
+    test_space_download(browser, work);
+    add_tab(browser, "about:blank");
+    BrowserTab *second = current_tab(browser);
+    g_assert_true(second != first);
+    g_assert_true(webkit_web_view_get_network_session(second->view) == session);
+    jump_relative(browser, 1);
+    g_assert_true(current_tab(browser) == first);
+    key_pressed(NULL, GDK_KEY_9, 0, GDK_CONTROL_MASK, browser);
+    g_assert_true(current_tab(browser) == second);
+    GdkModifierType mods = GDK_CONTROL_MASK | GDK_ALT_MASK;
+    key_pressed(NULL, GDK_KEY_3, 0, mods, browser);
+    g_assert_true(browser->spaces->active == shared);
+    g_assert_true(webkit_web_view_get_network_session(current_view(browser)) == browser->network_session);
+    close_tab(NULL, current_tab(browser)->page);
+    g_assert_nonnull(current_view(browser));
+    g_assert_true(tab_in_space(current_tab(browser)));
+    tab_command(current_tab(browser)->page, TAB_CLOSE_OTHERS);
+    key_pressed(NULL, GDK_KEY_2, 0, mods, browser);
+    g_assert_true(current_tab(browser) == second);
+    g_assert_true(visible_tab(browser, 0) == first);
+    switch_space(browser, personal);
+    g_assert_true(current_view(browser) == home_view);
+    g_assert_true(gtk_widget_get_visible(home->page));
+    g_assert_nonnull(g_object_get_data(G_OBJECT(home->page), "sidebar-button"));
+}
+
 static void browser_session(void) {
     Browser browser = {0};
     browser.profile_name = g_strdup("test");
@@ -144,6 +230,7 @@ static void browser_session(void) {
     test_tab_switcher(&browser);
     test_split(&browser);
     test_tab_actions(&browser);
+    test_spaces(&browser);
     new_private_tab(NULL, &browser);
     gtk_editable_set_text(GTK_EDITABLE(browser.omnibox.entry), "record");
     g_assert_cmpuint(browser.omnibox.matches->items->len, ==, 0);

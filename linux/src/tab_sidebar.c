@@ -125,6 +125,7 @@ void tab_sidebar_select(TabSidebar *sidebar, GtkWidget *page) {
 }
 
 void tab_sidebar_append(TabSidebar *sidebar, GtkWidget *page) {
+    if (!gtk_widget_get_visible(page)) return;
     append_page(sidebar, page, 0);
     int current = gtk_notebook_get_current_page(sidebar->tabs);
     if (gtk_notebook_get_nth_page(sidebar->tabs, current) == page)
@@ -144,6 +145,10 @@ void tab_sidebar_refresh(TabSidebar *sidebar) {
     int count = gtk_notebook_get_n_pages(sidebar->tabs);
     for (int i = 0; i < count; i++) {
         GtkWidget *page = gtk_notebook_get_nth_page(sidebar->tabs, i);
+        if (!gtk_widget_get_visible(page)) {
+            g_object_set_data(G_OBJECT(page), "sidebar-button", NULL);
+            continue;
+        }
         append_page(sidebar, page, pins);
         if (g_object_get_data(G_OBJECT(page), "pinned")) pins++;
     }

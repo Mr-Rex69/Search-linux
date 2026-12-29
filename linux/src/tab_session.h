@@ -6,6 +6,8 @@ typedef struct {
     char *uri;
     char *title;
     char *group;
+    char *space_id;
+    guint64 last_used;
     gboolean pinned;
     gboolean private_tab;
 } SessionTab;

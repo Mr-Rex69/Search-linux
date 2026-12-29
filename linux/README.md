@@ -24,6 +24,12 @@ Tabs open on the left by default. Select **Browser menu → Show tabs across the
 
 Press **Ctrl+Alt+N** to add a blank page alongside the current one. Choose **Add page to split view** in the browser menu for a third or fourth pane. Drag dividers to resize them. Click in a page or use **Ctrl+Alt+Left / Right** to change focus. **Ctrl+W** closes the focused tab. **Ctrl+Alt+N** separates the panes without closing the pages. A window has one split at a time. Splits do not mix regular and private pages. The tabs themselves restore on restart as separate tabs.
 
+## Spaces
+
+Open **Browser menu → Spaces** to create a space, edit its name, color or downloads folder, or reorder the list. A switcher appears once you have more than one. Use **Ctrl+Alt+1** through **Ctrl+Alt+9** to switch. **Ctrl+1** through **Ctrl+9** still select tabs in the current space.
+
+Personal keeps your previous tabs and sign-ins. A new space uses separate cookies and website storage unless you select **Share sign-ins** at creation. Settings, bookmarks, history, passwords, downloads history and extensions are shared within the profile. Use different profiles to separate those. Switching spaces keeps open pages alive and returns you to the last selected page. Each space can send new downloads to a different existing folder.
+
 ## Browser profiles
 
 The default profile keeps the existing `$XDG_DATA_HOME/search-linux` settings and browsing records. Additional isolated profiles can be launched with `SEARCH_LINUX_PROFILE=<name> search-linux`, for example:

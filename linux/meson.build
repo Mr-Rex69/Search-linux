@@ -47,6 +47,8 @@ executable(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/space_panel.c',
+  'src/spaces.c',
   'src/split_view.c',
   'src/address.c',
   'src/tab_session.c',
@@ -154,6 +156,8 @@ browser_tests = executable(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/space_panel.c',
+  'src/spaces.c',
   'src/split_view.c',
   'src/address.c',
   'src/tab_session.c',
@@ -198,3 +202,12 @@ split_view_tests = executable(
   dependencies: [gtk],
 )
 test('Split pane lifecycle', split_view_tests)
+
+spaces_tests = executable(
+  'spaces-tests',
+  'tests/spaces_tests.c',
+  'src/spaces.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('glib-2.0')],
+)
+test('Space identities and settings', spaces_tests)
