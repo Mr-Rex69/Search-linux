@@ -17,6 +17,9 @@ static void popover_closed(GtkPopover *popover, gpointer data) {
 void tab_actions_popup(GtkWidget *anchor, GtkWidget *page, const TabActions *actions,
                        double x, double y) {
     gboolean pinned = g_object_get_data(G_OBJECT(page), "pinned") != NULL;
+    gboolean private_tab = g_object_get_data(G_OBJECT(page), "private-tab") != NULL;
+    gboolean awake = g_object_get_data(G_OBJECT(page), "keep-awake") != NULL;
+    gboolean has_view = g_object_get_data(G_OBJECT(page), "content-manager") != NULL;
     gboolean muted = g_object_get_data(G_OBJECT(page), "muted") != NULL;
     const struct { const char *label; TabAction action; } commands[] = {
         { pinned ? "Unpin tab" : "Pin tab", TAB_PIN },
@@ -25,6 +28,8 @@ void tab_actions_popup(GtkWidget *anchor, GtkWidget *page, const TabActions *act
         { "Copy address", TAB_COPY_ADDRESS },
         { muted ? "Unmute tab" : "Mute tab", TAB_MUTE },
         { "Open in split view", TAB_SPLIT },
+        { has_view ? "Put tab to sleep" : "Wake tab", TAB_SLEEP },
+        { awake ? "Allow automatic sleep" : "Keep tab awake", TAB_KEEP_AWAKE },
         { "Close tab", TAB_CLOSE },
         { "Close tabs below", TAB_CLOSE_BELOW },
         { "Close other tabs", TAB_CLOSE_OTHERS },
@@ -38,6 +43,8 @@ void tab_actions_popup(GtkWidget *anchor, GtkWidget *page, const TabActions *act
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_popover_set_child(GTK_POPOVER(popup), box);
     for (guint i = 0; i < G_N_ELEMENTS(commands); i++) {
+        if (private_tab && (commands[i].action == TAB_SLEEP || commands[i].action == TAB_KEEP_AWAKE))
+            continue;
         if (commands[i].action == TAB_CLOSE)
             gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
         GtkWidget *item = gtk_button_new_with_label(commands[i].label);

@@ -14,6 +14,7 @@ SessionTab *session_tab_copy(const SessionTab *tab) {
     copy->space_id = g_strdup(tab->space_id);
     copy->last_used = tab->last_used;
     copy->pinned = tab->pinned;
+    copy->keep_awake = tab->keep_awake;
     return copy;
 }
 
@@ -40,12 +41,14 @@ void tab_session_write(GKeyFile *state, const GPtrArray *tabs, guint active) {
     g_autofree const char **groups = g_new0(const char *, tabs->len + 1);
     g_autofree const char **spaces = g_new0(const char *, tabs->len + 1);
     g_autofree const char **pins = g_new0(const char *, tabs->len + 1);
+    g_autofree gboolean *awake = g_new0(gboolean, tabs->len + 1);
     g_autofree int *recent = g_new0(int, tabs->len + 1);
     guint count = 0, selected = 0;
     for (guint i = 0; i < tabs->len; i++) {
         const SessionTab *tab = g_ptr_array_index(tabs, i);
         if (tab->private_tab) continue;
         if (i <= active) selected = count;
+        awake[count] = tab->keep_awake;
         recent[count] = (int)MIN(tab->last_used, G_MAXINT);
         uris[count] = tab->uri;
         titles[count] = tab->title ? tab->title : "";
@@ -59,6 +62,7 @@ void tab_session_write(GKeyFile *state, const GPtrArray *tabs, guint active) {
     g_key_file_set_string_list(state, "session", "groups", groups, count);
     g_key_file_set_string_list(state, "session", "pinned", pins, count);
     g_key_file_set_string_list(state, "session", "spaces", spaces, count);
+    g_key_file_set_boolean_list(state, "session", "keep-awake", awake, count);
     g_key_file_set_integer_list(state, "session", "recent", recent, count);
     g_key_file_set_integer(state, "session", "active", (int)selected);
 }
@@ -69,7 +73,8 @@ GPtrArray *tab_session_read(GKeyFile *state, guint *active) {
     g_auto(GStrv) titles = g_key_file_get_string_list(state, "session", "titles", &title_count, NULL);
     g_auto(GStrv) groups = g_key_file_get_string_list(state, "session", "groups", &group_count, NULL);
     g_auto(GStrv) pins = g_key_file_get_string_list(state, "session", "pinned", &pin_count, NULL);
-    gsize space_count = 0, recent_count = 0;
+    gsize space_count = 0, recent_count = 0, awake_count = 0;
+    g_autofree gboolean *awake = g_key_file_get_boolean_list(state, "session", "keep-awake", &awake_count, NULL);
     g_autofree int *recent = g_key_file_get_integer_list(state, "session", "recent", &recent_count, NULL);
     g_auto(GStrv) spaces = g_key_file_get_string_list(state, "session", "spaces", &space_count, NULL);
     int selected = g_key_file_get_integer(state, "session", "active", NULL);
@@ -88,6 +93,7 @@ GPtrArray *tab_session_read(GKeyFile *state, guint *active) {
             if (i < group_count && *groups[i]) tab->group = g_strdup(groups[i]);
             if (i < space_count && *spaces[i]) tab->space_id = g_strdup(spaces[i]);
             if (i < recent_count && recent[i] > 0) tab->last_used = recent[i];
+            if (i < awake_count) tab->keep_awake = awake[i];
             tab->pinned = pinned;
             if (i == (gsize)selected) *active = tabs->len;
             g_ptr_array_add(tabs, tab);

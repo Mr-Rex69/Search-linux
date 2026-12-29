@@ -145,6 +145,88 @@ static void test_space_download(Browser *browser, Space *work) {
     g_assert_false(item->finished);
 }
 
+static void received_script(GObject *object, GAsyncResult *result, gpointer data) {
+    GError *error = NULL;
+    JSCValue **out = data;
+    *out = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(object), result, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(*out);
+}
+
+static JSCValue *run_script(WebKitWebView *view, const char *script) {
+    JSCValue *out = NULL;
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL, received_script, &out);
+    while (!out) g_main_context_iteration(NULL, TRUE);
+    return out;
+}
+
+static void wait_for_load(WebKitWebView *view, const char *title) {
+    gint64 end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < end) {
+        g_main_context_iteration(NULL, FALSE);
+        if (!webkit_web_view_is_loading(view) && g_strcmp0(webkit_web_view_get_title(view), title) == 0) return;
+        g_usleep(1000);
+    }
+    g_error("Waiting for %s, saw %s", title, webkit_web_view_get_title(view));
+}
+
+static void test_sleep(Browser *browser) {
+    BrowserTab *tab = current_tab(browser);
+    g_autofree char *page1 = g_build_filename(browser->data_dir, "first.html", NULL);
+    g_autofree char *page2 = g_build_filename(browser->data_dir, "second.html", NULL);
+    g_assert_true(g_file_set_contents(page1, "<title>Sleep back</title>", -1, NULL));
+    g_assert_true(g_file_set_contents(page2, "<title>Sleep front</title><input><div style='height:4000px'>Page</div>", -1, NULL));
+    g_autofree char *first_uri = g_filename_to_uri(page1, NULL, NULL);
+    g_autofree char *second_uri = g_filename_to_uri(page2, NULL, NULL);
+    webkit_web_view_load_uri(tab->view, first_uri);
+    wait_for_load(tab->view, "Sleep back");
+    webkit_web_view_load_uri(tab->view, second_uri);
+    wait_for_load(tab->view, "Sleep front");
+    g_assert_true(webkit_web_view_can_go_back(tab->view));
+    g_assert_false(tab_can_sleep(tab, FALSE));
+    g_autoptr(JSCValue) before = run_script(tab->view, "window.scrollTo(0,425);window.scrollY");
+    g_assert_cmpint(jsc_value_to_int32(before), ==, 425);
+
+    add_tab(browser, "about:blank");
+    tab_command(tab->page, TAB_KEEP_AWAKE);
+    g_assert_false(tab_can_sleep(tab, FALSE));
+    tab_command(tab->page, TAB_KEEP_AWAKE);
+    g_assert_true(tab_can_sleep(tab, FALSE));
+    tab->sleep.last_active = g_get_monotonic_time() - 31 * G_TIME_SPAN_MINUTE;
+    g_key_file_set_integer(browser->state, "settings", "sleep-pace", 3);
+    sleep_idle_tab(browser);
+    g_assert_false(tab->sleep.checking);
+    g_key_file_set_integer(browser->state, "settings", "sleep-pace", 0);
+    sleep_idle_tab(browser);
+    g_assert_true(tab->sleep.checking);
+    while (tab->sleep.checking) g_main_context_iteration(NULL, TRUE);
+    g_assert_null(tab->view);
+    g_assert_null(g_object_get_data(G_OBJECT(tab->page), "content-manager"));
+    g_assert_nonnull(tab->sleep.snapshot);
+    select_tab(tab);
+    wait_for_load(tab->view, "Sleep front");
+    g_assert_true(webkit_web_view_can_go_back(tab->view));
+    g_autoptr(JSCValue) after = run_script(tab->view, "window.scrollY");
+    g_assert_cmpint(jsc_value_to_int32(after), ==, 425);
+    g_assert_null(tab->sleep.snapshot);
+
+    refresh_user_scripts(browser);
+    g_autoptr(JSCValue) changed = run_script(tab->view,
+        "const i=document.querySelector('input');i.value='unsaved';i.dispatchEvent(new Event('input',{bubbles:true}));");
+    tab_command(tab->page, TAB_SLEEP);
+    while (tab->sleep.checking) g_main_context_iteration(NULL, TRUE);
+    g_assert_nonnull(tab->view);
+    g_assert_true(tab_sleep_busy(tab->view));
+    webkit_web_view_go_back(tab->view);
+    wait_for_load(tab->view, "Sleep back");
+    g_assert_false(tab_sleep_busy(tab->view));
+    tab_command(tab->page, TAB_SLEEP);
+    while (tab->sleep.checking) g_main_context_iteration(NULL, TRUE);
+    g_assert_null(tab->view);
+    g_assert_true(current_tab(browser) != tab);
+    g_assert_nonnull(current_view(browser));
+}
+
 static void test_spaces(Browser *browser) {
     g_assert_false(gtk_widget_get_visible(browser->space_panel.button));
     BrowserTab *home = current_tab(browser);
@@ -167,7 +249,7 @@ static void test_spaces(Browser *browser) {
     g_assert_true(session != browser->network_session);
     g_assert_false(webkit_network_session_is_ephemeral(session));
     test_space_download(browser, work);
-    add_tab(browser, "about:blank");
+    test_sleep(browser);
     BrowserTab *second = current_tab(browser);
     g_assert_true(second != first);
     g_assert_true(webkit_web_view_get_network_session(second->view) == session);

@@ -47,6 +47,7 @@ executable(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/tab_sleep.c',
   'src/space_panel.c',
   'src/spaces.c',
   'src/split_view.c',
@@ -156,6 +157,7 @@ browser_tests = executable(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/tab_sleep.c',
   'src/space_panel.c',
   'src/spaces.c',
   'src/split_view.c',
@@ -211,3 +213,12 @@ spaces_tests = executable(
   dependencies: [dependency('glib-2.0')],
 )
 test('Space identities and settings', spaces_tests)
+
+tab_sleep_tests = executable(
+  'tab-sleep-tests',
+  'tests/tab_sleep_tests.c',
+  'src/tab_sleep.c',
+  include_directories: include_directories('src'),
+  dependencies: [gtk, webkit],
+)
+test('Tab sleep timing and audio protection', tab_sleep_tests)

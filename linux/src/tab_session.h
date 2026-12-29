@@ -9,6 +9,7 @@ typedef struct {
     char *space_id;
     guint64 last_used;
     gboolean pinned;
+    gboolean keep_awake;
     gboolean private_tab;
 } SessionTab;
 

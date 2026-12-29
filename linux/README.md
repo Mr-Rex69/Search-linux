@@ -24,6 +24,12 @@ Tabs open on the left by default. Select **Browser menu → Show tabs across the
 
 Press **Ctrl+Alt+N** to add a blank page alongside the current one. Choose **Add page to split view** in the browser menu for a third or fourth pane. Drag dividers to resize them. Click in a page or use **Ctrl+Alt+Left / Right** to change focus. **Ctrl+W** closes the focused tab. **Ctrl+Alt+N** separates the panes without closing the pages. A window has one split at a time. Splits do not mix regular and private pages. The tabs themselves restore on restart as separate tabs.
 
+## Sleeping tabs
+
+Idle background pages sleep after 30 minutes by default. Change the delay to 10 minutes, two hours or Never in **Settings**. Right-click a tab to **Keep tab awake**, **Put tab to sleep** or **Wake tab**. A crescent marks a sleeping page. Selecting it loads the page again with its navigation history and scroll position. That recovery state is kept in memory until you close the browser.
+
+The browser skips private tabs, split panes, visible tabs, active transfers, media capture, playing pages and pages where it detects edits. Recently audible pages get at least two hours. Pins in the active space stay awake automatically. Save important work before sleeping a page. Web apps can keep state that the browser cannot detect or restore.
+
 ## Spaces
 
 Open **Browser menu → Spaces** to create a space, edit its name, color or downloads folder, or reorder the list. A switcher appears once you have more than one. Use **Ctrl+Alt+1** through **Ctrl+Alt+9** to switch. **Ctrl+1** through **Ctrl+9** still select tabs in the current space.

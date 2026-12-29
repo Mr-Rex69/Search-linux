@@ -14,7 +14,7 @@ The native GTK 4 and WebKitGTK 6 implementation lives in `linux/`. Work continue
 | Upstream area | Linux implementation | Remaining work |
 | --- | --- | --- |
 | Side, TabBar, Pins | Left and top layouts, folding, favicons, letter pins, tab menus, audio indicators, dragging, saved layout and named groups | Finer layout and hover behavior, multi-select, more pin controls |
-| Session, Tab, TabSwitcher | On-demand views, cached titles, pin and group restoration, in-memory reopen, duplicate, local tab search and recent order | Background sleep policy, keep-awake controls, thumbnails and session crash recovery |
+| Session, Tab, TabSwitcher | On-demand views, cached titles, pin and group restoration, in-memory reopen, duplicate, local tab search, recent order, configurable idle sleep, edit and media checks, wake with back/forward history and scroll | Thumbnails, memory pressure response and session crash recovery |
 | Address, Omnibox, History | Local completion by title or URL, empty and local-file inputs, LAN, IPv6, international names, multiple search providers | Engine suggestions with explicit opt-in, site card and configurable search shortcuts |
 | Split, Spaces, Little, Peek | Two to four resizable panes backed by real tabs, focus tracking, separate without reload, spaces with optional shared sign-ins and distinct download folders | Persistent splits, moving tabs between spaces, space removal, small windows, link previews |
 | Design, HomeTheme, HomeTiles | Native GTK styling, configurable blank page or homepage | Theme selection, backgrounds and editable tiles |
@@ -31,6 +31,7 @@ This list reports concrete features, not a percentage. Native iCloud and Apple K
 
 - `src/main.c` owns the application, browser tab shells, view creation, navigation and managers. A notebook page owns its tab record. The WebKit view can be absent until selection. Never assume that a notebook page is itself a WebKit view. A separate GTK stack owns the awake views. The split tree in `src/split_view.c` reparents the existing views during layout changes.
 - `src/tab_session.c` reads and writes the parallel lists in the existing INI file. It strips private tabs and remaps selection when ordering pins. The closed stack is in memory.
+- `src/tab_sleep.c` guards edited pages and media, checks paused audio timing and restores navigation. The timer in `main.c` probes at most one eligible tab per tick. A sleeping view detaches from the same stack as a closed view.
 - `src/spaces.c` persists ordered space identities per profile. `src/space_panel.c` handles switching and editing. The browser parks tabs by hiding notebook pages and lazily creates one WebKit session per isolated space. The Personal space always uses the existing profile session.
 - `src/tab_sidebar.c` renders regular rows and pins. `src/omnibox.c` handles the address and recent-tab overlay. Ranking, privacy filtering and history titles are in `src/suggestions.c`. Address interpretation lives in `src/address.c`.
 - `tests/browser_tests.c` exercises the actual application callbacks in a test-only translation unit. When adding a new module to the app, include it in the browser test build too. Keep fixture pages local and free of personal data.

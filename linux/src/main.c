@@ -10,6 +10,7 @@
 #include "bookmarks.h"
 #include "tab_sidebar.h"
 #include "tab_session.h"
+#include "tab_sleep.h"
 #include "config.h"
 #include "extensions_runtime.h"
 #include "extensions.h"
@@ -67,6 +68,8 @@ typedef struct {
     GQueue closed_tabs;
     guint64 selection_count;
     guint save_timeout;
+    guint sleep_timeout;
+    GtkWidget *foreground_page;
     gboolean closing;
     SoupSession *http_session;
     GPtrArray *filter_entries;
@@ -119,6 +122,7 @@ typedef struct {
     gboolean muted;
     WebKitWebView *view;
     int id;
+    TabSleep sleep;
 } BrowserTab;
 
 static const TabActions tab_actions;
@@ -184,6 +188,12 @@ static void select_tab(BrowserTab *tab) {
 
 static void free_tab(gpointer data) {
     BrowserTab *tab = data;
+    if (tab->view) {
+        g_object_set_data(G_OBJECT(tab->view), "browser-tab", NULL);
+        g_signal_handlers_disconnect_by_data(tab->view, tab->browser);
+        g_object_remove_weak_pointer(G_OBJECT(tab->view), (gpointer *)&tab->view);
+    }
+    tab_sleep_clear(&tab->sleep);
     session_tab_free(tab->state);
     g_free(tab);
 }
@@ -278,7 +288,8 @@ static void refresh_tab_label(BrowserTab *tab) {
     SessionTab *state = tab->state;
     const char *fallback = g_str_equal(state->uri, "about:blank") ? "New tab" : state->uri;
     const char *name = state->title && *state->title ? state->title : fallback;
-    g_autofree char *display = g_strconcat(state->private_tab ? "Private · " : "",
+    g_autofree char *display = g_strconcat(tab->sleep.snapshot ? "☾  " : "",
+        state->private_tab ? "Private · " : "",
         state->group ? state->group : "", state->group ? " · " : "", name, NULL);
     gtk_label_set_text(GTK_LABEL(tab->title), display);
     if (tab == current_tab(tab->browser))
@@ -2677,6 +2688,9 @@ static void login_form_check_finished(GObject *object, GAsyncResult *result,
 
 static void page_load_changed(WebKitWebView *view, WebKitLoadEvent event,
                               Browser *browser) {
+    BrowserTab *tab = tab_for_view(view);
+    if (!tab || browser->closing) return;
+    tab_sleep_loaded(view, &tab->sleep, event);
     if (event != WEBKIT_LOAD_FINISHED) return;
     const char *uri = webkit_web_view_get_uri(view);
     if (!uri || (!g_str_has_prefix(uri, "https://") &&
@@ -3420,6 +3434,7 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
                 if (!normalised) ok = FALSE;
                 else if (target->view) webkit_web_view_load_uri(target->view, normalised);
                 else {
+                    tab_sleep_clear(&target->sleep);
                     g_free(target->state->uri);
                     target->state->uri = g_strdup(normalised);
                     g_clear_pointer(&target->state->title, g_free);
@@ -3839,6 +3854,8 @@ static void update_tab_icon(WebKitWebView *view, GParamSpec *pspec, Browser *bro
     if (!tab || browser->closing) return;
     GdkPaintable *icon = GDK_PAINTABLE(webkit_web_view_get_favicon(view));
     gboolean playing = webkit_web_view_is_playing_audio(view);
+    if (playing || g_object_get_data(G_OBJECT(tab->page), "playing"))
+        tab->sleep.last_heard = g_get_monotonic_time();
     tab->muted = webkit_web_view_get_is_muted(view);
     tab_sidebar_update_icon(tab->page, icon, playing, tab->muted);
     if (tab->muted || playing)
@@ -3890,6 +3907,10 @@ static void ensure_view(BrowserTab *tab) {
         private_tab ? ephemeral : network_for_space(browser,
             spaces_find(browser->spaces, tab->state->space_id)), NULL);
     tab->view = view;
+    g_object_add_weak_pointer(G_OBJECT(view), (gpointer *)&tab->view);
+    tab->sleep.last_active = g_get_monotonic_time();
+    g_object_set_data(G_OBJECT(tab->page), "sleeping", NULL);
+    if (!private_tab) tab_sleep_watch(view);
     g_object_set_data(G_OBJECT(view), "browser", browser);
     g_object_set_data(G_OBJECT(view), "browser-tab", tab);
     g_object_set_data(G_OBJECT(view), "private-tab", GINT_TO_POINTER(private_tab));
@@ -3919,7 +3940,9 @@ static void ensure_view(BrowserTab *tab) {
     g_signal_connect(view, "decide-policy", G_CALLBACK(handle_pdf_response), browser);
     g_signal_connect(view, "permission-request", G_CALLBACK(permission_request), browser);
     g_signal_connect(view, "create", G_CALLBACK(create_popup), browser);
-    webkit_web_view_load_uri(view, tab->state->uri);
+    if (!tab_sleep_restore(view, &tab->sleep))
+        webkit_web_view_load_uri(view, tab->state->uri);
+    refresh_tab_label(tab);
 }
 
 static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean active) {
@@ -3953,6 +3976,7 @@ static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean 
     gtk_box_append(GTK_BOX(tab_box), close);
     g_object_set_data(G_OBJECT(tab->page), "tab-title", tab->title);
     g_object_set_data(G_OBJECT(tab->page), "private-tab", GINT_TO_POINTER(state->private_tab));
+    g_object_set_data(G_OBJECT(tab->page), "keep-awake", GINT_TO_POINTER(state->keep_awake));
     tab_actions_attach(tab_box, tab->page, &tab_actions, FALSE);
     g_signal_connect_object(close, "clicked", G_CALLBACK(close_tab), tab->page, 0);
     g_signal_connect_object(tab->pin, "clicked", G_CALLBACK(toggle_pin_tab), tab->page, 0);
@@ -4007,6 +4031,14 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     BrowserTab *tab = tab_for_page(page);
     if (!tab_in_space(tab)) return;
     ensure_view(tab);
+    BrowserTab *previous = tab_for_page(browser->foreground_page);
+    if (previous) {
+        previous->sleep.last_active = g_get_monotonic_time();
+        g_object_remove_weak_pointer(G_OBJECT(previous->page), (gpointer *)&browser->foreground_page);
+    }
+    browser->foreground_page = page;
+    g_object_add_weak_pointer(G_OBJECT(page), (gpointer *)&browser->foreground_page);
+    tab->sleep.last_active = g_get_monotonic_time();
     tab->state->last_used = ++browser->selection_count;
     split_view_present(&browser->split, GTK_WIDGET(tab->view));
     show_address(browser, tab->state->uri);
@@ -4018,18 +4050,26 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     save_session(browser);
 }
 
+/* Both closing and sleeping detach the view. A late WebKit callback must
+ * not reach a destroyed tab or mistake a replacement view for the old one. */
+static void detach_view(BrowserTab *tab) {
+    Browser *browser = tab->browser;
+    WebKitWebView *view = tab->view;
+    g_signal_handlers_disconnect_by_data(view, browser);
+    g_object_set_data(G_OBJECT(view), "browser-tab", NULL);
+    g_object_set_data(G_OBJECT(tab->page), "content-manager", NULL);
+    g_object_remove_weak_pointer(G_OBJECT(view), (gpointer *)&tab->view);
+    tab->view = NULL;
+    split_view_remove(&browser->split, GTK_WIDGET(view));
+    split_view_present(&browser->split, GTK_WIDGET(current_view(browser)));
+}
+
 static void tabs_changed(GtkNotebook *notebook, GtkWidget *page,
                          guint index, Browser *browser) {
     (void)index;
     if (gtk_notebook_page_num(notebook, page) < 0) {
         BrowserTab *tab = tab_for_page(page);
-        if (tab && tab->view) {
-            g_signal_handlers_disconnect_by_data(tab->view, browser);
-            g_object_set_data(G_OBJECT(tab->view), "browser-tab", NULL);
-            split_view_remove(&browser->split, GTK_WIDGET(tab->view));
-            tab->view = NULL;
-            split_view_present(&browser->split, GTK_WIDGET(current_view(browser)));
-        }
+        if (tab && tab->view) detach_view(tab);
         g_object_set_data(G_OBJECT(page), "sidebar-button", NULL);
     }
     if (browser->restoring || browser->closing) return;
@@ -4294,6 +4334,7 @@ static void status_changed(GtkLabel *label, GParamSpec *pspec, Browser *browser)
 static gboolean window_close(GtkWindow *window, Browser *browser) {
     (void)window;
     browser->closing = TRUE;
+    g_clear_handle_id(&browser->sleep_timeout, g_source_remove);
     omnibox_hide(&browser->omnibox);
     g_clear_handle_id(&browser->save_timeout, g_source_remove);
     flush_session(browser);
@@ -4371,12 +4412,119 @@ static void split_toggle(GtkButton *button, Browser *browser) {
     gtk_widget_grab_focus(view);
 }
 
+static gboolean tab_can_sleep(BrowserTab *tab, gboolean manual) {
+    WebKitWebView *view = tab->view;
+    Browser *browser = tab->browser;
+    if (!view || tab->state->private_tab || browser->closing || browser->restoring ||
+        tab_sleep_busy(view) || split_view_contains(&browser->split, GTK_WIDGET(view)))
+        return FALSE;
+    if (!manual && (tab == current_tab(browser) || tab->state->keep_awake ||
+        (tab->state->pinned && tab_in_space(tab)))) return FALSE;
+    for (guint i = 0; i < browser->downloads->len; i++) {
+        DownloadItem *item = g_ptr_array_index(browser->downloads, i);
+        if (!item->failed && !item->finished && item->download &&
+            webkit_download_get_web_view(item->download) == view) return FALSE;
+    }
+    if (!manual && tab->state->pinned) {
+        g_autoptr(GUri) uri = g_uri_parse(tab->state->uri, G_URI_FLAGS_PARSE_RELAXED, NULL);
+        if (uri && g_uri_get_host(uri)) {
+            g_autofree char *origin = g_uri_to_string_partial(uri,
+                G_URI_HIDE_USERINFO | G_URI_HIDE_QUERY | G_URI_HIDE_FRAGMENT);
+            char *path = strstr(origin, "://");
+            if (path && (path = strchr(path + 3, '/'))) *path = '\0';
+            g_autofree char *group = permission_group_for_origin(origin);
+            if (g_key_file_get_boolean(browser->state, group,
+                    "WebKitNotificationPermissionRequest", NULL)) return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+typedef struct {
+    guint64 last_used;
+    gboolean manual;
+} SleepRequest;
+
+static void sleep_checked(WebKitWebView *view, gboolean safe, int x, int y, gpointer data) {
+    g_autofree SleepRequest *request = data;
+    BrowserTab *tab = tab_for_view(view);
+    if (!tab) return;
+    tab->sleep.checking = FALSE;
+    Browser *browser = tab->browser;
+    if (browser->closing || request->last_used != tab->state->last_used) return;
+    if (!safe || !tab_can_sleep(tab, request->manual)) {
+        tab->sleep.last_active = g_get_monotonic_time();
+        if (request->manual)
+            gtk_label_set_text(GTK_LABEL(browser->status), "Page is busy or contains edits. Kept awake.");
+        return;
+    }
+    WebKitWebViewSessionState *snapshot = webkit_web_view_get_session_state(view);
+    if (!snapshot) return;
+    if (tab == current_tab(browser)) {
+        BrowserTab *next = visible_tab(browser, 0);
+        if (next == tab) next = visible_tab(browser, 1);
+        if (next && next != tab && !next->state->private_tab) select_tab(next);
+        else add_tab(browser, "about:blank");
+    }
+    tab->sleep.snapshot = snapshot;
+    tab->sleep.scroll_x = x;
+    tab->sleep.scroll_y = y;
+    detach_view(tab);
+    g_object_set_data(G_OBJECT(tab->page), "sleeping", GINT_TO_POINTER(TRUE));
+    refresh_tab_label(tab);
+    if (request->manual)
+        gtk_label_set_text(GTK_LABEL(browser->status), "Tab asleep. Select it to wake it.");
+}
+
+static void request_tab_sleep(BrowserTab *tab, gboolean manual) {
+    if (tab->sleep.checking) return;
+    if (!tab_can_sleep(tab, manual)) {
+        if (manual) gtk_label_set_text(GTK_LABEL(tab->browser->status),
+            "Tab left awake. Check for unsaved edits, media, downloads or a split view.");
+        return;
+    }
+    SleepRequest *request = g_new0(SleepRequest, 1);
+    request->manual = manual;
+    request->last_used = tab->state->last_used;
+    tab->sleep.checking = TRUE;
+    tab_sleep_check(tab->view, sleep_checked, request);
+}
+
+/* Probe a single idle page per tick so a long session never produces a
+ * burst of simultaneous JavaScript requests and WebKit state copies. */
+static gboolean sleep_idle_tab(gpointer data) {
+    Browser *browser = data;
+    if (browser->closing) return G_SOURCE_REMOVE;
+    guint pace = g_key_file_get_integer(browser->state, "settings", "sleep-pace", NULL);
+    if (pace == 3) return G_SOURCE_CONTINUE;
+    gint64 now = g_get_monotonic_time();
+    BrowserTab *oldest = NULL;
+    int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < pages; i++) {
+        BrowserTab *tab = tab_at(browser, i);
+        if (!tab->view || !tab_sleep_due(&tab->sleep, now, pace) || !tab_can_sleep(tab, FALSE)) continue;
+        if (!oldest || tab->sleep.last_active < oldest->sleep.last_active) oldest = tab;
+    }
+    if (oldest) request_tab_sleep(oldest, FALSE);
+    return G_SOURCE_CONTINUE;
+}
+
 static void tab_command(GtkWidget *page, TabAction action) {
     BrowserTab *tab = tab_for_page(page);
     if (!tab_in_space(tab) || tab_position(tab) < 0) return;
     Browser *browser = tab->browser;
     switch (action) {
     case TAB_PIN: set_tab_pinned(tab, !tab->state->pinned); break;
+    case TAB_SLEEP:
+        if (tab->view) request_tab_sleep(tab, TRUE);
+        else ensure_view(tab);
+        break;
+    case TAB_KEEP_AWAKE:
+        tab->state->keep_awake = !tab->state->keep_awake;
+        g_object_set_data(G_OBJECT(page), "keep-awake", GINT_TO_POINTER(tab->state->keep_awake));
+        if (tab->state->keep_awake) ensure_view(tab);
+        save_session(browser);
+        break;
     case TAB_RELOAD:
         if (tab->view) webkit_web_view_reload(tab->view);
         else ensure_view(tab);
@@ -4862,6 +5010,18 @@ static void remove_filter_clicked(GtkButton *button, gpointer user_data) {
 static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manager,
                                gboolean private_tab) {
     if (private_tab || !browser->userscripts_path) return;
+    /* A manager also owns the extension, form and privacy scripts. Refresh
+     * only the scripts installed by the userscript manager. */
+    GPtrArray *scripts = g_object_get_data(G_OBJECT(manager), "userscript-handles");
+    if (!scripts) {
+        scripts = g_ptr_array_new_with_free_func((GDestroyNotify)webkit_user_script_unref);
+        g_object_set_data_full(G_OBJECT(manager), "userscript-handles", scripts,
+                               (GDestroyNotify)g_ptr_array_unref);
+    } else {
+        for (guint i = 0; i < scripts->len; i++)
+            webkit_user_content_manager_remove_script(manager, g_ptr_array_index(scripts, i));
+        g_ptr_array_set_size(scripts, 0);
+    }
     GDir *dir = g_dir_open(browser->userscripts_path, 0, NULL);
     if (!dir) return;
     const char *name;
@@ -4887,16 +5047,18 @@ static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manag
                     (const char * const *)allow,
                     (const char * const *)block);
                 webkit_user_content_manager_add_script(manager, script);
-                webkit_user_script_unref(script);
+                g_ptr_array_add(scripts, script);
                 g_strfreev(allow);
             }
             g_strfreev(block);
-            g_free(source);
         }
+        g_free(source);
         g_free(path);
     }
     g_dir_close(dir);
 }
+
+static void refresh_user_scripts(Browser *browser);
 
 static void userscript_imported(GObject *source, GAsyncResult *result,
                                 gpointer user_data) {
@@ -4931,15 +5093,8 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
             gtk_label_set_text(GTK_LABEL(browser->status), error->message);
         } else {
             g_key_file_set_boolean(browser->state, "userscripts", name, TRUE);
-            int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
-            for (int i = 0; i < count; i++) {
-                GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
-                WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
-                if (manager) {
-                    webkit_user_content_manager_remove_all_scripts(manager);
-                    apply_user_scripts(browser, manager, tab_for_page(page)->state->private_tab);
-                }
-            }
+            refresh_user_scripts(browser);
+            save_session(browser);
             gtk_label_set_text(GTK_LABEL(browser->status), "Userscript imported; reload matching pages to apply it");
         }
         g_strfreev(patterns);
@@ -4965,7 +5120,6 @@ static void refresh_user_scripts(Browser *browser) {
         GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
         WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
         if (manager) {
-            webkit_user_content_manager_remove_all_scripts(manager);
             apply_user_scripts(browser, manager, tab_for_page(page)->state->private_tab);
         }
     }
@@ -5346,6 +5500,8 @@ static void browser_settings_save(GtkButton *button, gpointer user_data) {
     g_key_file_set_string(browser->state, "settings", "startup-mode",
                           browser->startup_mode);
     save_session(browser);
+    g_key_file_set_integer(browser->state, "settings", "sleep-pace",
+                           gtk_drop_down_get_selected(GTK_DROP_DOWN(data[10])));
     gtk_label_set_text(GTK_LABEL(browser->status), "Browser settings saved");
     GtkWindow *window = g_object_get_data(G_OBJECT(button), "settings-window");
     if (window) gtk_window_destroy(window);
@@ -5406,6 +5562,16 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_drop_down_set_selected(GTK_DROP_DOWN(startup), startup_selected);
     gtk_box_append(GTK_BOX(root), startup);
 
+    GtkWidget *sleep_label = gtk_label_new("Put idle background tabs to sleep");
+    gtk_label_set_xalign(GTK_LABEL(sleep_label), 0);
+    gtk_box_append(GTK_BOX(root), sleep_label);
+    const char *paces[] = {"Normal · 30 minutes", "Sooner · 10 minutes",
+                           "Later · 2 hours", "Never", NULL};
+    GtkWidget *pace = gtk_drop_down_new_from_strings(paces);
+    guint saved_pace = g_key_file_get_integer(browser->state, "settings", "sleep-pace", NULL);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(pace), saved_pace < 4 ? saved_pace : 0);
+    gtk_box_append(GTK_BOX(root), pace);
+
     const char *shortcut_labels[] = {"Focus address bar", "New tab", "Close tab", "Reload", "Find in page"};
     const char *shortcut_defaults[] = {"<Control>l", "<Control>t", "<Control>w", "<Control>r", "<Control>f"};
     GtkWidget *shortcut_entries[5];
@@ -5431,7 +5597,8 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_box_append(GTK_BOX(root), note);
 
     GtkWidget *save = gtk_button_new_with_label("Save settings");
-    gpointer *data = g_new0(gpointer, 10);
+    gpointer *data = g_new0(gpointer, 11);
+    data[10] = pace;
     data[0] = browser; data[1] = engine; data[2] = homepage;
     data[3] = new_tabs; data[4] = startup;
     for (guint i = 0; i < 5; i++) data[5 + i] = shortcut_entries[i];
@@ -6123,6 +6290,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
                      G_CALLBACK(download_started), browser);
     initialize_filter_engine(browser);
     restore_session(browser);
+    browser->sleep_timeout = g_timeout_add_seconds(30, sleep_idle_tab, browser);
     gtk_window_present(GTK_WINDOW(browser->window));
 }
 
@@ -6276,6 +6444,7 @@ static void open_files(GtkApplication *app, GFile **files, gint count,
 }
 
 static void clear_browser(Browser *browser) {
+    g_clear_handle_id(&browser->sleep_timeout, g_source_remove);
     g_clear_handle_id(&browser->save_timeout, g_source_remove);
     g_clear_handle_id(&browser->status_timeout, g_source_remove);
     /* close-request saved the session while the notebook was still alive. */
