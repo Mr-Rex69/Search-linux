@@ -167,17 +167,59 @@ static void wait_for_load(WebKitWebView *view, const char *title) {
         if (!webkit_web_view_is_loading(view) && g_strcmp0(webkit_web_view_get_title(view), title) == 0) return;
         g_usleep(1000);
     }
-    g_error("Waiting for %s, saw %s", title, webkit_web_view_get_title(view));
+    g_error("Waiting for %s, saw %s at %s (loading=%d)", title, webkit_web_view_get_title(view),
+            webkit_web_view_get_uri(view), webkit_web_view_is_loading(view));
 }
 
-static void test_sleep(Browser *browser) {
+static void local_page(SoupServer *server, SoupServerMessage *message, const char *path,
+                       GHashTable *query, gpointer data) {
+    (void)server;
+    (void)query;
+    (void)data;
+    const char *html;
+    if (g_str_equal(path, "/first")) html = "<title>Sleep back</title>";
+    else if (g_str_equal(path, "/second"))
+        html = "<title>Sleep front</title><input><div style='height:4000px'>Page</div>";
+    else {
+        soup_server_message_set_status(message, SOUP_STATUS_NOT_FOUND, NULL);
+        return;
+    }
+    soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
+    soup_server_message_set_response(message, "text/html", SOUP_MEMORY_COPY, html, strlen(html));
+}
+
+static char *start_fixture_server(SoupServer *server) {
+    soup_server_add_handler(server, NULL, local_page, NULL, NULL);
+    g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, NULL));
+    GSList *uris = soup_server_get_uris(server);
+    char *base = g_uri_to_string(uris->data);
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+    return base;
+}
+
+static gboolean report_test_load_failure(WebKitWebView *view, WebKitLoadEvent event,
+                                         const char *uri, GError *error, gpointer data) {
+    (void)view;
+    (void)data;
+    g_test_message("Fixture failed at stage %d for %s: %s", event, uri, error->message);
+    return FALSE;
+}
+
+static void test_sleep(Browser *browser, const char *base) {
     BrowserTab *tab = current_tab(browser);
-    g_autofree char *page1 = g_build_filename(browser->data_dir, "first.html", NULL);
-    g_autofree char *page2 = g_build_filename(browser->data_dir, "second.html", NULL);
-    g_assert_true(g_file_set_contents(page1, "<title>Sleep back</title>", -1, NULL));
-    g_assert_true(g_file_set_contents(page2, "<title>Sleep front</title><input><div style='height:4000px'>Page</div>", -1, NULL));
-    g_autofree char *first_uri = g_filename_to_uri(page1, NULL, NULL);
-    g_autofree char *second_uri = g_filename_to_uri(page2, NULL, NULL);
+    g_signal_connect(tab->view, "load-failed", G_CALLBACK(report_test_load_failure), NULL);
+    g_autofree char *file = g_build_filename(browser->data_dir, "test.html", NULL);
+    g_assert_true(g_file_set_contents(file, "<title>Local file</title>", -1, NULL));
+    g_autofree char *file_uri = g_filename_to_uri(file, NULL, NULL);
+    g_test_message("Opening a local file");
+    webkit_web_view_load_uri(tab->view, file_uri);
+    wait_for_load(tab->view, "Local file");
+
+    /* Loopback supplies ordinary HTTP history without depending on an
+     * external service or granting access to a local directory on wake. */
+    g_autofree char *first_uri = g_strconcat(base, "first", NULL);
+    g_autofree char *second_uri = g_strconcat(base, "second", NULL);
+    g_test_message("Loading two pages before sleep");
     webkit_web_view_load_uri(tab->view, first_uri);
     wait_for_load(tab->view, "Sleep back");
     webkit_web_view_load_uri(tab->view, second_uri);
@@ -203,7 +245,9 @@ static void test_sleep(Browser *browser) {
     g_assert_null(tab->view);
     g_assert_null(g_object_get_data(G_OBJECT(tab->page), "content-manager"));
     g_assert_nonnull(tab->sleep.snapshot);
+    g_test_message("Restoring HTTP history after sleep");
     select_tab(tab);
+    g_signal_connect(tab->view, "load-failed", G_CALLBACK(report_test_load_failure), NULL);
     wait_for_load(tab->view, "Sleep front");
     g_assert_true(webkit_web_view_can_go_back(tab->view));
     g_autoptr(JSCValue) after = run_script(tab->view, "window.scrollY");
@@ -217,6 +261,7 @@ static void test_sleep(Browser *browser) {
     while (tab->sleep.checking) g_main_context_iteration(NULL, TRUE);
     g_assert_nonnull(tab->view);
     g_assert_true(tab_sleep_busy(tab->view));
+    g_test_message("Returning to the first HTTP page");
     webkit_web_view_go_back(tab->view);
     wait_for_load(tab->view, "Sleep back");
     g_assert_false(tab_sleep_busy(tab->view));
@@ -249,7 +294,9 @@ static void test_spaces(Browser *browser) {
     g_assert_true(session != browser->network_session);
     g_assert_false(webkit_network_session_is_ephemeral(session));
     test_space_download(browser, work);
-    test_sleep(browser);
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autofree char *base = start_fixture_server(server);
+    test_sleep(browser, base);
     BrowserTab *second = current_tab(browser);
     g_assert_true(second != first);
     g_assert_true(webkit_web_view_get_network_session(second->view) == session);
@@ -272,6 +319,7 @@ static void test_spaces(Browser *browser) {
     g_assert_true(current_view(browser) == home_view);
     g_assert_true(gtk_widget_get_visible(home->page));
     g_assert_nonnull(g_object_get_data(G_OBJECT(home->page), "sidebar-button"));
+    soup_server_disconnect(server);
 }
 
 static void browser_session(void) {
