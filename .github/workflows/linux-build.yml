@@ -43,7 +43,7 @@ jobs:
           export SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR="$PWD/build-linux"
           export WEBKIT_DISABLE_DMABUF_RENDERER=1
           export GSK_RENDERER=cairo
-          meson test -C build-linux --print-errorlogs
+          meson test -C build-linux --no-suite webkit --print-errorlogs
       - name: Build Arch package
         run: |
           useradd --create-home builder
@@ -62,3 +62,26 @@ jobs:
           path: linux/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 14
+
+
+  webkit-integration:
+    # WebKit's sandbox creates namespaces, which the Arch job container cannot do.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install WebKitGTK and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsecret-1-dev libsoup-3.0-dev libjson-glib-dev libarchive-dev xvfb xauth dbus-x11
+      - name: Test the browser with local pages
+        env:
+          GDK_BACKEND: x11
+          GTK_A11Y: none
+          GSETTINGS_BACKEND: memory
+          SEARCH_REQUIRE_TEST_DISPLAY: 1
+          WEBKIT_DISABLE_DMABUF_RENDERER: 1
+          GSK_RENDERER: cairo
+        run: |
+          meson setup build-linux linux
+          meson compile -C build-linux browser-tests search-linux-web-process-extension
+          xvfb-run -a dbus-run-session -- meson test -C build-linux --suite webkit --print-errorlogs

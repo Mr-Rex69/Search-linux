@@ -155,6 +155,7 @@ browser_tests = executable(
   dependencies: [gtk, webkit, secret, soup, json_glib, archive],
 )
 test('Browser window and session', browser_tests,
+  suite: 'webkit',
   env: ['SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR=' + meson.current_build_dir()],
   timeout: 60,
 )
