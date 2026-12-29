@@ -7,14 +7,19 @@ url='https://github.com/Mr-Rex69/Search-linux'
 license=('MIT')
 depends=('gtk4' 'webkitgtk-6.0' 'libsecret' 'libsoup3' 'json-glib' 'libarchive')
 makedepends=('git' 'meson' 'ninja' 'pkgconf')
-source=("search-linux::git+https://github.com/Mr-Rex69/Search-linux.git#branch=linux/arch-hyprland-port")
-sha256sums=('SKIP')
+# CI builds directly from the checkout it just tested, including pull requests.
+if [[ -z "${SEARCH_SOURCE_DIR:-}" ]]; then
+  source=("search-linux::git+https://github.com/Mr-Rex69/Search-linux.git#branch=linux/sidebar")
+  sha256sums=('SKIP')
+fi
 
 build() {
-  meson setup --prefix=/usr "$srcdir/build" "$srcdir/search-linux/linux"
+  meson setup --prefix=/usr "$srcdir/build" "${SEARCH_SOURCE_DIR:-$srcdir/search-linux/linux}"
   meson compile -C "$srcdir/build"
 }
 
 package() {
   DESTDIR="$pkgdir" meson install -C "$srcdir/build"
+  install -Dm644 "${SEARCH_SOURCE_DIR:-$srcdir/search-linux/linux}/../LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

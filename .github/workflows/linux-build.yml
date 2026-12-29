@@ -40,12 +40,16 @@ jobs:
           done
           export DISPLAY=:99 GDK_BACKEND=x11 GTK_A11Y=none GSETTINGS_BACKEND=memory
           export SEARCH_REQUIRE_TEST_DISPLAY=1
+          export SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR="$PWD/build-linux"
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1
+          export GSK_RENDERER=cairo
           meson test -C build-linux --print-errorlogs
       - name: Build Arch package
         run: |
           useradd --create-home builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
-          runuser -u builder -- bash -lc "cd '$GITHUB_WORKSPACE/linux' && makepkg --nodeps --noconfirm"
+          cd linux
+          runuser -u builder -- env SEARCH_SOURCE_DIR="$PWD" makepkg --nodeps --noconfirm
       - name: Verify packaged native extension
         run: |
           package=$(find linux -maxdepth 1 -name 'search-linux-[0-9]*.pkg.tar.zst' ! -name '*-debug-*' -print -quit)

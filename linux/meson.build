@@ -140,3 +140,21 @@ tab_sidebar_tests = executable(
   dependencies: [gtk],
 )
 test('Tab sidebar interactions', tab_sidebar_tests)
+
+browser_tests = executable(
+  'browser-tests',
+  'tests/browser_tests.c',
+  'src/tab_sidebar.c',
+  'src/tab_session.c',
+  'src/passwords.c',
+  'src/filters.c',
+  'src/userscripts.c',
+  'src/bookmarks.c',
+  'src/extensions.c',
+  'src/extensions_runtime.c',
+  dependencies: [gtk, webkit, secret, soup, json_glib, archive],
+)
+test('Browser window and session', browser_tests,
+  env: ['SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR=' + meson.current_build_dir()],
+  timeout: 60,
+)

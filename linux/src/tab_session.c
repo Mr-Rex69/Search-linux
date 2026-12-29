@@ -1,15 +1,63 @@
 #include "tab_session.h"
 
-static void session_tab_free(gpointer data) {
+SessionTab *session_tab_new(const char *uri, gboolean private_tab) {
+    SessionTab *tab = g_new0(SessionTab, 1);
+    tab->uri = g_strdup(uri && *uri ? uri : "about:blank");
+    tab->private_tab = private_tab;
+    return tab;
+}
+
+SessionTab *session_tab_copy(const SessionTab *tab) {
+    SessionTab *copy = session_tab_new(tab->uri, tab->private_tab);
+    copy->title = g_strdup(tab->title);
+    copy->group = g_strdup(tab->group);
+    copy->pinned = tab->pinned;
+    return copy;
+}
+
+void session_tab_free(gpointer data) {
     SessionTab *tab = data;
+    if (!tab) return;
     g_free(tab->uri);
+    g_free(tab->title);
     g_free(tab->group);
     g_free(tab);
 }
 
+void tab_remember_closed(GQueue *closed, const SessionTab *tab) {
+    if (tab->private_tab || g_str_equal(tab->uri, "about:blank")) return;
+    g_queue_push_head(closed, session_tab_copy(tab));
+    if (closed->length > 25) session_tab_free(g_queue_pop_tail(closed));
+}
+
+void tab_session_write(GKeyFile *state, const GPtrArray *tabs, guint active) {
+    /* Use the same index for all four lists, even with legacy untitled tabs. */
+    g_autofree const char **uris = g_new0(const char *, tabs->len + 1);
+    g_autofree const char **titles = g_new0(const char *, tabs->len + 1);
+    g_autofree const char **groups = g_new0(const char *, tabs->len + 1);
+    g_autofree const char **pins = g_new0(const char *, tabs->len + 1);
+    guint count = 0, selected = 0;
+    for (guint i = 0; i < tabs->len; i++) {
+        const SessionTab *tab = g_ptr_array_index(tabs, i);
+        if (tab->private_tab) continue;
+        if (i <= active) selected = count;
+        uris[count] = tab->uri;
+        titles[count] = tab->title ? tab->title : "";
+        groups[count] = tab->group ? tab->group : "";
+        pins[count] = tab->pinned ? "true" : "false";
+        count++;
+    }
+    g_key_file_set_string_list(state, "session", "tabs", uris, count);
+    g_key_file_set_string_list(state, "session", "titles", titles, count);
+    g_key_file_set_string_list(state, "session", "groups", groups, count);
+    g_key_file_set_string_list(state, "session", "pinned", pins, count);
+    g_key_file_set_integer(state, "session", "active", (int)selected);
+}
+
 GPtrArray *tab_session_read(GKeyFile *state, guint *active) {
-    gsize count = 0, group_count = 0, pin_count = 0;
+    gsize count = 0, title_count = 0, group_count = 0, pin_count = 0;
     g_auto(GStrv) uris = g_key_file_get_string_list(state, "session", "tabs", &count, NULL);
+    g_auto(GStrv) titles = g_key_file_get_string_list(state, "session", "titles", &title_count, NULL);
     g_auto(GStrv) groups = g_key_file_get_string_list(state, "session", "groups", &group_count, NULL);
     g_auto(GStrv) pins = g_key_file_get_string_list(state, "session", "pinned", &pin_count, NULL);
     int selected = g_key_file_get_integer(state, "session", "active", NULL);
@@ -23,8 +71,8 @@ GPtrArray *tab_session_read(GKeyFile *state, guint *active) {
         for (gsize i = 0; i < count; i++) {
             gboolean pinned = i < pin_count && g_str_equal(pins[i], "true");
             if (pinned != (pass == 0)) continue;
-            SessionTab *tab = g_new0(SessionTab, 1);
-            tab->uri = g_strdup(*uris[i] ? uris[i] : "about:blank");
+            SessionTab *tab = session_tab_new(uris[i], FALSE);
+            if (i < title_count && *titles[i]) tab->title = g_strdup(titles[i]);
             if (i < group_count && *groups[i]) tab->group = g_strdup(groups[i]);
             tab->pinned = pinned;
             if (i == (gsize)selected) *active = tabs->len;

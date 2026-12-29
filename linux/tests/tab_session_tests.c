@@ -1,4 +1,5 @@
 #include "tab_session.h"
+#include <string.h>
 
 static void restore_pins(void) {
     g_autoptr(GKeyFile) state = g_key_file_new();
@@ -43,10 +44,68 @@ static void restore_empty(void) {
     g_assert_cmpuint(active, ==, 0);
 }
 
+static void save_excludes_private(void) {
+    g_autoptr(GKeyFile) state = g_key_file_new();
+    g_autoptr(GPtrArray) tabs = g_ptr_array_new_with_free_func(session_tab_free);
+    SessionTab *first = session_tab_new("https://first.example/a;b", FALSE);
+    first->title = g_strdup("Test; a\nb");
+    first->group = g_strdup("Research");
+    SessionTab *secret = session_tab_new("https://secret.example/", TRUE);
+    secret->title = g_strdup("secret tab");
+    secret->pinned = TRUE;
+    SessionTab *last = session_tab_new("https://last.example", FALSE);
+    last->pinned = TRUE;
+    g_ptr_array_add(tabs, first);
+    g_ptr_array_add(tabs, secret);
+    g_ptr_array_add(tabs, last);
+    tab_session_write(state, tabs, 1);
+    g_autofree char *encoded = g_key_file_to_data(state, NULL, NULL);
+    g_assert_null(strstr(encoded, "secret"));
+    guint active;
+    g_autoptr(GPtrArray) restored = tab_session_read(state, &active);
+    g_assert_cmpuint(restored->len, ==, 2);
+    g_assert_cmpuint(active, ==, 1);
+    SessionTab *selected = g_ptr_array_index(restored, active);
+    g_assert_cmpstr(selected->title, ==, first->title);
+    g_assert_cmpstr(selected->uri, ==, first->uri);
+    g_assert_cmpstr(selected->group, ==, first->group);
+    g_assert_false(selected->pinned);
+    g_ptr_array_remove_index(tabs, 2);
+    g_ptr_array_remove_index(tabs, 0);
+    tab_session_write(state, tabs, 0);
+    g_autoptr(GPtrArray) empty = tab_session_read(state, &active);
+    g_assert_cmpuint(empty->len, ==, 0);
+}
+
+static void closed_tabs(void) {
+    GQueue closed = G_QUEUE_INIT;
+    g_autoptr(SessionTab) blank = session_tab_new(NULL, FALSE);
+    g_autoptr(SessionTab) secret = session_tab_new("https://private.example", TRUE);
+    tab_remember_closed(&closed, blank);
+    tab_remember_closed(&closed, secret);
+    g_assert_true(g_queue_is_empty(&closed));
+    for (guint i = 0; i < 30; i++) {
+        g_autofree char *uri = g_strdup_printf("https://example.org/%u", i);
+        g_autoptr(SessionTab) tab = session_tab_new(uri, FALSE);
+        tab->group = g_strdup("Group");
+        tab->pinned = TRUE;
+        tab_remember_closed(&closed, tab);
+    }
+    g_assert_cmpuint(closed.length, ==, 25);
+    SessionTab *tab = g_queue_peek_head(&closed);
+    g_assert_true(tab->pinned);
+    g_assert_cmpstr(tab->group, ==, "Group");
+    g_assert_cmpstr(tab->uri, ==, "https://example.org/29");
+    g_assert_cmpstr(((SessionTab *)g_queue_peek_tail(&closed))->uri, ==, "https://example.org/5");
+    g_queue_clear_full(&closed, session_tab_free);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/session/pins-and-selection", restore_pins);
     g_test_add_func("/session/short-lists", restore_short_lists);
     g_test_add_func("/session/empty", restore_empty);
+    g_test_add_func("/session/private-round-trip", save_excludes_private);
+    g_test_add_func("/session/closed-tabs", closed_tabs);
     return g_test_run();
 }
