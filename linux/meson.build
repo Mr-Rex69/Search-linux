@@ -43,6 +43,8 @@ shared_module(
 executable(
   'search-linux',
   'src/main.c',
+  'src/tab_sidebar.c',
+  'src/tab_session.c',
   'src/passwords.c',
   'src/filters.c',
   'src/userscripts.c',
@@ -120,3 +122,21 @@ extension_runtime_tests = executable(
   dependencies: [dependency('gio-2.0'), dependency('json-glib-1.0'), archive],
 )
 test('WebExtensions safe installation', extension_runtime_tests)
+
+tab_session_tests = executable(
+  'tab-session-tests',
+  'tests/tab_session_tests.c',
+  'src/tab_session.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('glib-2.0')],
+)
+test('Tab session restoration', tab_session_tests)
+
+tab_sidebar_tests = executable(
+  'tab-sidebar-tests',
+  'tests/tab_sidebar_tests.c',
+  'src/tab_sidebar.c',
+  include_directories: include_directories('src'),
+  dependencies: [gtk],
+)
+test('Tab sidebar interactions', tab_sidebar_tests)

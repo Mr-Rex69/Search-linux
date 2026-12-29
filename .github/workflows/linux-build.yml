@@ -21,7 +21,7 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm base-devel git meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret libsoup3 json-glib libarchive
+          pacman -S --needed --noconfirm base-devel git meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret libsoup3 json-glib libarchive xorg-server-xvfb
       - name: Configure
         run: meson setup build-linux linux
       - name: Compile
@@ -30,7 +30,17 @@ jobs:
         run: |
           nm -D --defined-only build-linux/libsearch-linux-web-process-extension.so | grep -q 'webkit_web_process_extension_initialize'
       - name: Run tests
-        run: meson test -C build-linux --print-errorlogs
+        run: |
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+          display_pid=$!
+          trap 'kill "$display_pid"' EXIT
+          for i in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.1
+          done
+          export DISPLAY=:99 GDK_BACKEND=x11 GTK_A11Y=none GSETTINGS_BACKEND=memory
+          export SEARCH_REQUIRE_TEST_DISPLAY=1
+          meson test -C build-linux --print-errorlogs
       - name: Build Arch package
         run: |
           useradd --create-home builder
