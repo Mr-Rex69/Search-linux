@@ -40,9 +40,16 @@ shared_module(
   install_dir: extension_dir,
 )
 
-executable(
-  'search-linux',
-  'src/main.c',
+gnome = import('gnome')
+browser_resources = gnome.compile_resources(
+  'search-resources',
+  'resources/search.gresource.xml',
+  source_dir: 'resources',
+  c_name: 'search_resources',
+)
+browser_sources = files(
+  'src/element_rules.c',
+  'src/curtain.c',
   'src/tab_sidebar.c',
   'src/tab_actions.c',
   'src/suggestions.c',
@@ -63,6 +70,13 @@ executable(
   'src/bookmarks.c',
   'src/extensions.c',
   'src/extensions_runtime.c',
+)
+
+executable(
+  'search-linux',
+  'src/main.c',
+  browser_sources,
+  browser_resources,
   dependencies: [gtk, webkit, secret, soup, json_glib, archive],
   install: true,
   install_dir: get_option('bindir'),
@@ -157,26 +171,8 @@ test('Tab sidebar interactions', tab_sidebar_tests)
 browser_tests = executable(
   'browser-tests',
   'tests/browser_tests.c',
-  'src/tab_sidebar.c',
-  'src/tab_actions.c',
-  'src/suggestions.c',
-  'src/omnibox.c',
-  'src/site_card.c',
-  'src/home_page.c',
-  'src/home_settings.c',
-  'src/home_tiles.c',
-  'src/tab_sleep.c',
-  'src/space_panel.c',
-  'src/spaces.c',
-  'src/split_view.c',
-  'src/address.c',
-  'src/tab_session.c',
-  'src/passwords.c',
-  'src/filters.c',
-  'src/userscripts.c',
-  'src/bookmarks.c',
-  'src/extensions.c',
-  'src/extensions_runtime.c',
+  browser_sources,
+  browser_resources,
   dependencies: [gtk, webkit, secret, soup, json_glib, archive],
 )
 test('Browser window and session', browser_tests,
@@ -241,3 +237,13 @@ home_tiles_tests = executable(
   dependencies: [dependency('gio-2.0')],
 )
 test('Home tiles and bookmark integrity', home_tiles_tests)
+
+element_rules_tests = executable(
+  'element-rules-tests',
+  'tests/element_rules_tests.c',
+  'src/element_rules.c',
+  'src/address.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('gio-2.0')],
+)
+test('Hidden elements and site scope', element_rules_tests)

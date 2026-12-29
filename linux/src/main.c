@@ -23,6 +23,8 @@
 #include "space_panel.h"
 #include "home_page.h"
 #include "site_card.h"
+#include "curtain.h"
+#include "element_rules.h"
 
 static const char *const engines[] = {"DuckDuckGo", "Google", "Brave", "Bing", "Ecosia", "Kagi", NULL};
 
@@ -316,18 +318,11 @@ static void refresh_view_filters(BrowserTab *tab) {
 /* Host options follow the top-level navigation. Private tabs have an
  * independent, in-memory key file for the lifetime of the tab. */
 static void apply_site_options(BrowserTab *tab, gboolean force) {
-    g_autofree char *group = NULL;
-    if (address_is_web(tab->state->uri)) {
-        g_autoptr(GUri) uri = g_uri_parse(tab->state->uri, G_URI_FLAGS_ENCODED, NULL);
-        if (uri && g_uri_get_host(uri)) {
-            g_autofree char *host = g_ascii_strdown(g_uri_get_host(uri), -1);
-            g_autofree char *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, host, -1);
-            group = g_strconcat("site-", digest, NULL);
-        }
-    }
+    g_autofree char *group = site_group_for_uri(tab->state->uri);
     if (!force && g_strcmp0(tab->site_group, group) == 0) return;
     g_free(tab->site_group);
     tab->site_group = g_steal_pointer(&group);
+    curtain_apply(tab->view, tab_settings(tab), tab->site_group, tab->state->uri);
     gboolean disabled = site_option(tab, "filters-off");
     if (force || tab->filters_off != disabled) {
         tab->filters_off = disabled;
@@ -2557,52 +2552,64 @@ static void open_reader(GtkButton *button, Browser *browser) {
                                         reader_finished, browser);
 }
 
-static void apply_element_rule(GtkButton *button, gpointer user_data) {
-    (void)button;
-    gpointer *data = user_data;
-    Browser *browser = data[0];
-    GtkWidget *entry = data[1];
-    const char *selector = gtk_editable_get_text(GTK_EDITABLE(entry));
-    if (!selector || !*selector || strlen(selector) > 512) return;
-    WebKitWebView *view = current_view(browser);
-    if (!view) return;
-    WebKitUserContentManager *manager =
-        webkit_web_view_get_user_content_manager(view);
-    if (!manager) return;
-    char *css = g_strdup_printf("%s { display:none !important; visibility:hidden !important; }", selector);
-    WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new(
-        css, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-        WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
-    webkit_user_content_manager_add_style_sheet(manager, sheet);
-    webkit_user_style_sheet_unref(sheet);
-    g_free(css);
-    gtk_label_set_text(GTK_LABEL(browser->status), "Element hiding rule applied to this tab");
+static void curtain_result(WebKitWebView *view, const char *group, CurtainAction action,
+                           const char *selector) {
+    BrowserTab *tab = tab_for_view(view);
+    if (!tab || tab->browser->closing || tab != current_tab(tab->browser) ||
+        !group || g_strcmp0(group, tab->site_group)) return;
+    Browser *browser = tab->browser;
+    GtkLabel *status = GTK_LABEL(browser->status);
+    if (action == CURTAIN_PICK) {
+        gtk_label_set_text(status, "Click to hide · ↑ Parent · ↓ Original · Esc Cancel");
+        curtain_pick(view, group, curtain_result);
+        return;
+    }
+    if (action == CURTAIN_CANCEL) {
+        gtk_label_set_text(status, "No element selected");
+        return;
+    }
+    GKeyFile *settings = tab_settings(tab);
+    gboolean changed = action == CURTAIN_ADD ? element_rule_add(settings, group, selector) :
+        element_rule_remove(settings, group, selector);
+    if (!changed) {
+        gtk_label_set_text(status, "No change. Check the selector or the list of hidden elements.");
+        return;
+    }
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        BrowserTab *other = tab_at(browser, i);
+        if (other->view && settings == tab_settings(other) && g_strcmp0(group, other->site_group) == 0)
+            curtain_apply(other->view, settings, group, other->state->uri);
+    }
+    if (!tab->state->private_tab) save_session(browser);
+    gtk_label_set_text(status, action == CURTAIN_RESTORE ? "Hidden elements updated" :
+        tab->state->private_tab ? "Hidden in this private tab" : "Hidden on this site · Ctrl+Shift+U to review");
 }
 
 static void show_element_hider(GtkButton *button, Browser *browser) {
     (void)button;
-    GtkWidget *window = gtk_window_new();
-    gtk_window_set_title(GTK_WINDOW(window), "Hide page element");
-    gtk_window_set_default_size(GTK_WINDOW(window), 460, 120);
-    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_set_margin_start(box, 12);
-    gtk_widget_set_margin_end(box, 12);
-    gtk_widget_set_margin_top(box, 12);
-    gtk_widget_set_margin_bottom(box, 12);
-    GtkWidget *entry = gtk_entry_new();
-    gtk_widget_set_hexpand(entry, TRUE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "CSS selector, e.g. .sidebar");
-    GtkWidget *apply = gtk_button_new_with_label("Hide");
-    gpointer *data = g_new(gpointer, 2);
-    data[0] = browser;
-    data[1] = entry;
-    g_object_set_data_full(G_OBJECT(apply), "rule-data", data, g_free);
-    g_signal_connect(apply, "clicked", G_CALLBACK(apply_element_rule), data);
-    gtk_box_append(GTK_BOX(box), entry);
-    gtk_box_append(GTK_BOX(box), apply);
-    gtk_window_set_child(GTK_WINDOW(window), box);
-    gtk_window_present(GTK_WINDOW(window));
+    BrowserTab *tab = current_tab(browser);
+    if (!tab || !tab->view || !tab->site_group) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Open a website to choose an element");
+        return;
+    }
+    if (curtain_cancel(tab->view)) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "");
+        return;
+    }
+    curtain_result(tab->view, tab->site_group, CURTAIN_PICK, NULL);
+}
+
+static void show_hidden_elements(GtkButton *button, Browser *browser) {
+    (void)button;
+    BrowserTab *tab = current_tab(browser);
+    if (!tab || !tab->view || !tab->site_group) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Open a website to review hidden elements");
+        return;
+    }
+    curtain_cancel(tab->view);
+    curtain_manage(tab->view, GTK_WINDOW(browser->window), tab_settings(tab), tab->site_group,
+                   curtain_result);
 }
 
 static void navigate(Browser *browser, const char *text) {
@@ -2771,6 +2778,7 @@ static void page_load_changed(WebKitWebView *view, WebKitLoadEvent event,
                               Browser *browser) {
     BrowserTab *tab = tab_for_view(view);
     if (!tab || browser->closing) return;
+    if (event == WEBKIT_LOAD_STARTED) curtain_cancel(view);
     tab_sleep_loaded(view, &tab->sleep, event);
     if (event != WEBKIT_LOAD_FINISHED) return;
     const char *uri = webkit_web_view_get_uri(view);
@@ -4116,6 +4124,7 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     ensure_view(tab);
     BrowserTab *previous = tab_for_page(browser->foreground_page);
     if (previous) {
+        curtain_cancel(previous->view);
         previous->sleep.last_active = g_get_monotonic_time();
         g_object_remove_weak_pointer(G_OBJECT(previous->page), (gpointer *)&browser->foreground_page);
     }
@@ -4140,6 +4149,7 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
 static void detach_view(BrowserTab *tab) {
     Browser *browser = tab->browser;
     WebKitWebView *view = tab->view;
+    curtain_cancel(view);
     g_signal_handlers_disconnect_by_data(view, browser);
     g_object_set_data(G_OBJECT(view), "browser-tab", NULL);
     g_object_set_data(G_OBJECT(tab->page), "content-manager", NULL);
@@ -4287,6 +4297,10 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
     GdkModifierType mods = state & gtk_accelerator_get_default_mod_mask();
     guint key = gdk_keyval_to_lower(keyval);
     WebKitWebView *view = current_view(browser);
+    if (key == GDK_KEY_Escape && curtain_cancel(view)) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "");
+        return TRUE;
+    }
     if (omnibox_key(&browser->omnibox, keyval, mods)) return TRUE;
     if (shortcut_matches(browser, keyval, state, 0, "<Control>l")) {
         edit_address(NULL, browser);
@@ -4329,6 +4343,7 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
         case GDK_KEY_r: open_reader(NULL, browser); break;
         case GDK_KEY_p: request_pip(NULL, browser); break;
         case GDK_KEY_h: show_element_hider(NULL, browser); break;
+        case GDK_KEY_u: show_hidden_elements(NULL, browser); break;
         case GDK_KEY_j: show_downloads(NULL, browser); break;
         case GDK_KEY_bracketleft: case GDK_KEY_braceleft: jump_relative(browser, -1); break;
         case GDK_KEY_bracketright: case GDK_KEY_braceright: jump_relative(browser, 1); break;
@@ -4425,6 +4440,7 @@ static void status_changed(GtkLabel *label, GParamSpec *pspec, Browser *browser)
 static gboolean window_close(GtkWindow *window, Browser *browser) {
     (void)window;
     browser->closing = TRUE;
+    curtain_cancel(current_view(browser));
     g_clear_handle_id(&browser->sleep_timeout, g_source_remove);
     omnibox_hide(&browser->omnibox);
     g_clear_handle_id(&browser->save_timeout, g_source_remove);
@@ -4642,7 +4658,7 @@ static void site_command(gpointer data, SiteCommand action) {
         gtk_label_set_text(GTK_LABEL(browser->status), "Address copied");
         break;
     case SITE_RELOAD: webkit_web_view_reload(view); break;
-    case SITE_HIDE: show_element_hider(NULL, browser); break;
+    case SITE_HIDE: show_hidden_elements(NULL, browser); break;
     case SITE_ZOOM_IN: case SITE_ZOOM_OUT: case SITE_ZOOM_RESET: {
         double level = webkit_web_view_get_zoom_level(view);
         level = action == SITE_ZOOM_RESET ? 1.0 : level + (action == SITE_ZOOM_IN ? 0.1 : -0.1);
@@ -6371,6 +6387,7 @@ static GtkWidget *browser_menu(Browser *browser, gboolean top) {
         { NULL, NULL },
         { "Reader mode", G_CALLBACK(open_reader) },
         { "Hide an element", G_CALLBACK(show_element_hider) },
+        { "Review hidden elements", G_CALLBACK(show_hidden_elements) },
         { "Picture in picture", G_CALLBACK(request_pip) },
         { "Site permissions", G_CALLBACK(show_site_permissions) },
         { "Content filters", G_CALLBACK(show_filter_manager) },

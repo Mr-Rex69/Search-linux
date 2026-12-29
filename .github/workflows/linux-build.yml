@@ -106,9 +106,3 @@ jobs:
           path: build-linux/screenshots/*.png
           if-no-files-found: warn
           retention-days: 14
-      - name: Inspect new tab fixture
-        if: always()
-        run: |
-          if [ -f build-linux/screenshots/new-tab.png ]; then
-            base64 -w 4000 build-linux/screenshots/new-tab.png | sed 's/^/PNGFRAME /'
-          fi

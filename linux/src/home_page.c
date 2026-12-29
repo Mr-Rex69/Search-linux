@@ -297,7 +297,7 @@ void home_page_init(HomePage *home, GtkWindow *parent, GKeyFile *state, const ch
     gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(home->tiles), 1);
     gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(home->tiles), 6);
     gtk_box_append(GTK_BOX(home->content), home->tiles);
-    home->customize = gtk_button_new_from_icon_name("preferences-system-symbolic");
+    home->customize = gtk_button_new_with_label("Customize");
     gtk_widget_set_tooltip_text(home->customize, "Customize new tabs");
     gtk_widget_set_halign(home->customize, GTK_ALIGN_END);
     gtk_widget_set_valign(home->customize, GTK_ALIGN_END);

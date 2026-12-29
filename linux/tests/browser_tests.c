@@ -154,11 +154,15 @@ static void received_script(GObject *object, GAsyncResult *result, gpointer data
     g_assert_nonnull(*out);
 }
 
-static JSCValue *run_script(WebKitWebView *view, const char *script) {
+static JSCValue *run_script_in_world(WebKitWebView *view, const char *script, const char *world) {
     JSCValue *out = NULL;
-    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL, received_script, &out);
+    webkit_web_view_evaluate_javascript(view, script, -1, world, NULL, NULL, received_script, &out);
     while (!out) g_main_context_iteration(NULL, TRUE);
     return out;
+}
+
+static JSCValue *run_script(WebKitWebView *view, const char *script) {
+    return run_script_in_world(view, script, NULL);
 }
 
 static void wait_for_load(WebKitWebView *view, const char *title) {
@@ -182,7 +186,8 @@ static void local_page(SoupServer *server, SoupServerMessage *message, const cha
     (void)query;
     (void)data;
     const char *html;
-    if (g_str_equal(path, "/first")) html = "<!DOCTYPE html><title>Sleep back</title><p>Back</p>";
+    if (g_str_equal(path, "/first")) html = "<!DOCTYPE html><title>Sleep back</title><p>Back</p>"
+        "<aside id='promo'>Announcement</aside><div class='adsbygoogle' id='ad'>Ad</div>";
     else if (g_str_equal(path, "/second"))
         html = "<title>Sleep front</title><input><div style='height:4000px'>Page</div>";
     else {
@@ -210,12 +215,59 @@ static gboolean report_test_load_failure(WebKitWebView *view, WebKitLoadEvent ev
     return FALSE;
 }
 
+static gboolean element_hidden(WebKitWebView *view, const char *id) {
+    g_autofree char *script = g_strdup_printf(
+        "getComputedStyle(document.getElementById('%s')).display==='none'", id);
+    g_autoptr(JSCValue) value = run_script(view, script);
+    return jsc_value_to_boolean(value);
+}
+
+static void test_curtain(Browser *browser) {
+    BrowserTab *tab = current_tab(browser);
+    WebKitWebView *view = tab->view;
+    g_assert_false(element_hidden(view, "promo"));
+    show_element_hider(NULL, browser);
+    g_autoptr(JSCValue) isolated = run_script(view, "typeof globalThis.searchPicker==='undefined'");
+    g_assert_true(jsc_value_to_boolean(isolated));
+    g_autoptr(JSCValue) picked = run_script_in_world(view,
+        "searchPicker.paint(document.querySelector('#promo'));searchPicker.accept();true", CURTAIN_WORLD);
+    g_assert_true(jsc_value_to_boolean(picked));
+    while (g_object_get_data(G_OBJECT(view), "curtain-request")) g_main_context_iteration(NULL, TRUE);
+    g_auto(GStrv) rules = element_rules_read(tab_settings(tab), tab->site_group);
+    g_assert_cmpstr(rules[0], ==, "#promo");
+    g_assert_true(element_hidden(view, "promo"));
+    webkit_web_view_reload(view);
+    wait_for_load(view, "Sleep back");
+    g_assert_true(element_hidden(view, "promo"));
+    show_element_hider(NULL, browser);
+    g_assert_true(key_pressed(NULL, GDK_KEY_Escape, 0, 0, browser));
+    g_assert_null(g_object_get_data(G_OBJECT(view), "curtain-request"));
+    g_assert_true(element_hidden(view, "promo"));
+
+    add_tab_full(browser, tab->state->uri, TRUE);
+    BrowserTab *secret = current_tab(browser);
+    wait_for_load(secret->view, "Sleep back");
+    g_assert_false(element_hidden(secret->view, "promo"));
+    curtain_result(secret->view, secret->site_group, CURTAIN_ADD, "p");
+    g_auto(GStrv) private_rules = element_rules_read(tab_settings(secret), secret->site_group);
+    g_assert_cmpstr(private_rules[0], ==, "p");
+    g_assert_true(element_hidden(view, "promo"));
+    g_assert_false(element_hidden(secret->view, "promo"));
+    close_tab(NULL, secret->page);
+    g_assert_true(current_tab(browser) == tab);
+    curtain_result(view, tab->site_group, CURTAIN_RESTORE, "#promo");
+    g_assert_false(element_hidden(view, "promo"));
+    g_assert_null(element_rules_css(browser->state, tab->site_group));
+}
+
 static void test_site_card(Browser *browser) {
     BrowserTab *tab = current_tab(browser);
     SiteCard *card = &browser->card;
+    g_test_message("Site card, native filter and autoplay");
     g_assert_true(browser->filters_prepared);
     g_assert_nonnull(browser->content_filter);
     g_assert_false(tab->filters_off);
+    g_assert_true(element_hidden(tab->view, "ad"));
     g_assert_true(gtk_widget_get_visible(browser->search));
     g_assert_false(gtk_widget_get_visible(browser->address));
     g_signal_emit_by_name(g_object_get_data(G_OBJECT(tab->page), "sidebar-button"), "clicked");
@@ -235,11 +287,13 @@ static void test_site_card(Browser *browser) {
     gtk_check_button_set_active(GTK_CHECK_BUTTON(card->block), FALSE);
     g_assert_true(tab->filters_off);
     wait_for_load(tab->view, "Sleep back");
+    g_assert_false(element_hidden(tab->view, "ad"));
     open_site_card(browser);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(card->block), TRUE);
     g_assert_false(tab->filters_off);
     wait_for_load(tab->view, "Sleep back");
     g_assert_false(site_option(tab, "filters-off"));
+    g_assert_true(element_hidden(tab->view, "ad"));
 }
 
 static void test_sleep(Browser *browser, const char *base) {
@@ -253,6 +307,8 @@ static void test_sleep(Browser *browser, const char *base) {
     webkit_web_view_load_uri(tab->view, first_uri);
     wait_for_load(tab->view, "Sleep back");
     test_site_card(browser);
+    g_test_message("Picking, restoring and isolating hidden elements");
+    test_curtain(browser);
     webkit_web_view_load_uri(tab->view, second_uri);
     wait_for_load(tab->view, "Sleep front");
     g_assert_true(webkit_web_view_can_go_back(tab->view));
