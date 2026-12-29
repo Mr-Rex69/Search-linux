@@ -5,7 +5,6 @@ static void select_page(GtkButton *button, GtkWidget *page) {
     int position = gtk_notebook_page_num(tabs, page);
     if (position >= 0) {
         gtk_notebook_set_current_page(tabs, position);
-        gtk_widget_grab_focus(page);
     }
 }
 

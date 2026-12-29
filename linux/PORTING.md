@@ -1,0 +1,35 @@
+# Linux port handoff
+
+The native GTK 4 and WebKitGTK 6 implementation lives in `linux/`. Work continues on [linux/sidebar](https://github.com/Mr-Rex69/Search-linux/tree/linux/sidebar) from [the Arch port](https://github.com/Mr-Rex69/Search-linux/commit/626754cc349fc7fba2cbec141ab138c846a1d2f7). The comparison point is [Search on macOS at 92ae8df](https://github.com/driceroland/Search/tree/92ae8dfb771c00b4b7eb3764d0001888b1a53f38). Recheck its README, release notes and Swift tests when adopting a newer reference. The root build scripts are for macOS.
+
+## Running and checking changes
+
+- Follow [the Linux README](README.md). For a lightweight build use `meson compile -C build-linux -j1` and `meson test -C build-linux --num-processes 1 --print-errorlogs`.
+- The Arch CI job compiles with warnings as errors, exercises GTK under Xvfb and packages the checked-out sources. The Ubuntu job runs the actual WebKit browser in a temporary profile on a virtual display. The job grants its test binary the namespace permission needed by WebKit's sandbox. No machine-wide user namespace setting is changed.
+- Run `meson test -C build-linux --suite webkit --print-errorlogs` with a working display and WebKit sandbox to exercise the real window. Headless runs without a display skip GTK and browser tests. Do not treat a skip as a pass.
+- For manual Wayland checks use a fresh, disposable profile and the native extension directory. Do not point tests at an existing profile. Check the blank window, an existing session, narrow and wide layouts, light and dark appearances, popovers, menus, keyboard-only navigation, a real download and an actual sign-in prompt. CI uses local fixtures and does not verify external sites or desktop portals.
+
+## Feature map
+
+| Upstream area | Linux implementation | Remaining work |
+| --- | --- | --- |
+| Side, TabBar, Pins | Left and top layouts, folding, letter pins, persisted layout and real tab groups | Dragging in the sidebar, icons, context actions and fine layout details |
+| Session, Tab, TabSwitcher | On-demand views, cached titles, pin and group restoration, in-memory reopen, duplicate, local tab search and recent order | Background sleep policy, keep-awake controls, thumbnails and session crash recovery |
+| Address, Omnibox, History | Local completion by title or URL, empty and local-file inputs, LAN, IPv6, international names, multiple search providers | Engine suggestions with explicit opt-in, site card and configurable search shortcuts |
+| Split, Spaces, Little, Peek | Two to four resizable panes backed by real tabs, focus tracking, separate without reload, named tab groups | Drag into split, persistent splits, multiple spaces, small windows, link previews |
+| Design, HomeTheme, HomeTiles | Native GTK styling, configurable blank page or homepage | Theme selection, backgrounds and editable tiles |
+| Shield, Curtain, Reading | Basic tracker lists, limited ABP, manual CSS hider and reader window | Persistent site-specific rules, element picker, exceptions and reading controls |
+| Downloads, Bookmarks | Stored download records, bookmark folders and HTML import/export | Download search, management, queues, history export and browser-to-browser migration |
+| Profiles, Vault, Forms | Profile-specific data and Secret Service, manual fill, separate ephemeral private sessions | Capture and successful-sign-in detection, broader import support and safe handling of OS-specific APIs |
+| Extensions, ExtensionShims | Unpacked and ZIP installs, isolated content scripts, subset of storage and tabs APIs, persistent MV2 scripts and popup windows | Permission coverage, reply routing, service worker lifecycle, action buttons and verified store packages |
+| Settings, Shortcuts | Homepage, startup and provider selection, five configurable accelerators, additional built-in Linux shortcuts | Complete settings search and keyboard customization |
+| Platform services | GTK launch integration, desktop files, Arch packages and CI | Other distributions, system integration and Linux equivalents for Apple-only functionality |
+
+This list reports concrete features, not a percentage. Native iCloud and Apple Keychain services require separate platform decisions. Never claim a private, signed, or synchronized operation is supported without tests for its boundaries.
+
+## Code entry points
+
+- `src/main.c` owns the application, browser tab shells, view creation, navigation and managers. A notebook page owns its tab record. The WebKit view can be absent until selection. Never assume that a notebook page is itself a WebKit view. A separate GTK stack owns the awake views. The split tree in `src/split_view.c` reparents the existing views during layout changes.
+- `src/tab_session.c` reads and writes the parallel lists in the existing INI file. It strips private tabs and remaps selection when ordering pins. The closed stack is in memory.
+- `src/tab_sidebar.c` renders regular rows and pins. `src/omnibox.c` handles the address and recent-tab overlay. Ranking, privacy filtering and history titles are in `src/suggestions.c`. Address interpretation lives in `src/address.c`.
+- `tests/browser_tests.c` exercises the actual application callbacks in a test-only translation unit. When adding a new module to the app, include it in the browser test build too. Keep fixture pages local and free of personal data.

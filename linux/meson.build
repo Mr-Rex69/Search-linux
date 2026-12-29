@@ -46,6 +46,7 @@ executable(
   'src/tab_sidebar.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/split_view.c',
   'src/address.c',
   'src/tab_session.c',
   'src/passwords.c',
@@ -150,6 +151,7 @@ browser_tests = executable(
   'src/tab_sidebar.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/split_view.c',
   'src/address.c',
   'src/tab_session.c',
   'src/passwords.c',
@@ -184,3 +186,12 @@ suggestions_tests = executable(
   dependencies: [dependency('gio-2.0')],
 )
 test('Local suggestions and history', suggestions_tests)
+
+split_view_tests = executable(
+  'split-view-tests',
+  'tests/split_view_tests.c',
+  'src/split_view.c',
+  include_directories: include_directories('src'),
+  dependencies: [gtk],
+)
+test('Split pane lifecycle', split_view_tests)

@@ -46,6 +46,36 @@ static void test_tab_switcher(Browser *browser) {
     toggle_layout(NULL, browser);
 }
 
+static void test_split(Browser *browser) {
+    BrowserTab *original = current_tab(browser);
+    BrowserTab *second = tab_at(browser, 1);
+    WebKitWebView *original_view = original->view;
+    WebKitWebView *second_view = second->view;
+    g_assert_true(join_split(original, second));
+    g_assert_cmpuint(browser->split.count, ==, 2);
+    g_assert_true(current_tab(browser) == second);
+    g_assert_true(gtk_stack_get_visible_child(browser->split.stack) == browser->split.root);
+    GdkModifierType mods = GDK_CONTROL_MASK | GDK_ALT_MASK;
+    key_pressed(NULL, GDK_KEY_Left, 0, mods, browser);
+    g_assert_true(current_view(browser) == original_view);
+    key_pressed(NULL, GDK_KEY_Right, 0, mods, browser);
+    g_assert_true(current_view(browser) == second_view);
+    split_add(NULL, browser);
+    g_assert_cmpuint(browser->split.count, ==, 3);
+    BrowserTab *extra = current_tab(browser);
+    g_assert_true(omnibox_visible(&browser->omnibox));
+    omnibox_hide(&browser->omnibox);
+    close_tab(NULL, extra->page);
+    g_assert_cmpuint(browser->split.count, ==, 2);
+    g_assert_true(current_view(browser) == second_view);
+    split_toggle(NULL, browser);
+    g_assert_cmpuint(browser->split.count, ==, 0);
+    g_assert_true(original->view == original_view);
+    g_assert_true(second->view == second_view);
+    g_assert_true(gtk_stack_get_visible_child(browser->split.stack) == GTK_WIDGET(second_view));
+    g_assert_cmpstr(webkit_web_view_get_title(second->view), ==, "Local fixture");
+}
+
 static void browser_session(void) {
     Browser browser = {0};
     browser.profile_name = g_strdup("test");
@@ -82,6 +112,7 @@ static void browser_session(void) {
         g_object_get_data(G_OBJECT(current_tab(&browser)->page), "sidebar-button"));
 
     test_tab_switcher(&browser);
+    test_split(&browser);
     new_private_tab(NULL, &browser);
     gtk_editable_set_text(GTK_EDITABLE(browser.omnibox.entry), "record");
     g_assert_cmpuint(browser.omnibox.matches->items->len, ==, 0);

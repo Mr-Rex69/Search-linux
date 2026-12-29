@@ -17,6 +17,7 @@
 #define APP_ID "com.mrrex.SearchLinux"
 #include "address.h"
 #include "omnibox.h"
+#include "split_view.h"
 
 static const char *const engines[] = {"DuckDuckGo", "Google", "Brave", "Bing", "Ecosia", "Kagi", NULL};
 
@@ -65,9 +66,7 @@ typedef struct {
     SoupSession *http_session;
     GPtrArray *filter_entries;
     char *filter_lists_path;
-    GtkWidget *split_paned;
-    GtkWidget *split_view;
-    gboolean split_enabled;
+    SplitView split;
     GPtrArray *downloads;
     GtkWidget *downloads_window;
     GtkWidget *downloads_list;
@@ -2597,6 +2596,11 @@ static void close_tab(GtkButton *button, GtkWidget *page) {
     int index = tab_position(tab);
     if (index < 0) return;
     tab_remember_closed(&browser->closed_tabs, tab->state);
+    if (tab == current_tab(browser) && tab->view) {
+        GtkWidget *neighbor = split_view_adjacent(&browser->split, GTK_WIDGET(tab->view), 1);
+        if (!neighbor) neighbor = split_view_adjacent(&browser->split, GTK_WIDGET(tab->view), -1);
+        if (neighbor) select_tab(tab_for_view(WEBKIT_WEB_VIEW(neighbor)));
+    }
     gtk_notebook_remove_page(tabs, index);
     if (gtk_notebook_get_n_pages(tabs) == 0)
         add_tab(browser, browser->use_homepage_new_tabs && browser->homepage && *browser->homepage
@@ -3788,6 +3792,15 @@ static void apply_browser_extensions(Browser *browser,
     g_dir_close(directory);
 }
 
+static void pane_focused(GtkEventControllerFocus *focus, Browser *browser) {
+    if (browser->split.changing || browser->closing) return;
+    GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(focus));
+    if (split_view_contains(&browser->split, view) && view != GTK_WIDGET(current_view(browser))) {
+        BrowserTab *tab = tab_for_view(WEBKIT_WEB_VIEW(view));
+        if (tab) select_tab(tab);
+    }
+}
+
 static void ensure_view(BrowserTab *tab) {
     if (!tab || tab->view) return;
     Browser *browser = tab->browser;
@@ -3815,7 +3828,10 @@ static void ensure_view(BrowserTab *tab) {
     apply_browser_extensions(browser, manager, private_tab);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
     gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
-    gtk_box_append(GTK_BOX(tab->page), GTK_WIDGET(view));
+    GtkEventController *focus = gtk_event_controller_focus_new();
+    g_signal_connect(focus, "enter", G_CALLBACK(pane_focused), browser);
+    gtk_widget_add_controller(GTK_WIDGET(view), focus);
+    gtk_stack_add_child(browser->split.stack, GTK_WIDGET(view));
     g_signal_connect(view, "notify::uri", G_CALLBACK(update_address), browser);
     g_signal_connect(view, "notify::title", G_CALLBACK(update_title), browser);
     g_signal_connect(view, "load-changed", G_CALLBACK(page_load_changed), browser);
@@ -3902,11 +3918,13 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     if (!tab) return;
     ensure_view(tab);
     tab->last_used = ++browser->selection_count;
+    split_view_present(&browser->split, GTK_WIDGET(tab->view));
     show_address(browser, tab->state->uri);
     if (omnibox_visible(&browser->omnibox)) omnibox_hide(&browser->omnibox);
     gtk_label_set_text(GTK_LABEL(browser->status), "");
     refresh_tab_label(tab);
     tab_sidebar_select(&browser->sidebar, page);
+    gtk_widget_grab_focus(GTK_WIDGET(tab->view));
     save_session(browser);
 }
 
@@ -3918,6 +3936,9 @@ static void tabs_changed(GtkNotebook *notebook, GtkWidget *page,
         if (tab && tab->view) {
             g_signal_handlers_disconnect_by_data(tab->view, browser);
             g_object_set_data(G_OBJECT(tab->view), "browser-tab", NULL);
+            split_view_remove(&browser->split, GTK_WIDGET(tab->view));
+            tab->view = NULL;
+            split_view_present(&browser->split, GTK_WIDGET(current_view(browser)));
         }
         g_object_set_data(G_OBJECT(page), "sidebar-button", NULL);
     }
@@ -4066,6 +4087,12 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
         switch (key) {
         case GDK_KEY_r: if (view) webkit_web_view_reload_bypass_cache(view); break;
         case GDK_KEY_n: split_toggle(NULL, browser); break;
+        case GDK_KEY_Left: case GDK_KEY_Right: {
+            GtkWidget *neighbor = split_view_adjacent(&browser->split, GTK_WIDGET(view),
+                                                       key == GDK_KEY_Left ? -1 : 1);
+            if (neighbor) select_tab(tab_for_view(WEBKIT_WEB_VIEW(neighbor)));
+            break;
+        }
         case GDK_KEY_l: show_password_manager(NULL, browser); break;
         default: return FALSE;
         }
@@ -4164,64 +4191,44 @@ static void restore_session(Browser *browser) {
     switch_tab(tabs, tab_at(browser, (int)active)->page, active, browser);
 }
 
-static void split_toggle(GtkButton *button, Browser *browser) {
-    (void)button;
-    GtkWidget *root = browser->split_enabled
-        ? gtk_widget_get_parent(browser->split_paned)
-        : gtk_widget_get_parent(browser->tabs);
-    if (!root) return;
-    if (!browser->split_enabled) {
-        browser->split_paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-        gtk_widget_set_vexpand(browser->split_paned, TRUE);
-        gtk_paned_set_wide_handle(GTK_PANED(browser->split_paned), TRUE);
-        g_object_ref(browser->tabs);
-        gtk_box_remove(GTK_BOX(root), browser->tabs);
-        gtk_paned_set_start_child(GTK_PANED(browser->split_paned), browser->tabs);
-        g_object_unref(browser->tabs);
-        WebKitWebView *active_for_split = current_view(browser);
-        WebKitNetworkSession *split_session = webkit_web_view_get_network_session(active_for_split);
-        browser->split_view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
-            "network-session", split_session, NULL);
-        g_object_set_data(G_OBJECT(browser->split_view), "private-tab",
-                          GINT_TO_POINTER(view_is_private(active_for_split)));
-        g_object_set_data(G_OBJECT(browser->split_view), "browser", browser);
-        g_signal_connect(browser->split_view, "decide-policy",
-                     G_CALLBACK(handle_pdf_response), browser);
-    g_signal_connect(browser->split_view, "permission-request",
-                         G_CALLBACK(permission_request), browser);
-        g_signal_connect(browser->split_view, "create",
-                         G_CALLBACK(create_popup), browser);
-        WebKitUserContentManager *manager =
-            webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
-        install_privacy_tools(manager);
-        if (browser->content_filter)
-            webkit_user_content_manager_add_filter(manager, browser->content_filter);
-        apply_custom_filters(browser, manager);
-        apply_user_scripts(browser, manager, view_is_private(active_for_split));
-        gtk_widget_set_hexpand(browser->split_view, TRUE);
-        gtk_widget_set_vexpand(browser->split_view, TRUE);
-        gtk_paned_set_end_child(GTK_PANED(browser->split_paned), browser->split_view);
-        gtk_paned_set_resize_start_child(GTK_PANED(browser->split_paned), TRUE);
-        gtk_paned_set_resize_end_child(GTK_PANED(browser->split_paned), TRUE);
-        gtk_box_append(GTK_BOX(root), browser->split_paned);
-        WebKitWebView *active = current_view(browser);
-        const char *uri = active ? webkit_web_view_get_uri(active) : "about:blank";
-        if (uri) webkit_web_view_load_uri(WEBKIT_WEB_VIEW(browser->split_view), uri);
-        browser->split_enabled = TRUE;
-    } else {
-        GtkWidget *paned = browser->split_paned;
-        g_object_ref(paned);
-        g_object_ref(browser->tabs);
-        gtk_box_remove(GTK_BOX(root), paned);
-        gtk_paned_set_start_child(GTK_PANED(paned), NULL);
-        gtk_paned_set_end_child(GTK_PANED(paned), NULL);
-        gtk_box_append(GTK_BOX(root), browser->tabs);
-        g_object_unref(browser->tabs);
-        g_object_unref(paned);
-        browser->split_view = NULL;
-        browser->split_paned = NULL;
-        browser->split_enabled = FALSE;
+static gboolean join_split(BrowserTab *active, BrowserTab *next) {
+    if (!active || !next || active == next) return FALSE;
+    Browser *browser = active->browser;
+    if (active->state->private_tab != next->state->private_tab) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Choose two tabs of the same privacy type");
+        return FALSE;
     }
+    ensure_view(active);
+    ensure_view(next);
+    if (!split_view_add(&browser->split, GTK_WIDGET(active->view), GTK_WIDGET(next->view)))
+        return FALSE;
+    select_tab(next);
+    return TRUE;
+}
+
+static void split_add(GtkButton *button, Browser *browser) {
+    (void)button;
+    BrowserTab *active = current_tab(browser);
+    if (!active) return;
+    if (split_view_contains(&browser->split, GTK_WIDGET(active->view)) &&
+        browser->split.count >= SPLIT_MAX_PAGES) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Split view holds up to four pages");
+        return;
+    }
+    g_autoptr(SessionTab) state = session_tab_new("about:blank", active->state->private_tab);
+    BrowserTab *next = open_tab(browser, state, FALSE);
+    if (join_split(active, next)) edit_address(NULL, browser);
+}
+
+static void split_toggle(GtkButton *button, Browser *browser) {
+    GtkWidget *view = GTK_WIDGET(current_view(browser));
+    if (!split_view_contains(&browser->split, view)) {
+        split_add(button, browser);
+        return;
+    }
+    split_view_separate(&browser->split);
+    split_view_present(&browser->split, view);
+    gtk_widget_grab_focus(view);
 }
 
 static void pip_finished(GObject *object, GAsyncResult *result, gpointer user_data) {
@@ -4285,9 +4292,6 @@ static void filter_saved(GObject *source, GAsyncResult *result, gpointer user_da
             g_object_get_data(G_OBJECT(page), "content-manager");
         if (manager) webkit_user_content_manager_add_filter(manager, filter);
     }
-    if (browser->split_view)
-        webkit_user_content_manager_add_filter(webkit_web_view_get_user_content_manager(
-            WEBKIT_WEB_VIEW(browser->split_view)), filter);
 }
 
 
@@ -4350,10 +4354,6 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
             if (manager && previous->filter)
                 webkit_user_content_manager_remove_filter(manager, previous->filter);
         }
-        if (browser->split_view && previous->filter)
-            webkit_user_content_manager_remove_filter(
-                webkit_web_view_get_user_content_manager(
-                    WEBKIT_WEB_VIEW(browser->split_view)), previous->filter);
         if (previous->row) {
             GtkWidget *parent = gtk_widget_get_parent(previous->row);
             if (parent && GTK_IS_LIST_BOX(parent))
@@ -4380,12 +4380,6 @@ static void imported_filter_saved(GObject *source, GAsyncResult *result,
         WebKitUserContentManager *manager =
             g_object_get_data(G_OBJECT(page), "content-manager");
         if (manager) apply_custom_filters(browser, manager);
-    }
-    if (browser->split_view) {
-        WebKitUserContentManager *manager =
-            webkit_web_view_get_user_content_manager(
-                WEBKIT_WEB_VIEW(browser->split_view));
-        apply_custom_filters(browser, manager);
     }
     char *message = g_strdup_printf(
         "Imported %s: %u supported rules; %u lines skipped",
@@ -4603,12 +4597,6 @@ static void filter_toggle_changed(GtkCheckButton *button, gpointer user_data) {
             if (entry->enabled) webkit_user_content_manager_add_filter(manager, entry->filter);
         }
     }
-    if (browser->split_view && entry->filter) {
-        WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(
-            WEBKIT_WEB_VIEW(browser->split_view));
-        webkit_user_content_manager_remove_filter(manager, entry->filter);
-        if (entry->enabled) webkit_user_content_manager_add_filter(manager, entry->filter);
-    }
 }
 
 typedef struct { Browser *browser; ImportedFilter *entry; GtkWidget *button; } FilterRemoveContext;
@@ -4635,10 +4623,6 @@ static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_
         WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
         if (manager && entry->filter) webkit_user_content_manager_remove_filter(manager, entry->filter);
     }
-    if (browser->split_view && entry->filter)
-        webkit_user_content_manager_remove_filter(
-            webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view)),
-            entry->filter);
     g_remove(entry->path);
     g_key_file_remove_key(browser->state, "filter-lists", entry->filter_id, NULL);
     g_key_file_remove_key(browser->state, "filter-sources", entry->filter_id, NULL);
@@ -4751,11 +4735,6 @@ static void userscript_imported(GObject *source, GAsyncResult *result,
                     apply_user_scripts(browser, manager, tab_for_page(page)->state->private_tab);
                 }
             }
-            if (browser->split_view) {
-                WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
-                webkit_user_content_manager_remove_all_scripts(manager);
-                apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(browser->split_view)));
-            }
             gtk_label_set_text(GTK_LABEL(browser->status), "Userscript imported; reload matching pages to apply it");
         }
         g_strfreev(patterns);
@@ -4784,12 +4763,6 @@ static void refresh_user_scripts(Browser *browser) {
             webkit_user_content_manager_remove_all_scripts(manager);
             apply_user_scripts(browser, manager, tab_for_page(page)->state->private_tab);
         }
-    }
-    if (browser->split_view) {
-        WebKitWebView *view = WEBKIT_WEB_VIEW(browser->split_view);
-        WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
-        webkit_user_content_manager_remove_all_scripts(manager);
-        apply_user_scripts(browser, manager, view_is_private(view));
     }
 }
 
@@ -5769,6 +5742,7 @@ static GtkWidget *browser_menu(Browser *browser, gboolean top) {
         { "Pin or unpin tab", G_CALLBACK(pin_current) },
         { "Assign tab group", G_CALLBACK(show_tab_group_dialog) },
         { "Toggle split view", G_CALLBACK(split_toggle) },
+        { "Add page to split view", G_CALLBACK(split_add) },
         { "Hide tab controls", G_CALLBACK(toggle_sidebar) },
         { top ? "Show tabs on the left" : "Show tabs across the top", G_CALLBACK(toggle_layout) },
         { NULL, NULL },
@@ -5866,7 +5840,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     browser->tabs = gtk_notebook_new();
     gtk_notebook_set_scrollable(GTK_NOTEBOOK(browser->tabs), TRUE);
     gtk_notebook_set_show_border(GTK_NOTEBOOK(browser->tabs), FALSE);
-    gtk_widget_set_vexpand(browser->tabs, TRUE);
+    gtk_widget_set_vexpand(browser->tabs, FALSE);
     build_controls(browser);
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_hexpand(root, TRUE);
@@ -5902,6 +5876,11 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_vexpand(pages, TRUE);
     gtk_box_append(GTK_BOX(root), pages);
     gtk_box_append(GTK_BOX(pages), browser->tabs);
+    GtkWidget *stack = gtk_stack_new();
+    gtk_widget_set_vexpand(stack, TRUE);
+    gtk_widget_set_hexpand(stack, TRUE);
+    gtk_box_append(GTK_BOX(pages), stack);
+    split_view_init(&browser->split, GTK_STACK(stack));
 
     browser->status = gtk_label_new("");
     gtk_widget_set_visible(browser->status, FALSE);
