@@ -385,24 +385,39 @@ static void browser_session(void) {
     clear_browser(&browser);
 }
 
-int main(int argc, char **argv) {
-    /* GLib isolates the system data directories too. Pass a read-only schema
-     * location to WebKit's network subprocess so its proxy backend can start.
-     * User settings and all writable directories remain test-specific. */
-    const char *const *dirs = g_get_system_data_dirs();
-    for (guint i = 0; dirs[i]; i++) {
-        g_autofree char *schemas = g_build_filename(dirs[i], "glib-2.0", "schemas", NULL);
-        g_autofree char *compiled = g_build_filename(schemas, "gschemas.compiled", NULL);
-        if (g_file_test(compiled, G_FILE_TEST_IS_REGULAR)) {
-            g_setenv("GSETTINGS_SCHEMA_DIR", schemas, FALSE);
-            break;
-        }
+/* Isolate every writable profile location before GTK starts. WebKit also
+ * needs the system's read-only MIME database and proxy schemas, which
+ * G_TEST_OPTION_ISOLATE_DIRS hides along with the per-user directories. */
+static void remove_test_dir(GFile *file) {
+    if (g_file_query_file_type(file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) == G_FILE_TYPE_DIRECTORY) {
+        g_autoptr(GFileEnumerator) children = g_file_enumerate_children(file, G_FILE_ATTRIBUTE_STANDARD_NAME,
+            G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+        GFile *child = NULL;
+        while (children && g_file_enumerator_iterate(children, NULL, &child, NULL, NULL) && child)
+            remove_test_dir(child);
     }
-    g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
+    g_file_delete(file, NULL, NULL);
+}
+
+int main(int argc, char **argv) {
+    g_autofree char *dir = g_dir_make_tmp("search-webkit-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autoptr(GFile) root = g_file_new_for_path(dir);
+    g_assert_true(g_setenv("HOME", dir, TRUE));
+    g_assert_true(g_setenv("GSETTINGS_BACKEND", "memory", TRUE));
+    const char *keys[] = {"XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"};
+    for (guint i = 0; i < G_N_ELEMENTS(keys); i++) {
+        g_autofree char *path = g_build_filename(dir, keys[i], NULL);
+        g_assert_true(g_setenv(keys[i], path, TRUE));
+    }
+    g_test_init(&argc, &argv, NULL);
     if (!gtk_init_check()) {
+        remove_test_dir(root);
         if (g_getenv("SEARCH_REQUIRE_TEST_DISPLAY")) g_error("GTK display unavailable");
         return 77;
     }
     g_test_add_func("/browser/session", browser_session);
-    return g_test_run();
+    int status = g_test_run();
+    remove_test_dir(root);
+    return status;
 }
