@@ -15,7 +15,9 @@
 #include "extensions.h"
 
 #define APP_ID "com.mrrex.SearchLinux"
-#define SEARCH_URL "https://duckduckgo.com/?q="
+#include "address.h"
+
+static const char *const engines[] = {"DuckDuckGo", "Google", "Brave", "Bing", "Ecosia", "Kagi", NULL};
 
 typedef struct {
     char *name;
@@ -91,36 +93,6 @@ typedef struct {
     GtkWidget *cancel_button;
     GtkWidget *open_button;
 } DownloadItem;
-
-static char *normalise_address(Browser *browser, const char *input) {
-    char *value = g_strdup(input ? input : "");
-    g_strstrip(value);
-    if (!*value) {
-        g_free(value);
-        return g_strdup("about:blank");
-    }
-    if (g_str_has_prefix(value, "about:") ||
-        g_str_has_prefix(value, "file://") ||
-        g_str_has_prefix(value, "http://") ||
-        g_str_has_prefix(value, "https://")) return value;
-
-    if (strchr(value, ' ') || !strchr(value, '.')) {
-        char *escaped = g_uri_escape_string(value, NULL, FALSE);
-        const char *engine = browser->search_engine ? browser->search_engine : "DuckDuckGo";
-        const char *template = g_str_equal(engine, "Google")
-            ? "https://www.google.com/search?q="
-            : g_str_equal(engine, "Brave")
-                ? "https://search.brave.com/search?q="
-                : SEARCH_URL;
-        char *url = g_strconcat(template, escaped, NULL);
-        g_free(escaped);
-        g_free(value);
-        return url;
-    }
-    char *url = g_strconcat("https://", value, NULL);
-    g_free(value);
-    return url;
-}
 
 /* A notebook page lives for the lifetime of a tab. A WebKit view is only
  * attached when needed, so restoring background tabs makes no requests. */
@@ -2523,9 +2495,11 @@ static void install_privacy_tools(WebKitUserContentManager *manager) {
 static void navigate(Browser *browser, const char *text) {
     WebKitWebView *view = current_view(browser);
     if (!view) return;
-    char *uri = normalise_address(browser, text);
-    webkit_web_view_load_uri(view, uri);
-    g_free(uri);
+    g_autofree char *uri = address_resolve(text, browser->search_engine, TRUE);
+    if (uri)
+        webkit_web_view_load_uri(view, uri);
+    else
+        gtk_label_set_text(GTK_LABEL(browser->status), "Check the address or local file path");
 }
 
 static void address_activate(GtkEntry *entry, Browser *browser) {
@@ -3358,11 +3332,13 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
             uri = json_node_get_string(url_node);
         gboolean active = !json_object_has_member(request, "active") ||
             json_object_get_boolean_member(request, "active");
-        g_autofree char *normalised = normalise_address(context->browser, uri);
-        g_autoptr(SessionTab) state = session_tab_new(normalised, FALSE);
-        BrowserTab *created = open_tab(context->browser, state, active);
-        ensure_view(created);
-        json_object_set_object_member(values, "tab", extension_tab_info(created));
+        g_autofree char *normalised = address_resolve(uri, context->browser->search_engine, FALSE);
+        if (normalised) {
+            g_autoptr(SessionTab) state = session_tab_new(normalised, FALSE);
+            BrowserTab *created = open_tab(context->browser, state, active);
+            ensure_view(created);
+            json_object_set_object_member(values, "tab", extension_tab_info(created));
+        } else ok = FALSE;
     } else if (g_str_equal(operation, "tabs-update")) {
         BrowserTab *target = tab_by_id(context->browser, json_object_get_int_member(request, "tabId"));
         JsonNode *properties_node = json_object_get_member(request, "properties");
@@ -3370,8 +3346,9 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
             JsonObject *properties = json_node_get_object(properties_node);
             if (json_object_has_member(properties, "url")) {
                 const char *uri = json_object_get_string_member(properties, "url");
-                g_autofree char *normalised = normalise_address(context->browser, uri);
-                if (target->view) webkit_web_view_load_uri(target->view, normalised);
+                g_autofree char *normalised = address_resolve(uri, context->browser->search_engine, FALSE);
+                if (!normalised) ok = FALSE;
+                else if (target->view) webkit_web_view_load_uri(target->view, normalised);
                 else {
                     g_free(target->state->uri);
                     target->state->uri = g_strdup(normalised);
@@ -3379,7 +3356,7 @@ static gboolean extension_storage_message(WebKitUserContentManager *manager,
                     refresh_tab_label(target);
                 }
             }
-            if (json_object_has_member(properties, "active") &&
+            if (ok && json_object_has_member(properties, "active") &&
                 json_object_get_boolean_member(properties, "active"))
                 select_tab(target);
             json_object_set_object_member(values, "tab", extension_tab_info(target));
@@ -5088,13 +5065,19 @@ static void browser_settings_save(GtkButton *button, gpointer user_data) {
         browser->shortcuts[i] = g_strdup(value);
         g_key_file_set_string(browser->state, "shortcuts", shortcut_keys[i], value);
     }
-    const char *engines[] = {"DuckDuckGo", "Google", "Brave"};
     guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(engine));
+    const char *provider = engines[selected < G_N_ELEMENTS(engines) - 1 ? selected : 0];
+    const char *raw_home = gtk_editable_get_text(GTK_EDITABLE(homepage));
+    char *home = *raw_home ? address_resolve(raw_home, provider, TRUE) : g_strdup("");
+    if (!home) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Check the homepage address");
+        gtk_widget_grab_focus(homepage);
+        return;
+    }
     g_free(browser->search_engine);
-    browser->search_engine = g_strdup(engines[selected < 3 ? selected : 0]);
+    browser->search_engine = g_strdup(provider);
     g_free(browser->homepage);
-    browser->homepage = g_strdup(gtk_editable_get_text(GTK_EDITABLE(homepage)));
-    g_strstrip(browser->homepage);
+    browser->homepage = home;
     browser->use_homepage_new_tabs =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(new_tabs));
     const char *startup_modes[] = {"restore", "homepage", "blank"};
@@ -5127,16 +5110,20 @@ static void show_browser_settings(GtkButton *button, Browser *browser) {
     gtk_widget_set_margin_end(root, 18);
     gtk_widget_set_margin_top(root, 18);
     gtk_widget_set_margin_bottom(root, 18);
-    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), root);
+    gtk_window_set_child(GTK_WINDOW(window), scroll);
 
     GtkWidget *engine_label = gtk_label_new("Default search engine");
     gtk_label_set_xalign(GTK_LABEL(engine_label), 0.0f);
     gtk_box_append(GTK_BOX(root), engine_label);
-    const char *engines[] = {"DuckDuckGo", "Google", "Brave", NULL};
     GtkStringList *engine_model = gtk_string_list_new(engines);
     GtkWidget *engine = gtk_drop_down_new(G_LIST_MODEL(engine_model), NULL);
-    guint selected = g_str_equal(browser->search_engine, "Google") ? 1
-        : g_str_equal(browser->search_engine, "Brave") ? 2 : 0;
+    guint selected = 0;
+    for (guint i = 0; engines[i]; i++)
+        if (g_str_equal(browser->search_engine, engines[i])) selected = i;
     gtk_drop_down_set_selected(GTK_DROP_DOWN(engine), selected);
     gtk_box_append(GTK_BOX(root), engine);
 

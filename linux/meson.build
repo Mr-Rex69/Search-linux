@@ -10,8 +10,8 @@ project(
   ],
 )
 
-gtk = dependency('gtk4', version: '>=4.12')
-webkit = dependency('webkitgtk-6.0', version: '>=2.42')
+gtk = dependency('gtk4', include_type: 'system', version: '>=4.12')
+webkit = dependency('webkitgtk-6.0', include_type: 'system', version: '>=2.42')
 secret = dependency('libsecret-1', version: '>=0.20')
 soup = dependency('libsoup-3.0', version: '>=3.0')
 json_glib = dependency('json-glib-1.0', version: '>=1.6')
@@ -19,7 +19,7 @@ archive = dependency('libarchive', version: '>=3.6')
 
 # WebKitGTK native web-process extension module. This API is distinct from
 # Chrome/Firefox WebExtensions and executes inside WebKit's web process.
-webkit_extension = dependency('webkitgtk-web-process-extension-6.0', version: '>=2.42')
+webkit_extension = dependency('webkitgtk-web-process-extension-6.0', include_type: 'system', version: '>=2.42')
 
 extension_dir = join_paths(
   get_option('prefix'),
@@ -44,6 +44,7 @@ executable(
   'search-linux',
   'src/main.c',
   'src/tab_sidebar.c',
+  'src/address.c',
   'src/tab_session.c',
   'src/passwords.c',
   'src/filters.c',
@@ -145,6 +146,7 @@ browser_tests = executable(
   'browser-tests',
   'tests/browser_tests.c',
   'src/tab_sidebar.c',
+  'src/address.c',
   'src/tab_session.c',
   'src/passwords.c',
   'src/filters.c',
@@ -159,3 +161,12 @@ test('Browser window and session', browser_tests,
   env: ['SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR=' + meson.current_build_dir()],
   timeout: 60,
 )
+
+address_tests = executable(
+  'address-tests',
+  'tests/address_tests.c',
+  'src/address.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('gio-2.0')],
+)
+test('Address interpretation', address_tests)
