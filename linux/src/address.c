@@ -70,7 +70,7 @@ static char *local_file(const char *text) {
     return g_filename_to_uri(path, NULL, NULL);
 }
 
-char *address_resolve(const char *input, const char *engine, gboolean allow_files) {
+static char *resolve(const char *input, const char *engine, gboolean allow_files, gboolean search) {
     g_autofree char *text = g_strdup(input ? input : "");
     g_strstrip(text);
     if (!*text || !g_ascii_strcasecmp(text, "about:blank")) return g_strdup("about:blank");
@@ -86,30 +86,39 @@ char *address_resolve(const char *input, const char *engine, gboolean allow_file
         g_autofree char *before = g_strndup(bare, colon - bare);
         if (g_str_has_prefix(text, "site:") || g_str_has_prefix(text, "filetype:") ||
                    g_str_has_prefix(text, "intitle:") || g_str_has_prefix(text, "inurl:")) {
-            return address_search(text, engine);
+            return search ? address_search(text, engine) : NULL;
         }
         if (!looks_like_host(before) || !g_ascii_isdigit(colon[1])) return NULL;
     }
-    if (!explicit_web && strchr(bare, ' ')) return address_search(text, engine);
+    if (!explicit_web && strchr(bare, ' ')) return search ? address_search(text, engine) : NULL;
 
     g_autofree char *candidate = explicit_web ? g_strdup(text) : g_strconcat("https://", bare, NULL);
     g_autoptr(GUri) parsed = g_uri_parse(candidate, G_URI_FLAGS_ENCODED, NULL);
     const char *host = parsed ? g_uri_get_host(parsed) : NULL;
     if (parsed && g_uri_get_userinfo(parsed)) {
         if (explicit_web || strchr(g_uri_get_userinfo(parsed), ':')) return NULL;
-        return address_search(text, engine);
+        return search ? address_search(text, engine) : NULL;
     }
     if (!host || !*host || strpbrk(host, " \\")) {
         if (explicit_web || colon) return NULL;
-        return address_search(text, engine);
+        return search ? address_search(text, engine) : NULL;
     }
     if (!explicit_web && !looks_like_host(host))
-        return address_search(text, engine);
+        return search ? address_search(text, engine) : NULL;
     const char *scheme = explicit_web ? g_uri_get_scheme(parsed) :
                          local_host(host) ? "http" : "https";
     if (g_str_equal(host, "0.0.0.0")) host = "localhost";
     return g_uri_join(G_URI_FLAGS_ENCODED, scheme, NULL, host, g_uri_get_port(parsed),
                       g_uri_get_path(parsed), g_uri_get_query(parsed), g_uri_get_fragment(parsed));
+}
+
+char *address_resolve(const char *input, const char *engine, gboolean allow_files) {
+    return resolve(input, engine, allow_files, TRUE);
+}
+
+char *address_web_only(const char *input) {
+    g_autofree char *url = resolve(input, NULL, FALSE, FALSE);
+    return address_is_web(url) ? g_steal_pointer(&url) : NULL;
 }
 
 char *address_site(const char *uri) {

@@ -24,6 +24,12 @@ Tabs open on the left by default. Select **Browser menu → Show tabs across the
 
 Press **Ctrl+Alt+N** to add a blank page alongside the current one. Choose **Add page to split view** in the browser menu for a third or fourth pane. Drag dividers to resize them. Click in a page or use **Ctrl+Alt+Left / Right** to change focus. **Ctrl+W** closes the focused tab. **Ctrl+Alt+N** separates the panes without closing the pages. A window has one split at a time. Splits do not mix regular and private pages. The tabs themselves restore on restart as separate tabs.
 
+## New tab appearance
+
+A blank page is the default. Choose **Browser menu → New tab appearance** to add a search field, sites or a background. Choose a solid color, a two-color gradient or a local image. Dusk, Sea, Peach, Mint and Mono use the same color pairs and angles as upstream. The image picker stores a scaled PNG copy in the profile so moving the original does not break the background.
+
+**Show sites** reads up to 12 web addresses from the Home bookmark folder. Use **Add site** to save a bookmark or the small menu on a tile to edit, reorder or remove it. Opening this page never contacts the listed sites. Private tabs show read-only tiles with initials. A configured new-tab homepage still takes precedence.
+
 ## Sleeping tabs
 
 Idle background pages sleep after 30 minutes by default. Change the delay to 10 minutes, two hours or Never in **Settings**. Right-click a tab to **Keep tab awake**, **Put tab to sleep** or **Wake tab**. A crescent marks a sleeping page. Selecting it loads the page again with its navigation history and scroll position. That recovery state is kept in memory until you close the browser.

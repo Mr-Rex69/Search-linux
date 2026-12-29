@@ -174,7 +174,7 @@ static void set_folder_names(GKeyFile *state, GPtrArray *names) {
     g_key_file_set_string_list(state, "bookmark-folders", "names",
         (const gchar * const *)names->pdata, names->len - 1);
 }
-static char *folder_group_name(const char *name) {
+char *bookmark_group_name(const char *name) {
     char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, name, -1);
     char *group = g_strdup_printf("bookmark-folder-%s", hash);
     g_free(hash);
@@ -206,8 +206,8 @@ gboolean bookmark_folder_rename(GKeyFile *state, const char *old_name,
                             "A folder with that name already exists");
         g_strfreev(names); g_free(clean); return FALSE;
     }
-    char *old_group = folder_group_name(old_name);
-    char *new_group = folder_group_name(clean);
+    char *old_group = bookmark_group_name(old_name);
+    char *new_group = bookmark_group_name(clean);
     gsize url_count = 0;
     char **urls = g_key_file_get_string_list(state, old_group, "items", &url_count, NULL);
     if (url_count)
@@ -240,8 +240,8 @@ gboolean bookmark_folder_delete(GKeyFile *state, const char *name, GError **erro
                             "Bookmark folder was not found");
         g_strfreev(names); return FALSE;
     }
-    char *source_group = folder_group_name(name);
-    char *default_group = folder_group_name("Bookmarks");
+    char *source_group = bookmark_group_name(name);
+    char *default_group = bookmark_group_name("Bookmarks");
     gsize source_count = 0, default_count = 0;
     char **source_urls = g_key_file_get_string_list(state, source_group, "items", &source_count, NULL);
     char **default_urls = g_key_file_get_string_list(state, default_group, "items", &default_count, NULL);
@@ -286,12 +286,6 @@ gboolean bookmark_folder_delete(GKeyFile *state, const char *name, GError **erro
     return TRUE;
 }
 
-static char *entry_folder_group(const char *name) {
-    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, name, -1);
-    char *group = g_strdup_printf("bookmark-folder-%s", hash);
-    g_free(hash);
-    return group;
-}
 static gboolean entry_has_url(char **items, gsize count, const char *url) {
     for (gsize i = 0; items && i < count; i++)
         if (g_strcmp0(items[i], url) == 0) return TRUE;
@@ -306,7 +300,7 @@ gboolean bookmark_entry_update(GKeyFile *state, const char *folder,
                             "Enter a valid HTTP, HTTPS, or local file bookmark URL");
         return FALSE;
     }
-    char *group = entry_folder_group(folder);
+    char *group = bookmark_group_name(folder);
     gsize count = 0;
     char **items = g_key_file_get_string_list(state, group, "items", &count, NULL);
     gboolean found = FALSE;
@@ -337,8 +331,8 @@ gboolean bookmark_entry_move(GKeyFile *state, const char *source_folder,
         return FALSE;
     }
     if (g_strcmp0(source_folder, destination_folder) == 0) return TRUE;
-    char *source = entry_folder_group(source_folder);
-    char *destination = entry_folder_group(destination_folder);
+    char *source = bookmark_group_name(source_folder);
+    char *destination = bookmark_group_name(destination_folder);
     gsize source_count = 0, destination_count = 0;
     char **source_items = g_key_file_get_string_list(state, source, "items",
                                                        &source_count, NULL);
@@ -409,7 +403,7 @@ gboolean bookmark_entry_set_title(GKeyFile *state, const char *folder,
                             "A valid bookmark title is required");
         return FALSE;
     }
-    char *group = entry_folder_group(folder);
+    char *group = bookmark_group_name(folder);
     gsize url_count = 0, title_count = 0;
     char **urls = g_key_file_get_string_list(state, group, "items", &url_count, NULL);
     char **titles = g_key_file_get_string_list(state, group, "titles", &title_count, NULL);
@@ -470,7 +464,7 @@ gboolean bookmark_entry_reorder(GKeyFile *state, const char *folder,
                             "A bookmark, folder, and one-step direction are required");
         return FALSE;
     }
-    char *group = entry_folder_group(folder);
+    char *group = bookmark_group_name(folder);
     gsize url_count = 0, title_count = 0;
     char **urls = g_key_file_get_string_list(state, group, "items", &url_count, NULL);
     char **titles = g_key_file_get_string_list(state, group, "titles", &title_count, NULL);
@@ -518,7 +512,7 @@ gboolean bookmark_folder_sort(GKeyFile *state, const char *folder, guint mode,
                             "Choose a valid bookmark folder and sort order");
         return FALSE;
     }
-    char *group = entry_folder_group(folder);
+    char *group = bookmark_group_name(folder);
     gsize url_count = 0, title_count = 0;
     char **urls = g_key_file_get_string_list(state, group, "items", &url_count, NULL);
     char **titles = g_key_file_get_string_list(state, group, "titles", &title_count, NULL);

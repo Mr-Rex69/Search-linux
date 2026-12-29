@@ -47,6 +47,9 @@ executable(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/home_page.c',
+  'src/home_settings.c',
+  'src/home_tiles.c',
   'src/tab_sleep.c',
   'src/space_panel.c',
   'src/spaces.c',
@@ -157,6 +160,9 @@ browser_tests = executable(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/home_page.c',
+  'src/home_settings.c',
+  'src/home_tiles.c',
   'src/tab_sleep.c',
   'src/space_panel.c',
   'src/spaces.c',
@@ -222,3 +228,14 @@ tab_sleep_tests = executable(
   dependencies: [gtk, webkit],
 )
 test('Tab sleep timing and audio protection', tab_sleep_tests)
+
+home_tiles_tests = executable(
+  'home-tiles-tests',
+  'tests/home_tiles_tests.c',
+  'src/home_tiles.c',
+  'src/bookmarks.c',
+  'src/address.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('gio-2.0')],
+)
+test('Home tiles and bookmark integrity', home_tiles_tests)

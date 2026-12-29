@@ -21,6 +21,7 @@
 #include "split_view.h"
 #include "spaces.h"
 #include "space_panel.h"
+#include "home_page.h"
 
 static const char *const engines[] = {"DuckDuckGo", "Google", "Brave", "Bing", "Ecosia", "Kagi", NULL};
 
@@ -40,6 +41,7 @@ typedef struct {
     GtkWidget *window;
     GtkWidget *tabs;
     Omnibox omnibox;
+    HomePage home;
     GtkWidget *address;
     GtkWidget *address_text;
     GtkWidget *address_icon;
@@ -297,6 +299,43 @@ static void refresh_tab_label(BrowserTab *tab) {
             state->title && *state->title ? state->title : "Search");
 }
 
+static void update_home(Browser *browser, gboolean refresh) {
+    BrowserTab *tab = current_tab(browser);
+    if (!tab || !tab->view || browser->closing) return;
+    gboolean blank = browser->home.active && g_str_equal(tab->state->uri, "about:blank")
+        && (!tab->state->title || !*tab->state->title)
+        && !split_view_contains(&browser->split, GTK_WIDGET(tab->view));
+    if (!refresh && blank == gtk_widget_get_visible(browser->home.root)) return;
+    WebKitFaviconDatabase *icons = NULL;
+    if (blank && !tab->state->private_tab) {
+        WebKitNetworkSession *session = webkit_web_view_get_network_session(tab->view);
+        icons = webkit_website_data_manager_get_favicon_database(
+            webkit_network_session_get_website_data_manager(session));
+    }
+    home_page_present(&browser->home, blank, tab->state->private_tab, icons);
+}
+
+static void save_home(gpointer data) {
+    Browser *browser = data;
+    update_home(browser, TRUE);
+    save_session(browser);
+}
+
+static void home_navigate(gpointer data, const char *url) {
+    Browser *browser = data;
+    navigate(browser, url);
+    if (current_view(browser)) gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
+}
+
+static void customize_home(GtkButton *button, Browser *browser) {
+    (void)button;
+    if (view_is_private(current_view(browser))) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Customize new tabs from a regular tab");
+        return;
+    }
+    home_settings_show(&browser->home);
+}
+
 static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *browser) {
     (void)pspec;
     BrowserTab *tab = tab_for_view(view);
@@ -308,7 +347,10 @@ static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *brow
         g_clear_pointer(&tab->state->title, g_free);
     }
     apply_saved_site_zoom(browser, view);
-    if (view == current_view(browser)) show_address(browser, uri);
+    if (view == current_view(browser)) {
+        show_address(browser, uri);
+        update_home(browser, FALSE);
+    }
     refresh_tab_label(tab);
     if (!view_is_private(view)) history_visit(browser->state, uri);
     save_session(browser);
@@ -322,6 +364,7 @@ static void update_title(WebKitWebView *view, GParamSpec *pspec, Browser *browse
     g_free(tab->state->title);
     tab->state->title = title && *title ? g_strdup(title) : NULL;
     if (!tab->state->private_tab) history_set_title(browser->state, tab->state->uri, title);
+    if (view == current_view(browser)) update_home(browser, FALSE);
     refresh_tab_label(tab);
     save_session(browser);
 }
@@ -440,7 +483,6 @@ static void saved_context_free(gpointer data) {
 
 
 static char **bookmark_folders_load(Browser *browser, gsize *count);
-static char *bookmark_folder_group(const char *name);
 
 typedef struct {
     Browser *browser;
@@ -458,7 +500,7 @@ static char *bookmark_folder_from_group(Browser *browser, const char *group) {
     char **names = bookmark_folders_load(browser, &count);
     char *found = NULL;
     for (gsize i = 0; names && i < count; i++) {
-        char *candidate = bookmark_folder_group(names[i]);
+        char *candidate = bookmark_group_name(names[i]);
         if (g_strcmp0(candidate, group) == 0) found = g_strdup(names[i]);
         g_free(candidate);
         if (found) break;
@@ -538,7 +580,7 @@ static void bookmark_entry_edit_clicked(GtkButton *button, gpointer user_data) {
     context->browser = saved->browser; context->window = window; context->entry = entry;
     context->title_entry = title_entry;
     context->row = row; context->list = list; context->folder = folder;
-    char *group = bookmark_folder_group(folder);
+    char *group = bookmark_group_name(folder);
     gsize url_count = 0, title_count = 0;
     char **urls = g_key_file_get_string_list(saved->browser->state, group, "items", &url_count, NULL);
     char **titles = g_key_file_get_string_list(saved->browser->state, group, "titles", &title_count, NULL);
@@ -737,7 +779,7 @@ static void show_saved_items(Browser *browser, const char *group,
         sort_dropdown = sort;
         char *folder_name = bookmark_folder_from_group(browser, group);
         if (folder_name) {
-            char *folder_group = bookmark_folder_group(folder_name);
+            char *folder_group = bookmark_group_name(folder_name);
             gint saved_sort = g_key_file_get_integer(browser->state, folder_group,
                                                        "sort-mode", NULL);
             if (saved_sort >= 1 && saved_sort <= 4)
@@ -860,13 +902,6 @@ static char **bookmark_folders_load(Browser *browser, gsize *count) {
     return folders;
 }
 
-static char *bookmark_folder_group(const char *name) {
-    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, name, -1);
-    char *group = g_strdup_printf("bookmark-folder-%s", hash);
-    g_free(hash);
-    return group;
-}
-
 typedef struct {
     Browser *browser;
     GtkWidget *window;
@@ -882,7 +917,7 @@ static void bookmark_dialog_finish(GtkButton *button, gpointer user_data) {
         const char *folder_name = selected
             ? gtk_string_object_get_string(GTK_STRING_OBJECT(selected)) : NULL;
         if (folder_name && *folder_name) {
-            char *group = bookmark_folder_group(folder_name);
+            char *group = bookmark_group_name(folder_name);
             gsize count = 0;
             char **old = g_key_file_get_string_list(context->browser->state,
                 group, "items", &count, NULL);
@@ -1057,7 +1092,7 @@ static void bookmark_folder_open(GtkButton *button, gpointer user_data) {
     Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
     const char *name = g_object_get_data(G_OBJECT(button), "folder-name");
     if (!browser || !name) return;
-    char *group = bookmark_folder_group(name);
+    char *group = bookmark_group_name(name);
     char *title = g_strdup_printf("Bookmarks — %s", name);
     show_saved_items(browser, group, title);
     g_free(title);
@@ -1072,7 +1107,7 @@ static GPtrArray *bookmark_folders_snapshot(Browser *browser) {
     GPtrArray *folders = g_ptr_array_new_with_free_func(bookmark_folder_free);
     for (gsize i = 0; names && i < count; i++) {
         BookmarkFolder *folder = bookmark_folder_new(names[i]);
-        char *group = bookmark_folder_group(names[i]);
+        char *group = bookmark_group_name(names[i]);
         gsize url_count = 0, title_count = 0;
         char **urls = g_key_file_get_string_list(browser->state, group,
                                                    "items", &url_count, NULL);
@@ -1161,7 +1196,7 @@ static void bookmark_import_opened(GObject *source, GAsyncResult *result,
             guint added = 0;
             for (guint i = 0; i < imported->len; i++) {
                 BookmarkFolder *incoming = g_ptr_array_index(imported, i);
-                char *group = bookmark_folder_group(incoming->name);
+                char *group = bookmark_group_name(incoming->name);
                 gboolean folder_exists = FALSE;
                 for (guint j = 0; j < names->len; j++)
                     if (g_strcmp0(g_ptr_array_index(names, j), incoming->name) == 0)
@@ -4012,13 +4047,13 @@ static void new_tab(GtkButton *button, Browser *browser) {
         browser->homepage && *browser->homepage
         ? browser->homepage : "about:blank";
     add_tab(browser, uri);
-    edit_address(NULL, browser);
+    if (!gtk_widget_get_visible(browser->home.root)) edit_address(NULL, browser);
 }
 
 static void new_private_tab(GtkButton *button, Browser *browser) {
     (void)button;
     add_tab_full(browser, "about:blank", TRUE);
-    edit_address(NULL, browser);
+    if (!gtk_widget_get_visible(browser->home.root)) edit_address(NULL, browser);
     gtk_label_set_text(GTK_LABEL(browser->status),
                        "Private tab — history and session data are not saved");
 }
@@ -4046,7 +4081,9 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     gtk_label_set_text(GTK_LABEL(browser->status), "");
     refresh_tab_label(tab);
     tab_sidebar_select(&browser->sidebar, page);
-    gtk_widget_grab_focus(GTK_WIDGET(tab->view));
+    update_home(browser, TRUE);
+    gtk_widget_grab_focus(gtk_widget_get_visible(browser->home.root)
+        ? browser->home.field : GTK_WIDGET(tab->view));
     save_session(browser);
 }
 
@@ -4073,6 +4110,7 @@ static void tabs_changed(GtkNotebook *notebook, GtkWidget *page,
         g_object_set_data(G_OBJECT(page), "sidebar-button", NULL);
     }
     if (browser->restoring || browser->closing) return;
+    update_home(browser, FALSE);
     tab_sidebar_refresh(&browser->sidebar);
     save_session(browser);
 }
@@ -4409,7 +4447,8 @@ static void split_toggle(GtkButton *button, Browser *browser) {
     }
     split_view_separate(&browser->split);
     split_view_present(&browser->split, view);
-    gtk_widget_grab_focus(view);
+    update_home(browser, FALSE);
+    gtk_widget_grab_focus(gtk_widget_get_visible(browser->home.root) ? browser->home.field : view);
 }
 
 static gboolean tab_can_sleep(BrowserTab *tab, gboolean manual) {
@@ -6124,6 +6163,7 @@ static GtkWidget *browser_menu(Browser *browser, gboolean top) {
         { top ? "Show tabs on the left" : "Show tabs across the top", G_CALLBACK(toggle_layout) },
         { NULL, NULL },
         { "Home", G_CALLBACK(go_home) },
+        { "New tab appearance", G_CALLBACK(customize_home) },
         { "Bookmark this page", G_CALLBACK(add_bookmark) },
         { "Bookmarks", G_CALLBACK(show_bookmarks) },
         { "History", G_CALLBACK(show_history) },
@@ -6261,7 +6301,13 @@ static void activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *stack = gtk_stack_new();
     gtk_widget_set_vexpand(stack, TRUE);
     gtk_widget_set_hexpand(stack, TRUE);
-    gtk_box_append(GTK_BOX(pages), stack);
+    GtkWidget *canvas = gtk_overlay_new();
+    gtk_widget_set_vexpand(canvas, TRUE);
+    gtk_box_append(GTK_BOX(pages), canvas);
+    gtk_overlay_set_child(GTK_OVERLAY(canvas), stack);
+    home_page_init(&browser->home, GTK_WINDOW(browser->window), browser->state,
+                   browser->data_dir, home_navigate, save_home, browser);
+    gtk_overlay_add_overlay(GTK_OVERLAY(canvas), browser->home.root);
     split_view_init(&browser->split, GTK_STACK(stack));
     tab_actions_drop_zone(stack, &tab_actions);
 
@@ -6395,6 +6441,8 @@ static void startup(GtkApplication *app, Browser *browser) {
     browser->state_path = g_build_filename(browser->data_dir, "state.ini", NULL);
     g_key_file_load_from_file(browser->state, browser->state_path, G_KEY_FILE_KEEP_COMMENTS, NULL);
     browser->spaces = spaces_read(browser->state);
+    /* Complete the legacy bookmark migration before a tile creates Home. */
+    g_strfreev(bookmark_folders_load(browser, NULL));
     browser->space_sessions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     load_download_history(browser);
     browser->allow_popups = g_key_file_get_boolean(browser->state,
@@ -6448,6 +6496,7 @@ static void clear_browser(Browser *browser) {
     g_clear_handle_id(&browser->save_timeout, g_source_remove);
     g_clear_handle_id(&browser->status_timeout, g_source_remove);
     /* close-request saved the session while the notebook was still alive. */
+    home_page_clear(&browser->home);
     g_object_unref(browser->app);
     if (browser->content_filter) webkit_user_content_filter_unref(browser->content_filter);
     g_queue_clear_full(&browser->closed_tabs, session_tab_free);

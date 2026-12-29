@@ -7,6 +7,7 @@ typedef struct {
     GPtrArray *titles; /* Parallel to urls; falls back to URL when absent. */
 } BookmarkFolder;
 
+char *bookmark_group_name(const char *name);
 BookmarkFolder *bookmark_folder_new(const char *name);
 void bookmark_folder_free(gpointer data);
 char *bookmark_html_export(GPtrArray *folders);

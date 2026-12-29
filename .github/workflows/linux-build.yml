@@ -79,6 +79,7 @@ jobs:
           GTK_A11Y: none
           GSETTINGS_BACKEND: memory
           SEARCH_REQUIRE_TEST_DISPLAY: 1
+          SEARCH_TEST_SCREENSHOTS: ${{ github.workspace }}/build-linux/screenshots
           WEBKIT_DISABLE_DMABUF_RENDERER: 1
           GSK_RENDERER: cairo
         run: |
@@ -97,3 +98,17 @@ jobs:
           sudo apparmor_parser -a "$profile"
           trap 'sudo apparmor_parser -R "$profile"' EXIT
           xvfb-run -a dbus-run-session -- meson test -C build-linux --suite webkit --print-errorlogs
+      - name: Save isolated browser screenshots
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: search-linux-ui
+          path: build-linux/screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Inspect new tab fixture
+        if: always()
+        run: |
+          if [ -f build-linux/screenshots/new-tab.png ]; then
+            base64 -w 4000 build-linux/screenshots/new-tab.png | sed 's/^/PNGFRAME /'
+          fi

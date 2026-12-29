@@ -3,6 +3,7 @@
 #define main search_linux_main
 #include "../src/main.c"
 #undef main
+#include "../src/home_tiles.h"
 
 static void wait_for_title(Browser *browser, const char *title) {
     gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
@@ -327,6 +328,72 @@ static void test_spaces(Browser *browser) {
     soup_server_disconnect(server);
 }
 
+/* Render just the isolated fixture window through GTK. No desktop capture
+ * or user browsing data is involved. */
+static void fixture_picture(Browser *browser, const char *name) {
+    const char *dir = g_getenv("SEARCH_TEST_SCREENSHOTS");
+    if (!dir) return;
+    gint64 settled = g_get_monotonic_time() + 350 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < settled) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    GtkWidget *window = browser->window;
+    g_autoptr(GdkPaintable) paintable = gtk_widget_paintable_new(window);
+    GtkSnapshot *snapshot = gtk_snapshot_new();
+    gdk_paintable_snapshot(paintable, snapshot, gtk_widget_get_width(window), gtk_widget_get_height(window));
+    g_autoptr(GskRenderNode) node = gtk_snapshot_free_to_node(snapshot);
+    g_assert_nonnull(node);
+    GskRenderer *renderer = gtk_native_get_renderer(GTK_NATIVE(window));
+    g_autoptr(GdkTexture) texture = gsk_renderer_render_texture(renderer, node, NULL);
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_autofree char *path = g_build_filename(dir, name, NULL);
+    g_assert_true(gdk_texture_save_to_png(texture, path));
+}
+
+static void test_home(Browser *browser) {
+    HomePage *home = &browser->home;
+    g_assert_false(gtk_widget_get_visible(home->root));
+    g_assert_true(home_tile_save(browser->state, NULL, "example.org", "Example", NULL));
+    g_assert_true(home_tile_save(browser->state, NULL, "help.example.org", "Help", NULL));
+    g_assert_true(home_tile_save(browser->state, NULL, "reading.example.org", "Reading", NULL));
+    g_assert_true(home_tile_save(browser->state, NULL, "news.example.org", "News", NULL));
+    g_key_file_set_boolean(browser->state, "home", "tiles", TRUE);
+    g_key_file_set_integer(browser->state, "home", "mode", 2);
+    home_page_apply(home);
+    new_tab(NULL, browser);
+    g_assert_false(omnibox_visible(&browser->omnibox));
+    g_assert_true(gtk_widget_get_visible(home->root));
+    g_assert_true(gtk_widget_get_visible(home->customize));
+    g_assert_nonnull(gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(home->tiles), 4));
+    fixture_picture(browser, "new-tab.png");
+    home_settings_show(home);
+    GListModel *windows = gtk_window_get_toplevels();
+    gboolean found = FALSE;
+    for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
+        g_autoptr(GtkWindow) dialog = g_list_model_get_item(windows, i);
+        if (g_object_get_data(G_OBJECT(dialog), "home-editor")) {
+            found = TRUE;
+            g_signal_emit_by_name(gtk_window_get_default_widget(dialog), "clicked");
+            break;
+        }
+    }
+    g_assert_true(found);
+    new_private_tab(NULL, browser);
+    g_assert_true(gtk_widget_get_visible(home->root));
+    g_assert_false(gtk_widget_get_visible(home->customize));
+    g_assert_null(gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(home->tiles), 4));
+    close_tab(NULL, current_tab(browser)->page);
+    gtk_editable_set_text(GTK_EDITABLE(home->field), "about:blank");
+    g_signal_emit_by_name(home->field, "activate");
+    close_tab(NULL, current_tab(browser)->page);
+    g_assert_false(gtk_widget_get_visible(home->root));
+    g_key_file_set_boolean(browser->state, "home", "tiles", FALSE);
+    g_key_file_set_integer(browser->state, "home", "mode", 0);
+    home_page_apply(home);
+    update_home(browser, TRUE);
+}
+
 static void browser_session(void) {
     Browser browser = {0};
     browser.profile_name = g_strdup("test");
@@ -366,6 +433,7 @@ static void browser_session(void) {
     test_split(&browser);
     test_tab_actions(&browser);
     test_spaces(&browser);
+    test_home(&browser);
     new_private_tab(NULL, &browser);
     gtk_editable_set_text(GTK_EDITABLE(browser.omnibox.entry), "record");
     g_assert_cmpuint(browser.omnibox.matches->items->len, ==, 0);
