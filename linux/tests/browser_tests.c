@@ -14,6 +14,38 @@ static void wait_for_title(Browser *browser, const char *title) {
     g_assert_cmpstr(current_tab(browser)->state->title, ==, title);
 }
 
+static void test_tab_switcher(Browser *browser) {
+    Omnibox *box = &browser->omnibox;
+    g_assert_true(key_pressed(NULL, GDK_KEY_k, 0, GDK_CONTROL_MASK, browser));
+    g_assert_true(omnibox_visible(box));
+    g_assert_cmpuint(box->matches->items->len, ==, 3);
+    gtk_editable_set_text(GTK_EDITABLE(box->entry), "fixture");
+    g_assert_cmpuint(box->matches->items->len, ==, 1);
+    g_assert_true(key_pressed(NULL, GDK_KEY_Return, 0, 0, browser));
+    g_assert_true(current_tab(browser) == tab_at(browser, 1));
+    g_assert_false(omnibox_visible(box));
+    g_assert_true(key_pressed(NULL, GDK_KEY_Tab, 0, GDK_CONTROL_MASK, browser));
+    g_assert_true(current_tab(browser) == tab_at(browser, 1));
+    key_released(NULL, GDK_KEY_Control_L, 0, 0, browser);
+    g_assert_true(current_tab(browser) == tab_at(browser, 2));
+    g_assert_null(tab_at(browser, 0)->view);
+
+    history_visit(browser->state, "https://example.invalid/");
+    history_set_title(browser->state, "https://example.invalid/", "A local history record");
+    edit_address(NULL, browser);
+    gtk_editable_set_text(GTK_EDITABLE(box->entry), "record");
+    g_assert_cmpuint(box->matches->items->len, ==, 1);
+    g_assert_true(omnibox_key(box, GDK_KEY_Down, 0));
+    g_assert_nonnull(gtk_list_box_get_selected_row(GTK_LIST_BOX(box->list)));
+    g_assert_true(omnibox_key(box, GDK_KEY_Escape, 0));
+    g_assert_false(omnibox_visible(box));
+    toggle_sidebar(NULL, browser);
+    g_assert_false(gtk_widget_get_visible(browser->controls));
+    toggle_layout(NULL, browser);
+    g_assert_true(gtk_widget_get_visible(browser->controls));
+    toggle_layout(NULL, browser);
+}
+
 static void browser_session(void) {
     Browser browser = {0};
     browser.profile_name = g_strdup("test");
@@ -49,7 +81,10 @@ static void browser_session(void) {
     g_assert_true(browser.sidebar.selected ==
         g_object_get_data(G_OBJECT(current_tab(&browser)->page), "sidebar-button"));
 
+    test_tab_switcher(&browser);
     new_private_tab(NULL, &browser);
+    gtk_editable_set_text(GTK_EDITABLE(browser.omnibox.entry), "record");
+    g_assert_cmpuint(browser.omnibox.matches->items->len, ==, 0);
     WebKitNetworkSession *first = webkit_web_view_get_network_session(current_view(&browser));
     g_assert_true(webkit_network_session_is_ephemeral(first));
     new_private_tab(NULL, &browser);

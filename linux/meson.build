@@ -44,6 +44,8 @@ executable(
   'search-linux',
   'src/main.c',
   'src/tab_sidebar.c',
+  'src/suggestions.c',
+  'src/omnibox.c',
   'src/address.c',
   'src/tab_session.c',
   'src/passwords.c',
@@ -146,6 +148,8 @@ browser_tests = executable(
   'browser-tests',
   'tests/browser_tests.c',
   'src/tab_sidebar.c',
+  'src/suggestions.c',
+  'src/omnibox.c',
   'src/address.c',
   'src/tab_session.c',
   'src/passwords.c',
@@ -170,3 +174,13 @@ address_tests = executable(
   dependencies: [dependency('gio-2.0')],
 )
 test('Address interpretation', address_tests)
+
+suggestions_tests = executable(
+  'suggestions-tests',
+  'tests/suggestions_tests.c',
+  'src/suggestions.c',
+  'src/address.c',
+  include_directories: include_directories('src'),
+  dependencies: [dependency('gio-2.0')],
+)
+test('Local suggestions and history', suggestions_tests)

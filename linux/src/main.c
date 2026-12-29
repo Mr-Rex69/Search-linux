@@ -16,6 +16,7 @@
 
 #define APP_ID "com.mrrex.SearchLinux"
 #include "address.h"
+#include "omnibox.h"
 
 static const char *const engines[] = {"DuckDuckGo", "Google", "Brave", "Bing", "Ecosia", "Kagi", NULL};
 
@@ -34,7 +35,13 @@ typedef struct {
     GtkApplication *app;
     GtkWidget *window;
     GtkWidget *tabs;
+    Omnibox omnibox;
     GtkWidget *address;
+    GtkWidget *address_text;
+    GtkWidget *address_icon;
+    GtkWidget *unfold;
+    GtkWidget *switch_layout;
+    gboolean folded;
     GtkWidget *layout;
     GtkWidget *controls;
     GtkWidget *top_add;
@@ -187,25 +194,6 @@ static void save_session(Browser *browser) {
         browser->save_timeout = g_timeout_add(250, flush_session, browser);
 }
 
-static void record_history(Browser *browser, const char *uri) {
-    if (!uri || !*uri || g_str_has_prefix(uri, "about:")) return;
-    gsize length = 0;
-    GError *error = NULL;
-    char **old = g_key_file_get_string_list(browser->state, "history", "items",
-                                             &length, &error);
-    g_clear_error(&error);
-    GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
-    g_ptr_array_add(items, g_strdup(uri));
-    for (gsize i = 0; old && old[i] && items->len < 200; i++) {
-        if (g_strcmp0(old[i], uri) != 0) g_ptr_array_add(items, g_strdup(old[i]));
-    }
-    g_ptr_array_add(items, NULL);
-    g_key_file_set_string_list(browser->state, "history", "items",
-                               (const gchar * const *)items->pdata, items->len - 1);
-    g_strfreev(old);
-    g_ptr_array_unref(items);
-}
-
 static char *site_zoom_key(WebKitWebView *view) {
     if (!view || view_is_private(view)) return NULL;
     const char *uri = webkit_web_view_get_uri(view);
@@ -247,8 +235,14 @@ static void save_site_zoom(Browser *browser, WebKitWebView *view) {
 }
 
 static void show_address(Browser *browser, const char *uri) {
-    gtk_editable_set_text(GTK_EDITABLE(browser->address),
-        uri && !g_str_equal(uri, "about:blank") ? uri : "");
+    gboolean blank = !uri || g_str_equal(uri, "about:blank");
+    g_autofree char *site = address_site(uri);
+    gtk_label_set_text(GTK_LABEL(browser->address_text),
+                       blank ? "Search or enter address" : (site ? site : uri));
+    gtk_widget_set_tooltip_text(browser->address, blank ? "Enter address" : uri);
+    BrowserTab *tab = current_tab(browser);
+    gtk_image_set_from_icon_name(GTK_IMAGE(browser->address_icon),
+        tab && tab->state->private_tab ? "view-conceal-symbolic" : "system-search-symbolic");
 }
 
 static void refresh_tab_label(BrowserTab *tab) {
@@ -276,7 +270,7 @@ static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *brow
     apply_saved_site_zoom(browser, view);
     if (view == current_view(browser)) show_address(browser, uri);
     refresh_tab_label(tab);
-    if (!view_is_private(view)) record_history(browser, uri);
+    if (!view_is_private(view)) history_visit(browser->state, uri);
     save_session(browser);
 }
 
@@ -287,6 +281,7 @@ static void update_title(WebKitWebView *view, GParamSpec *pspec, Browser *browse
     const char *title = webkit_web_view_get_title(view);
     g_free(tab->state->title);
     tab->state->title = title && *title ? g_strdup(title) : NULL;
+    if (!tab->state->private_tab) history_set_title(browser->state, tab->state->uri, title);
     refresh_tab_label(tab);
     save_session(browser);
 }
@@ -307,17 +302,15 @@ static void remove_saved_uri(SavedListContext *context, const char *uri) {
     for (gsize i = 0; items && i < count; i++) {
         if (g_strcmp0(items[i], uri) != 0) {
             g_ptr_array_add(kept, g_strdup(items[i]));
-            if (g_str_has_prefix(context->group, "bookmark-folder-"))
-                g_ptr_array_add(kept_titles, g_strdup(i < title_count && titles[i]
-                    ? titles[i] : items[i]));
+            g_ptr_array_add(kept_titles, g_strdup(i < title_count && titles[i]
+                ? titles[i] : items[i]));
         }
     }
     if (kept->len) {
         g_key_file_set_string_list(context->browser->state, context->group,
             "items", (const gchar * const *)kept->pdata, kept->len);
-        if (g_str_has_prefix(context->group, "bookmark-folder-"))
-            g_key_file_set_string_list(context->browser->state, context->group,
-                "titles", (const gchar * const *)kept_titles->pdata, kept_titles->len);
+        g_key_file_set_string_list(context->browser->state, context->group,
+            "titles", (const gchar * const *)kept_titles->pdata, kept_titles->len);
     } else {
         g_key_file_remove_key(context->browser->state, context->group, "items", NULL);
         g_key_file_remove_key(context->browser->state, context->group, "titles", NULL);
@@ -375,7 +368,7 @@ static void saved_row_activated(GtkListBox *list, GtkListBoxRow *row,
     const char *uri = g_object_get_data(G_OBJECT(row), "saved-uri");
     if (!uri) return;
     navigate(browser, uri);
-    gtk_widget_grab_focus(browser->address);
+    if (current_view(browser)) gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
 }
 
 static void clear_saved_items(GtkButton *button, gpointer user_data) {
@@ -747,9 +740,7 @@ static void show_saved_items(Browser *browser, const char *group,
     char **items = g_key_file_get_string_list(browser->state, group, "items",
                                                &count, NULL);
     gsize title_count = 0;
-    char **titles = g_str_has_prefix(group, "bookmark-folder-")
-        ? g_key_file_get_string_list(browser->state, group, "titles", &title_count, NULL)
-        : NULL;
+    char **titles = g_key_file_get_string_list(browser->state, group, "titles", &title_count, NULL);
     for (gsize i = 0; items && i < count; i++) {
         GtkWidget *row = gtk_list_box_row_new();
         GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -2502,10 +2493,46 @@ static void navigate(Browser *browser, const char *text) {
         gtk_label_set_text(GTK_LABEL(browser->status), "Check the address or local file path");
 }
 
-static void address_activate(GtkEntry *entry, Browser *browser) {
-    navigate(browser, gtk_editable_get_text(GTK_EDITABLE(entry)));
-    WebKitWebView *view = current_view(browser);
-    if (view) gtk_widget_grab_focus(GTK_WIDGET(view));
+static Suggestions *lookup_suggestions(gpointer data, const char *query, gboolean tabs_only) {
+    Browser *browser = data;
+    BrowserTab *active = current_tab(browser);
+    Suggestions *matches = suggestions_new(query, active && active->state->private_tab, tabs_only);
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        BrowserTab *tab = tab_at(browser, i);
+        if (tab == active && !tabs_only) continue;
+        SessionTab *state = tab->state;
+        const char *title = state->title ? state->title :
+            g_str_equal(state->uri, "about:blank") ? "New tab" : state->uri;
+        suggestions_add_tab(matches, tab->id, title, state->uri,
+                            state->group, state->private_tab, tab->last_used);
+    }
+    suggestions_finish(matches, browser->state);
+    return matches;
+}
+
+static void commit_suggestion(gpointer data, int id, const char *uri) {
+    Browser *browser = data;
+    if (id) {
+        BrowserTab *tab = tab_by_id(browser, id);
+        if (tab) select_tab(tab);
+    } else if (uri) {
+        navigate(browser, uri);
+    }
+    if (current_view(browser)) gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
+}
+
+static void edit_address(GtkButton *button, Browser *browser) {
+    (void)button;
+    BrowserTab *tab = current_tab(browser);
+    if (!tab) return;
+    const char *uri = tab->state->uri;
+    omnibox_open(&browser->omnibox, OMNI_ADDRESS, g_str_equal(uri, "about:blank") ? "" : uri);
+}
+
+static void search_tabs(GtkButton *button, Browser *browser) {
+    (void)button;
+    omnibox_open(&browser->omnibox, OMNI_TABS, "");
 }
 
 static void go_back(GtkButton *button, Browser *browser) {
@@ -3855,14 +3882,13 @@ static void new_tab(GtkButton *button, Browser *browser) {
         browser->homepage && *browser->homepage
         ? browser->homepage : "about:blank";
     add_tab(browser, uri);
-    gtk_widget_grab_focus(browser->address);
-    gtk_editable_select_region(GTK_EDITABLE(browser->address), 0, -1);
+    edit_address(NULL, browser);
 }
 
 static void new_private_tab(GtkButton *button, Browser *browser) {
     (void)button;
     add_tab_full(browser, "about:blank", TRUE);
-    gtk_widget_grab_focus(browser->address);
+    edit_address(NULL, browser);
     gtk_label_set_text(GTK_LABEL(browser->status),
                        "Private tab — history and session data are not saved");
 }
@@ -3877,10 +3903,7 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     ensure_view(tab);
     tab->last_used = ++browser->selection_count;
     show_address(browser, tab->state->uri);
-    gtk_entry_set_icon_from_icon_name(GTK_ENTRY(browser->address), GTK_ENTRY_ICON_PRIMARY,
-        tab->state->private_tab ? "view-conceal-symbolic" : NULL);
-    gtk_entry_set_icon_tooltip_text(GTK_ENTRY(browser->address), GTK_ENTRY_ICON_PRIMARY,
-        tab->state->private_tab ? "Private tab" : NULL);
+    if (omnibox_visible(&browser->omnibox)) omnibox_hide(&browser->omnibox);
     gtk_label_set_text(GTK_LABEL(browser->status), "");
     refresh_tab_label(tab);
     tab_sidebar_select(&browser->sidebar, page);
@@ -3950,41 +3973,46 @@ static gboolean shortcut_matches(Browser *browser, guint keyval,
     GdkModifierType configured_mods = 0;
     gtk_accelerator_parse(accelerator, &configured_key, &configured_mods);
     GdkModifierType actual_mods = state & gtk_accelerator_get_default_mod_mask();
-    return configured_key != 0 && keyval == configured_key &&
+    return configured_key != 0 && gdk_keyval_to_lower(keyval) == gdk_keyval_to_lower(configured_key) &&
            actual_mods == configured_mods;
+}
+
+static void toggle_layout(GtkButton *button, Browser *browser);
+static void toggle_sidebar(GtkButton *button, Browser *browser);
+static void show_browser_settings(GtkButton *button, Browser *browser);
+static void request_pip(GtkButton *button, Browser *browser);
+static void split_toggle(GtkButton *button, Browser *browser);
+
+static void key_released(GtkEventControllerKey *controller, guint keyval,
+                         guint keycode, GdkModifierType state, Browser *browser) {
+    (void)controller;
+    (void)keycode;
+    (void)state;
+    omnibox_release(&browser->omnibox, keyval);
+}
+
+static void jump_relative(Browser *browser, int offset) {
+    GtkNotebook *tabs = GTK_NOTEBOOK(browser->tabs);
+    int count = gtk_notebook_get_n_pages(tabs);
+    int current = gtk_notebook_get_current_page(tabs);
+    if (count > 1)
+        gtk_notebook_set_current_page(tabs, (current + count + offset) % count);
 }
 
 static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
                             guint keycode, GdkModifierType state, Browser *browser) {
-    (void)controller; (void)keycode;
-    gboolean ctrl = (state & GDK_CONTROL_MASK) != 0;
-    if (shortcut_matches(browser, keyval, state, 4, "<Control>f")) {
-        gtk_widget_set_visible(browser->find_bar, TRUE);
-        gtk_widget_grab_focus(browser->find_entry);
-        gtk_editable_select_region(GTK_EDITABLE(browser->find_entry), 0, -1);
-        return TRUE;
-    }
-    if (keyval == GDK_KEY_Escape && gtk_widget_get_visible(browser->find_bar)) {
-        find_close_clicked(NULL, browser);
-        return TRUE;
-    }
+    (void)controller;
+    (void)keycode;
+    GdkModifierType mods = state & gtk_accelerator_get_default_mod_mask();
+    guint key = gdk_keyval_to_lower(keyval);
+    WebKitWebView *view = current_view(browser);
+    if (omnibox_key(&browser->omnibox, keyval, mods)) return TRUE;
     if (shortcut_matches(browser, keyval, state, 0, "<Control>l")) {
-        gtk_widget_grab_focus(browser->address);
-        gtk_editable_select_region(GTK_EDITABLE(browser->address), 0, -1);
+        edit_address(NULL, browser);
         return TRUE;
     }
-    if (ctrl && (state & GDK_SHIFT_MASK) &&
-        (keyval == GDK_KEY_n || keyval == GDK_KEY_N)) {
-        new_private_tab(NULL, browser);
-        return TRUE;
-    }
-    GdkModifierType modifiers = state & gtk_accelerator_get_default_mod_mask();
-    if (modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && gdk_keyval_to_lower(keyval) == GDK_KEY_t) {
-        reopen_tab(NULL, browser);
-        return TRUE;
-    }
-    if (modifiers == GDK_CONTROL_MASK && keyval == GDK_KEY_d) {
-        duplicate_tab(NULL, browser);
+    if (mods == GDK_CONTROL_MASK && key == GDK_KEY_k) {
+        search_tabs(NULL, browser);
         return TRUE;
     }
     if (shortcut_matches(browser, keyval, state, 1, "<Control>t")) {
@@ -3996,41 +4024,86 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
         if (tab) close_tab(NULL, tab->page);
         return TRUE;
     }
-    if (shortcut_matches(browser, keyval, state, 3, "<Control>r")) {
-        WebKitWebView *view = current_view(browser);
+    if (omnibox_visible(&browser->omnibox)) return FALSE;
+    if (shortcut_matches(browser, keyval, state, 4, "<Control>f")) {
+        gtk_widget_set_visible(browser->find_bar, TRUE);
+        gtk_widget_grab_focus(browser->find_entry);
+        gtk_editable_select_region(GTK_EDITABLE(browser->find_entry), 0, -1);
+        return TRUE;
+    }
+    if (key == GDK_KEY_Escape && gtk_widget_get_visible(browser->find_bar)) {
+        find_close_clicked(NULL, browser);
+        return TRUE;
+    }
+    if (shortcut_matches(browser, keyval, state, 3, "<Control>r") || key == GDK_KEY_F5) {
         if (view) webkit_web_view_reload(view);
         return TRUE;
     }
-    if (keyval == GDK_KEY_F5) {
-        WebKitWebView *view = current_view(browser);
-        if (view) webkit_web_view_reload(view);
-        return TRUE;
+    if (mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK)) {
+        switch (key) {
+        case GDK_KEY_n: new_private_tab(NULL, browser); break;
+        case GDK_KEY_t: reopen_tab(NULL, browser); break;
+        case GDK_KEY_b: add_bookmark(NULL, browser); break;
+        case GDK_KEY_s: toggle_layout(NULL, browser); break;
+        case GDK_KEY_r: open_reader(NULL, browser); break;
+        case GDK_KEY_p: request_pip(NULL, browser); break;
+        case GDK_KEY_h: show_element_hider(NULL, browser); break;
+        case GDK_KEY_j: show_downloads(NULL, browser); break;
+        case GDK_KEY_bracketleft: case GDK_KEY_braceleft: jump_relative(browser, -1); break;
+        case GDK_KEY_bracketright: case GDK_KEY_braceright: jump_relative(browser, 1); break;
+        case GDK_KEY_c:
+            if (current_tab(browser))
+                gdk_clipboard_set_text(gtk_widget_get_clipboard(browser->window),
+                                       current_tab(browser)->state->uri);
+            break;
+        case GDK_KEY_w: gtk_window_close(GTK_WINDOW(browser->window)); break;
+        case GDK_KEY_plus: break;
+        default: return FALSE;
+        }
+        if (key != GDK_KEY_plus) return TRUE;
     }
-    if (ctrl && (keyval == GDK_KEY_plus || keyval == GDK_KEY_equal ||
-                 keyval == GDK_KEY_KP_Add)) {
-        WebKitWebView *view = current_view(browser);
-        if (view) {
-            webkit_web_view_set_zoom_level(view,
-                MIN(webkit_web_view_get_zoom_level(view) + 0.1, 3.0));
-            save_site_zoom(browser, view);
+    if (mods == (GDK_CONTROL_MASK | GDK_ALT_MASK)) {
+        switch (key) {
+        case GDK_KEY_r: if (view) webkit_web_view_reload_bypass_cache(view); break;
+        case GDK_KEY_n: split_toggle(NULL, browser); break;
+        case GDK_KEY_l: show_password_manager(NULL, browser); break;
+        default: return FALSE;
         }
         return TRUE;
     }
-    if (ctrl && (keyval == GDK_KEY_minus || keyval == GDK_KEY_KP_Subtract)) {
-        WebKitWebView *view = current_view(browser);
-        if (view) {
-            webkit_web_view_set_zoom_level(view,
-                MAX(webkit_web_view_get_zoom_level(view) - 0.1, 0.3));
-            save_site_zoom(browser, view);
-        }
+    if (mods == GDK_ALT_MASK && (key == GDK_KEY_Left || key == GDK_KEY_Right)) {
+        if (key == GDK_KEY_Left) go_back(NULL, browser);
+        else go_forward(NULL, browser);
         return TRUE;
     }
-    if (ctrl && (keyval == GDK_KEY_0 || keyval == GDK_KEY_KP_0)) {
-        WebKitWebView *view = current_view(browser);
-        if (view) {
-            webkit_web_view_set_zoom_level(view, 1.0);
-            save_site_zoom(browser, view);
+    if (mods == GDK_CONTROL_MASK) {
+        if (key >= GDK_KEY_1 && key <= GDK_KEY_9) {
+            int page = key == GDK_KEY_9 ? -1 : (int)(key - GDK_KEY_1);
+            gtk_notebook_set_current_page(GTK_NOTEBOOK(browser->tabs), page);
+            return TRUE;
         }
+        switch (key) {
+        case GDK_KEY_d: duplicate_tab(NULL, browser); return TRUE;
+        case GDK_KEY_s: toggle_sidebar(NULL, browser); return TRUE;
+        case GDK_KEY_y: show_history(NULL, browser); return TRUE;
+        case GDK_KEY_comma: show_browser_settings(NULL, browser); return TRUE;
+        case GDK_KEY_bracketleft: go_back(NULL, browser); return TRUE;
+        case GDK_KEY_bracketright: go_forward(NULL, browser); return TRUE;
+        case GDK_KEY_Page_Up: jump_relative(browser, -1); return TRUE;
+        case GDK_KEY_Page_Down: jump_relative(browser, 1); return TRUE;
+        default: break;
+        }
+    }
+    if ((mods == GDK_CONTROL_MASK || mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK)) && view) {
+        double level = webkit_web_view_get_zoom_level(view);
+        switch (key) {
+        case GDK_KEY_plus: case GDK_KEY_equal: case GDK_KEY_KP_Add: level += 0.1; break;
+        case GDK_KEY_minus: case GDK_KEY_KP_Subtract: level -= 0.1; break;
+        case GDK_KEY_0: case GDK_KEY_KP_0: level = 1.0; break;
+        default: return FALSE;
+        }
+        webkit_web_view_set_zoom_level(view, CLAMP(level, 0.3, 3.0));
+        save_site_zoom(browser, view);
         return TRUE;
     }
     return FALSE;
@@ -4057,6 +4130,7 @@ static void status_changed(GtkLabel *label, GParamSpec *pspec, Browser *browser)
 static gboolean window_close(GtkWindow *window, Browser *browser) {
     (void)window;
     browser->closing = TRUE;
+    omnibox_hide(&browser->omnibox);
     g_clear_handle_id(&browser->save_timeout, g_source_remove);
     flush_session(browser);
     g_clear_handle_id(&browser->status_timeout, g_source_remove);
@@ -4077,7 +4151,7 @@ static void restore_session(Browser *browser) {
     guint active;
     g_autoptr(GPtrArray) session = tab_session_read(browser->state, &active);
     if (!session->len) {
-        new_tab(NULL, browser);
+        add_tab(browser, "about:blank");
         return;
     }
     browser->restoring = TRUE;
@@ -5618,7 +5692,19 @@ static void show_extension_manager(GtkButton *button, Browser *browser) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
+static void toggle_sidebar(GtkButton *button, Browser *browser) {
+    (void)button;
+    browser->folded = !browser->folded;
+    gtk_widget_set_visible(browser->controls, !browser->folded);
+    gtk_widget_set_visible(browser->unfold, browser->folded);
+    gtk_notebook_set_show_tabs(GTK_NOTEBOOK(browser->tabs), !browser->folded &&
+        g_key_file_get_boolean(browser->state, "settings", "tabs-on-top", NULL));
+}
+
 static void set_layout(Browser *browser, gboolean top) {
+    browser->folded = FALSE;
+    gtk_widget_set_visible(browser->controls, TRUE);
+    gtk_widget_set_visible(browser->unfold, FALSE);
     gtk_orientable_set_orientation(GTK_ORIENTABLE(browser->layout),
         top ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
     gtk_orientable_set_orientation(GTK_ORIENTABLE(browser->controls),
@@ -5633,9 +5719,10 @@ static void set_layout(Browser *browser, gboolean top) {
 }
 
 static void toggle_layout(GtkButton *button, Browser *browser) {
-    gboolean top = !gtk_notebook_get_show_tabs(GTK_NOTEBOOK(browser->tabs));
+    (void)button;
+    gboolean top = !g_key_file_get_boolean(browser->state, "settings", "tabs-on-top", NULL);
     set_layout(browser, top);
-    gtk_button_set_label(button, top ? "Show tabs on the left" : "Show tabs across the top");
+    gtk_button_set_label(GTK_BUTTON(browser->switch_layout), top ? "Show tabs on the left" : "Show tabs across the top");
     g_key_file_set_boolean(browser->state, "settings", "tabs-on-top", top);
     save_session(browser);
 }
@@ -5675,12 +5762,14 @@ static GtkWidget *browser_menu(Browser *browser, gboolean top) {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), items);
 
     const struct { const char *label; GCallback callback; } actions[] = {
+        { "Switch tab", G_CALLBACK(search_tabs) },
         { "New private tab", G_CALLBACK(new_private_tab) },
         { "Duplicate tab", G_CALLBACK(duplicate_tab) },
         { "Reopen closed tab", G_CALLBACK(reopen_tab) },
         { "Pin or unpin tab", G_CALLBACK(pin_current) },
         { "Assign tab group", G_CALLBACK(show_tab_group_dialog) },
         { "Toggle split view", G_CALLBACK(split_toggle) },
+        { "Hide tab controls", G_CALLBACK(toggle_sidebar) },
         { top ? "Show tabs on the left" : "Show tabs across the top", G_CALLBACK(toggle_layout) },
         { NULL, NULL },
         { "Home", G_CALLBACK(go_home) },
@@ -5707,6 +5796,7 @@ static GtkWidget *browser_menu(Browser *browser, gboolean top) {
             continue;
         }
         GtkWidget *item = action_button(browser, NULL, actions[i].label, actions[i].callback);
+        if (actions[i].callback == G_CALLBACK(toggle_layout)) browser->switch_layout = item;
         g_signal_connect_swapped(item, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
         gtk_box_append(GTK_BOX(items), item);
     }
@@ -5731,9 +5821,16 @@ static void build_controls(Browser *browser) {
     gtk_box_append(GTK_BOX(nav), browser_menu(browser, top));
     gtk_box_append(GTK_BOX(controls), nav);
 
-    browser->address = gtk_entry_new();
+    browser->address = gtk_button_new();
     gtk_widget_set_hexpand(browser->address, TRUE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(browser->address), "Search or enter address");
+    GtkWidget *location = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    browser->address_icon = gtk_image_new_from_icon_name("system-search-symbolic");
+    browser->address_text = gtk_label_new("Search or enter address");
+    gtk_label_set_ellipsize(GTK_LABEL(browser->address_text), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(browser->address_text), 22);
+    gtk_box_append(GTK_BOX(location), browser->address_icon);
+    gtk_box_append(GTK_BOX(location), browser->address_text);
+    gtk_button_set_child(GTK_BUTTON(browser->address), location);
     gtk_box_append(GTK_BOX(controls), browser->address);
     browser->top_add = action_button(browser, "tab-new-symbolic", "New tab", G_CALLBACK(new_tab));
     gtk_box_append(GTK_BOX(controls), browser->top_add);
@@ -5757,7 +5854,15 @@ static void activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(browser->window, "close-request", G_CALLBACK(window_close), browser);
 
     browser->layout = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_window_set_child(GTK_WINDOW(browser->window), browser->layout);
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_window_set_child(GTK_WINDOW(browser->window), overlay);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), browser->layout);
+    browser->unfold = action_button(browser, "sidebar-show-symbolic", "Show tabs (Ctrl+S)",
+                                    G_CALLBACK(toggle_sidebar));
+    gtk_widget_set_halign(browser->unfold, GTK_ALIGN_START);
+    gtk_widget_set_valign(browser->unfold, GTK_ALIGN_END);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), browser->unfold);
+    omnibox_init(&browser->omnibox, GTK_OVERLAY(overlay), lookup_suggestions, commit_suggestion, browser);
     browser->tabs = gtk_notebook_new();
     gtk_notebook_set_scrollable(GTK_NOTEBOOK(browser->tabs), TRUE);
     gtk_notebook_set_show_border(GTK_NOTEBOOK(browser->tabs), FALSE);
@@ -5808,13 +5913,14 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_margin_bottom(browser->status, 4);
     gtk_box_append(GTK_BOX(root), browser->status);
 
-    g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
+    g_signal_connect(browser->address, "clicked", G_CALLBACK(edit_address), browser);
     g_signal_connect_after(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
     g_signal_connect_after(browser->tabs, "page-reordered", G_CALLBACK(tabs_changed), browser);
     g_signal_connect_after(browser->tabs, "page-removed", G_CALLBACK(tabs_changed), browser);
 
     GtkEventController *keys = gtk_event_controller_key_new();
     g_signal_connect(keys, "key-pressed", G_CALLBACK(key_pressed), browser);
+    g_signal_connect(keys, "key-released", G_CALLBACK(key_released), browser);
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     gtk_widget_add_controller(browser->window, keys);
 
