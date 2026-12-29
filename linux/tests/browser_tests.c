@@ -167,6 +167,10 @@ static void wait_for_load(WebKitWebView *view, const char *title) {
         if (!webkit_web_view_is_loading(view) && g_strcmp0(webkit_web_view_get_title(view), title) == 0) return;
         g_usleep(1000);
     }
+    g_autoptr(JSCValue) rendered = run_script(view,
+        "JSON.stringify([document.title, document.contentType, document.readyState, document.documentElement.outerHTML.slice(0,300)])");
+    g_autofree char *summary = jsc_value_to_string(rendered);
+    g_test_message("Rendered fixture: %s", summary);
     g_error("Waiting for %s, saw %s at %s (loading=%d)", title, webkit_web_view_get_title(view),
             webkit_web_view_get_uri(view), webkit_web_view_is_loading(view));
 }
@@ -177,7 +181,7 @@ static void local_page(SoupServer *server, SoupServerMessage *message, const cha
     (void)query;
     (void)data;
     const char *html;
-    if (g_str_equal(path, "/first")) html = "<title>Sleep back</title>";
+    if (g_str_equal(path, "/first")) html = "<!DOCTYPE html><title>Sleep back</title><p>Back</p>";
     else if (g_str_equal(path, "/second"))
         html = "<title>Sleep front</title><input><div style='height:4000px'>Page</div>";
     else {
@@ -208,13 +212,6 @@ static gboolean report_test_load_failure(WebKitWebView *view, WebKitLoadEvent ev
 static void test_sleep(Browser *browser, const char *base) {
     BrowserTab *tab = current_tab(browser);
     g_signal_connect(tab->view, "load-failed", G_CALLBACK(report_test_load_failure), NULL);
-    g_autofree char *file = g_build_filename(browser->data_dir, "test.html", NULL);
-    g_assert_true(g_file_set_contents(file, "<title>Local file</title>", -1, NULL));
-    g_autofree char *file_uri = g_filename_to_uri(file, NULL, NULL);
-    g_test_message("Opening a local file");
-    webkit_web_view_load_uri(tab->view, file_uri);
-    wait_for_load(tab->view, "Local file");
-
     /* Loopback supplies ordinary HTTP history without depending on an
      * external service or granting access to a local directory on wake. */
     g_autofree char *first_uri = g_strconcat(base, "first", NULL);
@@ -270,6 +267,14 @@ static void test_sleep(Browser *browser, const char *base) {
     g_assert_null(tab->view);
     g_assert_true(current_tab(browser) != tab);
     g_assert_nonnull(current_view(browser));
+
+    g_autofree char *file = g_build_filename(browser->data_dir, "test.html", NULL);
+    g_assert_true(g_file_set_contents(file, "<!DOCTYPE html><title>Local file</title><p>Opened</p>", -1, NULL));
+    g_autofree char *file_uri = g_filename_to_uri(file, NULL, NULL);
+    g_test_message("Opening a local file");
+    g_signal_connect(current_view(browser), "load-failed", G_CALLBACK(report_test_load_failure), NULL);
+    webkit_web_view_load_uri(current_view(browser), file_uri);
+    wait_for_load(current_view(browser), "Local file");
 }
 
 static void test_spaces(Browser *browser) {
