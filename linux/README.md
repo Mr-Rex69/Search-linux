@@ -6,7 +6,7 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Tabs and navigation
 
-Tabs open on the left by default. Select **Browser menu → Show tabs across the top** for horizontal, draggable tabs. Select **Show tabs on the left** to switch back. Each profile remembers its layout. Drag tabs to reorder them. Drop a sidebar tab on a pin to pin it, on a regular row to unpin it or on the page to join a split.
+Tabs open on the left by default. Drag the edge to resize the column. The browser menu has options for a right-hand sidebar, icons only and a persistent address field. Click the magnifier or press **Ctrl+L** to enter an address. Select **Browser menu → Show tabs across the top** for horizontal, draggable tabs. Select **Show tabs on the left** to switch back. Each profile remembers its layout. Drag tabs to reorder them. Drop a sidebar tab on a pin to pin it, on a regular row to unpin it or on the page to join a split.
 
 - **Ctrl+T** and **New tab** focus the address field and respect the new-tab homepage setting. A fresh profile starts with a blank tab.
 - **Browser menu → Pin or unpin tab** moves the current tab into or out of the grid above the list. Pins show the site icon or the first letter of the tab label. Hover to see the full label. **Ctrl+W** closes the active tab, including a pin.
@@ -23,6 +23,10 @@ Tabs open on the left by default. Select **Browser menu → Show tabs across the
 ## Split view
 
 Press **Ctrl+Alt+N** to add a blank page alongside the current one. Choose **Add page to split view** in the browser menu for a third or fourth pane. Drag dividers to resize them. Click in a page or use **Ctrl+Alt+Left / Right** to change focus. **Ctrl+W** closes the focused tab. **Ctrl+Alt+N** separates the panes without closing the pages. A window has one split at a time. Splits do not mix regular and private pages. The tabs themselves restore on restart as separate tabs.
+
+## Site controls
+
+Click the selected tab in the sidebar, right-click a tab and choose **Site information**, or press **Ctrl+I**. The site card includes the full address, connection type, sign-in scope, zoom, copy, reload and print controls. **Ctrl+P** opens the print dialog. The options for native content filtering, automatic playback and keeping pages awake apply to the exact host. A private tab keeps these changes in memory and discards them when closed. Changing filtering reloads an idle page. When edits or media are detected, reload manually after saving your work.
 
 ## New tab appearance
 

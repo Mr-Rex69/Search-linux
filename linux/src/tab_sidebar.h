@@ -9,6 +9,7 @@ typedef struct {
     GtkWidget *pins;
     GtkWidget *rows;
     GtkWidget *selected;
+    gboolean icons_only;
     GCallback close_tab;
     const TabActions *actions;
 } TabSidebar;

@@ -3,9 +3,11 @@
 static void select_page(GtkButton *button, GtkWidget *page) {
     GtkNotebook *tabs = g_object_get_data(G_OBJECT(button), "notebook");
     int position = gtk_notebook_page_num(tabs, page);
-    if (position >= 0) {
+    const TabActions *actions = g_object_get_data(G_OBJECT(button), "tab-actions");
+    if (actions && position >= 0 && position == gtk_notebook_get_current_page(tabs))
+        actions->action(page, TAB_INFO);
+    else if (position >= 0)
         gtk_notebook_set_current_page(tabs, position);
-    }
 }
 
 static gboolean initial(GBinding *binding, const GValue *from, GValue *to,
@@ -55,7 +57,7 @@ static void append_page(TabSidebar *sidebar, GtkWidget *page, guint pin_index) {
     g_signal_connect_object(button, "clicked", G_CALLBACK(select_page), page, 0);
     g_object_bind_property(title, "label", button, "tooltip-text", G_BINDING_SYNC_CREATE);
 
-    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
     GtkWidget *image = gtk_image_new();
     GtkWidget *letter = gtk_label_new(NULL);
     gtk_widget_add_css_class(letter, "tab-letter");
@@ -73,8 +75,9 @@ static void append_page(TabSidebar *sidebar, GtkWidget *page, guint pin_index) {
         gtk_widget_set_halign(body, GTK_ALIGN_CENTER);
         gtk_widget_add_css_class(button, "search-pin");
         gtk_widget_set_size_request(button, 36, 34);
+        guint columns = sidebar->icons_only ? 1 : 5;
         gtk_grid_attach(GTK_GRID(sidebar->pins), button,
-                        pin_index % 5, pin_index / 5, 1, 1);
+                        pin_index % columns, pin_index / columns, 1, 1);
     } else {
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
         GtkWidget *label = gtk_label_new(NULL);
@@ -90,6 +93,11 @@ static void append_page(TabSidebar *sidebar, GtkWidget *page, guint pin_index) {
         gtk_widget_add_css_class(close, "tab-close");
         gtk_widget_set_tooltip_text(close, "Close tab");
         g_signal_connect_object(close, "clicked", sidebar->close_tab, page, 0);
+        if (sidebar->icons_only) {
+            gtk_widget_set_visible(label, FALSE);
+            gtk_widget_set_visible(close, FALSE);
+            gtk_widget_set_halign(body, GTK_ALIGN_CENTER);
+        }
         gtk_box_append(GTK_BOX(row), button);
         gtk_box_append(GTK_BOX(row), close);
         gtk_box_append(GTK_BOX(sidebar->rows), row);
@@ -114,11 +122,15 @@ static gboolean reveal_selected(GtkWidget *scroll, GdkFrameClock *clock, gpointe
 }
 
 void tab_sidebar_select(TabSidebar *sidebar, GtkWidget *page) {
-    if (sidebar->selected)
+    if (sidebar->selected) {
         gtk_widget_remove_css_class(sidebar->selected, "active-tab");
+        gtk_widget_remove_css_class(gtk_widget_get_parent(sidebar->selected), "active-row");
+    }
     sidebar->selected = page ? g_object_get_data(G_OBJECT(page), "sidebar-button") : NULL;
     if (sidebar->selected) {
         gtk_widget_add_css_class(sidebar->selected, "active-tab");
+        if (!gtk_widget_has_css_class(sidebar->selected, "search-pin"))
+            gtk_widget_add_css_class(gtk_widget_get_parent(sidebar->selected), "active-row");
         if (gtk_widget_get_visible(sidebar->scroll))
             gtk_widget_add_tick_callback(sidebar->scroll, reveal_selected, sidebar, NULL);
     }
@@ -181,14 +193,27 @@ void tab_sidebar_init(TabSidebar *sidebar, GtkNotebook *tabs,
 
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
+        ".search-chrome { background-color: @theme_base_color; color: @theme_text_color; }"
+        ".search-chrome .nav button { min-width: 22px; min-height: 24px; padding: 2px; border-radius: 7px; }"
+        ".search-chrome .nav image { -gtk-icon-size: 15px; }"
+        ".search-chrome .nav button:not(:hover) { color: alpha(@theme_text_color, 0.62); }"
         ".search-tabs .tab-row:not(:hover):not(:focus-within) .tab-close { opacity: 0; }"
-        ".search-tabs .tab-row .tab-letter { border-radius: 4px; background-color: alpha(currentColor, 0.07);"
+        ".search-tabs .tab-row .tab-letter { border-radius: 4px; background-color: alpha(currentColor, 0.075);"
         " font-size: 0.8em; font-weight: bold; }"
-        ".search-tabs button { padding: 4px 8px; border-radius: 8px; }"
-        ".search-tabs button.search-pin { padding: 4px; font-weight: bold;"
-        " background-color: alpha(currentColor, 0.055); }"
-        ".search-tabs button.active-tab, .search-tabs button:hover {"
-        " background-color: alpha(currentColor, 0.11); }");
+        ".search-tabs button { padding: 2px 8px; min-height: 24px; min-width: 16px; border-radius: 8px; }"
+        ".search-tabs .tab-row { border-radius: 8px; }"
+        ".search-tabs .tab-row button { background: transparent; box-shadow: none; }"
+        ".search-tabs .tab-row button.tab-close { min-width: 16px; min-height: 16px; padding: 3px; margin: 3px; }"
+        ".search-tabs .tab-close image { -gtk-icon-size: 13px; }"
+        ".search-tabs .tab-row:not(.active-row):not(:hover) label { color: alpha(@theme_text_color, 0.61); }"
+        ".search-tabs button.search-pin { padding: 2px; font-weight: bold;"
+        " background-color: alpha(currentColor, 0.046); }"
+        ".search-tabs button.search-pin:not(.active-tab):not(:hover) label { opacity: 0.60; }"
+        ".search-tabs .tab-row:hover, .search-tabs button.search-pin:hover { background-color: alpha(currentColor, 0.045); }"
+        ".search-tabs .tab-row.active-row, .search-tabs button.search-pin.active-tab,"
+        ".search-tabs .tab-row button.tab-close:hover { background-color: alpha(currentColor, 0.078); }"
+        ".search-edge { background: alpha(@theme_text_color, 0.09); }"
+        ".search-edge:hover { background: @theme_selected_bg_color; }");
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(sidebar->scroll),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);

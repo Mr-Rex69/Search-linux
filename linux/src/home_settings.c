@@ -291,6 +291,7 @@ void home_settings_show(HomePage *home) {
     gtk_widget_add_css_class(editor->save, "suggested-action");
     g_signal_connect(editor->save, "clicked", G_CALLBACK(apply_settings), editor);
     gtk_box_append(GTK_BOX(box), editor->save);
+    gtk_window_set_default_widget(window, editor->save);
     g_signal_connect(editor->mode, "notify::selected", G_CALLBACK(selected_mode), editor);
     selected_mode(GTK_DROP_DOWN(editor->mode), NULL, editor);
     gtk_window_present(window);

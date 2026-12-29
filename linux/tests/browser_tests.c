@@ -210,6 +210,38 @@ static gboolean report_test_load_failure(WebKitWebView *view, WebKitLoadEvent ev
     return FALSE;
 }
 
+static void test_site_card(Browser *browser) {
+    BrowserTab *tab = current_tab(browser);
+    SiteCard *card = &browser->card;
+    g_assert_true(browser->filters_prepared);
+    g_assert_nonnull(browser->content_filter);
+    g_assert_false(tab->filters_off);
+    g_assert_true(gtk_widget_get_visible(browser->search));
+    g_assert_false(gtk_widget_get_visible(browser->address));
+    g_signal_emit_by_name(g_object_get_data(G_OBJECT(tab->page), "sidebar-button"), "clicked");
+    g_assert_true(gtk_widget_get_visible(card->popover));
+    g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(card->entry)), ==, tab->state->uri);
+    g_assert_true(gtk_check_button_get_active(GTK_CHECK_BUTTON(card->block)));
+    g_assert_false(gtk_check_button_get_active(GTK_CHECK_BUTTON(card->awake)));
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(card->awake), TRUE);
+    g_assert_true(site_option(tab, "keep-awake"));
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(card->awake), FALSE);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(card->autoplay), TRUE);
+    g_assert_false(webkit_settings_get_media_playback_requires_user_gesture(webkit_web_view_get_settings(tab->view)));
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(card->autoplay), FALSE);
+    site_command(browser, SITE_ZOOM_IN);
+    g_assert_cmpfloat_with_epsilon(webkit_web_view_get_zoom_level(tab->view), 1.1, 0.01);
+    site_command(browser, SITE_ZOOM_RESET);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(card->block), FALSE);
+    g_assert_true(tab->filters_off);
+    wait_for_load(tab->view, "Sleep back");
+    open_site_card(browser);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(card->block), TRUE);
+    g_assert_false(tab->filters_off);
+    wait_for_load(tab->view, "Sleep back");
+    g_assert_false(site_option(tab, "filters-off"));
+}
+
 static void test_sleep(Browser *browser, const char *base) {
     BrowserTab *tab = current_tab(browser);
     g_signal_connect(tab->view, "load-failed", G_CALLBACK(report_test_load_failure), NULL);
@@ -220,6 +252,7 @@ static void test_sleep(Browser *browser, const char *base) {
     g_test_message("Loading two pages before sleep");
     webkit_web_view_load_uri(tab->view, first_uri);
     wait_for_load(tab->view, "Sleep back");
+    test_site_card(browser);
     webkit_web_view_load_uri(tab->view, second_uri);
     wait_for_load(tab->view, "Sleep front");
     g_assert_true(webkit_web_view_can_go_back(tab->view));
@@ -367,6 +400,24 @@ static void test_home(Browser *browser) {
     g_assert_true(gtk_widget_get_visible(home->customize));
     g_assert_nonnull(gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(home->tiles), 4));
     fixture_picture(browser, "new-tab.png");
+    g_key_file_set_boolean(browser->state, "settings", "sidebar-right", TRUE);
+    g_key_file_set_boolean(browser->state, "settings", "icons-only", TRUE);
+    set_layout(browser, FALSE);
+    g_assert_true(gtk_widget_get_first_child(browser->layout) == browser->root);
+    g_assert_true(browser->sidebar.icons_only);
+    fixture_picture(browser, "compact.png");
+    set_layout(browser, TRUE);
+    g_assert_true(gtk_widget_get_visible(browser->tabs));
+    g_assert_false(gtk_widget_get_visible(browser->sidebar.scroll));
+    fixture_picture(browser, "top.png");
+    g_key_file_set_boolean(browser->state, "settings", "sidebar-right", FALSE);
+    g_key_file_set_boolean(browser->state, "settings", "icons-only", FALSE);
+    g_key_file_set_boolean(browser->state, "settings", "show-address", TRUE);
+    set_layout(browser, FALSE);
+    g_assert_true(gtk_widget_get_visible(browser->address));
+    g_assert_true(gtk_widget_get_first_child(browser->layout) == browser->controls);
+    g_key_file_set_boolean(browser->state, "settings", "show-address", FALSE);
+    set_layout(browser, FALSE);
     home_settings_show(home);
     GListModel *windows = gtk_window_get_toplevels();
     gboolean found = FALSE;

@@ -13,12 +13,12 @@ The native GTK 4 and WebKitGTK 6 implementation lives in `linux/`. Work continue
 
 | Upstream area | Linux implementation | Remaining work |
 | --- | --- | --- |
-| Side, TabBar, Pins | Left and top layouts, folding, favicons, letter pins, tab menus, audio indicators, dragging, saved layout and named groups | Finer layout and hover behavior, multi-select, more pin controls |
+| Side, TabBar, Pins | Resizable left and right sidebars, top tabs, icons-only mode, folding, favicons, letter pins, tab menus, audio indicators, dragging, saved layout and named groups | Finer layout and hover behavior, multi-select, more pin controls |
 | Session, Tab, TabSwitcher | On-demand views, cached titles, pin and group restoration, in-memory reopen, duplicate, local tab search, recent order, configurable idle sleep, edit and media checks, wake with back/forward history and scroll | Thumbnails, memory pressure response and session crash recovery |
-| Address, Omnibox, History | Local completion by title or URL, empty and local-file inputs, LAN, IPv6, international names, multiple search providers | Engine suggestions with explicit opt-in, site card and configurable search shortcuts |
+| Address, Omnibox, History | Local completion by title or URL, empty and local-file inputs, LAN, IPv6, international names, multiple search providers, site card and print support | Engine suggestions with explicit opt-in and configurable search shortcuts |
 | Split, Spaces, Little, Peek | Two to four resizable panes backed by real tabs, focus tracking, separate without reload, spaces with optional shared sign-ins and distinct download folders | Persistent splits, moving tabs between spaces, space removal, small windows, link previews |
 | Design, HomeTheme, HomeTiles | Blank by default, optional search field, solid color, gradients, local photos and editable tiles backed by Home bookmarks | Appearance controls for the rest of the browser, field transparency and finer layout |
-| Shield, Curtain, Reading | Basic tracker lists, limited ABP, manual CSS hider and reader window | Persistent site-specific rules, element picker, exceptions and reading controls |
+| Shield, Curtain, Reading | Native tracker filter with host exceptions, limited ABP, manual CSS hider and reader window | Persistent site-specific rules, element picker and reading controls |
 | Downloads, Bookmarks | Stored download records, bookmark folders and HTML import/export | Download search, management, queues, history export and browser-to-browser migration |
 | Profiles, Vault, Forms | Profile-specific data and Secret Service, manual fill, separate ephemeral private sessions | Capture and successful-sign-in detection, broader import support and safe handling of OS-specific APIs |
 | Extensions, ExtensionShims | Unpacked and ZIP installs, isolated content scripts, subset of storage and tabs APIs, persistent MV2 scripts and popup windows | Permission coverage, reply routing, service worker lifecycle, action buttons and verified store packages |

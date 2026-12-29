@@ -9,6 +9,7 @@ typedef struct {
     GtkWindow *parent;
     GtkWidget *button;
     GtkWidget *popup;
+    gboolean compact;
     Spaces *spaces;
     SpaceChanged change;
     gpointer data;

@@ -25,6 +25,7 @@ void tab_actions_popup(GtkWidget *anchor, GtkWidget *page, const TabActions *act
         { pinned ? "Unpin tab" : "Pin tab", TAB_PIN },
         { "Reload", TAB_RELOAD },
         { "Duplicate tab", TAB_DUPLICATE },
+        { "Site information", TAB_INFO },
         { "Copy address", TAB_COPY_ADDRESS },
         { muted ? "Unmute tab" : "Mute tab", TAB_MUTE },
         { "Open in split view", TAB_SPLIT },

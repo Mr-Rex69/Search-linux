@@ -134,9 +134,15 @@ static GtkWidget *tile_widget(HomePage *home, HomeTile *tile, gboolean first, gb
     GtkWidget *stack = gtk_stack_new();
     gtk_widget_set_halign(stack, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(stack, "site-icon");
-    g_autofree char *letter = tile ? g_utf8_substring(tile->name, 0, 1) : g_strdup("＋");
-    g_autofree char *upper = g_utf8_strup(letter, -1);
-    gtk_stack_add_child(GTK_STACK(stack), gtk_label_new(upper));
+    if (tile) {
+        g_autofree char *letter = g_utf8_substring(tile->name, 0, 1);
+        g_autofree char *upper = g_utf8_strup(letter, -1);
+        gtk_stack_add_child(GTK_STACK(stack), gtk_label_new(upper));
+    } else {
+        GtkWidget *add = gtk_image_new_from_icon_name("list-add-symbolic");
+        gtk_image_set_pixel_size(GTK_IMAGE(add), 22);
+        gtk_stack_add_child(GTK_STACK(stack), add);
+    }
     gtk_box_append(GTK_BOX(content), stack);
     GtkWidget *label = gtk_label_new(tile ? tile->name : "Add site");
     gtk_label_set_max_width_chars(GTK_LABEL(label), 11);
@@ -180,8 +186,12 @@ static void render_tiles(HomePage *home) {
     for (guint i = 0; i < tiles->len; i++)
         gtk_flow_box_append(GTK_FLOW_BOX(home->tiles), tile_widget(home,
             g_ptr_array_index(tiles, i), i == 0, i + 1 == tiles->len));
-    if (!home->private_tab && tiles->len < HOME_TILE_LIMIT)
+    guint count = tiles->len;
+    if (!home->private_tab && count < HOME_TILE_LIMIT) {
         gtk_flow_box_append(GTK_FLOW_BOX(home->tiles), tile_widget(home, NULL, FALSE, FALSE));
+        count++;
+    }
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(home->tiles), MAX(1, MIN(count, 6)));
 }
 
 static void enter_address(GtkEntry *entry, HomePage *home) {
@@ -276,17 +286,18 @@ void home_page_init(HomePage *home, GtkWindow *parent, GKeyFile *state, const ch
     home->field = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(home->field), "Search or enter address");
     gtk_entry_set_icon_from_icon_name(GTK_ENTRY(home->field), GTK_ENTRY_ICON_PRIMARY, "system-search-symbolic");
-    gtk_editable_set_width_chars(GTK_EDITABLE(home->field), 24);
+    gtk_editable_set_width_chars(GTK_EDITABLE(home->field), 36);
     gtk_editable_set_max_width_chars(GTK_EDITABLE(home->field), 54);
     g_signal_connect(home->field, "activate", G_CALLBACK(enter_address), home);
     gtk_box_append(GTK_BOX(home->content), home->field);
     home->tiles = gtk_flow_box_new();
+    gtk_widget_set_halign(home->tiles, GTK_ALIGN_CENTER);
     gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(home->tiles), TRUE);
     gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(home->tiles), GTK_SELECTION_NONE);
     gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(home->tiles), 1);
     gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(home->tiles), 6);
     gtk_box_append(GTK_BOX(home->content), home->tiles);
-    home->customize = gtk_button_new_from_icon_name("document-edit-symbolic");
+    home->customize = gtk_button_new_from_icon_name("preferences-system-symbolic");
     gtk_widget_set_tooltip_text(home->customize, "Customize new tabs");
     gtk_widget_set_halign(home->customize, GTK_ALIGN_END);
     gtk_widget_set_valign(home->customize, GTK_ALIGN_END);

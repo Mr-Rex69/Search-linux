@@ -218,7 +218,9 @@ void space_panel_manage(SpacePanel *panel) {
 
 void space_panel_update(SpacePanel *panel) {
     gtk_widget_set_visible(panel->button, panel->spaces->items->len > 1);
-    gtk_menu_button_set_child(GTK_MENU_BUTTON(panel->button), name_box(panel->spaces->active, 14));
+    gtk_menu_button_set_always_show_arrow(GTK_MENU_BUTTON(panel->button), !panel->compact);
+    if (panel->compact) gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(panel->button), "view-grid-symbolic");
+    else gtk_menu_button_set_child(GTK_MENU_BUTTON(panel->button), name_box(panel->spaces->active, 14));
     gtk_widget_set_tooltip_text(panel->button, panel->spaces->active->name);
     empty_box(panel->popup);
     for (guint i = 0; i < panel->spaces->items->len; i++)
