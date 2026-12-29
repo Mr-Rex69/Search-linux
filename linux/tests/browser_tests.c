@@ -386,6 +386,18 @@ static void browser_session(void) {
 }
 
 int main(int argc, char **argv) {
+    /* GLib isolates the system data directories too. Pass a read-only schema
+     * location to WebKit's network subprocess so its proxy backend can start.
+     * User settings and all writable directories remain test-specific. */
+    const char *const *dirs = g_get_system_data_dirs();
+    for (guint i = 0; dirs[i]; i++) {
+        g_autofree char *schemas = g_build_filename(dirs[i], "glib-2.0", "schemas", NULL);
+        g_autofree char *compiled = g_build_filename(schemas, "gschemas.compiled", NULL);
+        if (g_file_test(compiled, G_FILE_TEST_IS_REGULAR)) {
+            g_setenv("GSETTINGS_SCHEMA_DIR", schemas, FALSE);
+            break;
+        }
+    }
     g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
     if (!gtk_init_check()) {
         if (g_getenv("SEARCH_REQUIRE_TEST_DISPLAY")) g_error("GTK display unavailable");
