@@ -44,6 +44,7 @@ executable(
   'search-linux',
   'src/main.c',
   'src/tab_sidebar.c',
+  'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
   'src/split_view.c',
@@ -140,6 +141,7 @@ tab_sidebar_tests = executable(
   'tab-sidebar-tests',
   'tests/tab_sidebar_tests.c',
   'src/tab_sidebar.c',
+  'src/tab_actions.c',
   include_directories: include_directories('src'),
   dependencies: [gtk],
 )
@@ -149,6 +151,7 @@ browser_tests = executable(
   'browser-tests',
   'tests/browser_tests.c',
   'src/tab_sidebar.c',
+  'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
   'src/split_view.c',

@@ -76,6 +76,36 @@ static void test_split(Browser *browser) {
     g_assert_cmpstr(webkit_web_view_get_title(second->view), ==, "Local fixture");
 }
 
+static void test_tab_actions(Browser *browser) {
+    BrowserTab *tab = current_tab(browser);
+    BrowserTab *first = tab_at(browser, 0);
+    g_assert_true(tab->state->pinned);
+    g_assert_true(drop_tab(tab->page, first->page));
+    g_assert_true(tab_at(browser, 0) == tab);
+    tab_command(tab->page, TAB_MUTE);
+    g_assert_true(webkit_web_view_get_is_muted(tab->view));
+    tab_command(tab->page, TAB_MUTE);
+    g_assert_false(webkit_web_view_get_is_muted(tab->view));
+    BrowserTab *other = tab_at(browser, 2);
+    g_assert_true(drop_tab(other->page, NULL));
+    g_assert_cmpuint(browser->split.count, ==, 2);
+    split_toggle(NULL, browser);
+    tab_command(other->page, TAB_DUPLICATE);
+    g_assert_cmpint(gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs)), ==, 4);
+    add_tab_full(browser, "about:blank", TRUE);
+    BrowserTab *private_tab = current_tab(browser);
+    g_assert_false(drop_tab(other->page, NULL));
+    tab_command(other->page, TAB_CLOSE_BELOW);
+    g_assert_cmpint(gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs)), ==, 4);
+    g_assert_true(tab_at(browser, 3) == private_tab);
+    tab_command(tab->page, TAB_CLOSE_OTHERS);
+    g_assert_cmpint(gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs)), ==, 3);
+    g_assert_true(tab_at(browser, 1) == first);
+    g_assert_true(tab_at(browser, 2) == private_tab);
+    close_tab(NULL, private_tab->page);
+    g_assert_true(current_tab(browser) == tab);
+}
+
 static void browser_session(void) {
     Browser browser = {0};
     browser.profile_name = g_strdup("test");
@@ -113,6 +143,7 @@ static void browser_session(void) {
 
     test_tab_switcher(&browser);
     test_split(&browser);
+    test_tab_actions(&browser);
     new_private_tab(NULL, &browser);
     gtk_editable_set_text(GTK_EDITABLE(browser.omnibox.entry), "record");
     g_assert_cmpuint(browser.omnibox.matches->items->len, ==, 0);

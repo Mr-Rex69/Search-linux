@@ -6,10 +6,11 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Tabs and navigation
 
-Tabs open on the left by default. Select **Browser menu → Show tabs across the top** for horizontal, draggable tabs. Select **Show tabs on the left** to switch back. Each profile remembers its layout. To reorder tabs, use the top layout.
+Tabs open on the left by default. Select **Browser menu → Show tabs across the top** for horizontal, draggable tabs. Select **Show tabs on the left** to switch back. Each profile remembers its layout. Drag tabs to reorder them. Drop a sidebar tab on a pin to pin it, on a regular row to unpin it or on the page to join a split.
 
 - **Ctrl+T** and **New tab** focus the address field and respect the new-tab homepage setting. A fresh profile starts with a blank tab.
-- **Browser menu → Pin or unpin tab** moves the current tab into or out of the grid above the list. Pins show the first letter of the tab label. Hover to see the full label. **Ctrl+W** closes the active tab, including a pin.
+- **Browser menu → Pin or unpin tab** moves the current tab into or out of the grid above the list. Pins show the site icon or the first letter of the tab label. Hover to see the full label. **Ctrl+W** closes the active tab, including a pin.
+- Right-click a tab to pin, reload, duplicate, copy its address, mute, split or close it. Middle-click closes a tab. Bulk close leaves pins alone and stays within regular or private tabs.
 - **Ctrl+D** duplicates the active tab. **Ctrl+Shift+T** reopens the most recently closed regular tab. Up to 25 are kept in memory until exit. Closing a blank or private tab does not add it to this list.
 - Restored tabs keep their titles, groups and pin positions. Only the selected page creates a WebKit view at launch. Selecting a restored page loads it on demand.
 - **Ctrl+Shift+N** opens a private tab. Private tabs are marked in the tab list and address field and are excluded from session restore. Each private tab has an ephemeral network session. Private download records stay in memory, while files you download remain on disk.

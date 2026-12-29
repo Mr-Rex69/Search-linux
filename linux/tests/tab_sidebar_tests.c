@@ -46,11 +46,15 @@ static void sidebar_interactions(void) {
     tab_sidebar_refresh(&sidebar);
     GtkWidget *pin = gtk_grid_get_child_at(GTK_GRID(sidebar.pins), 0, 0);
     g_assert_true(pin == sidebar.selected);
-    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(pin)), ==, "S");
+    g_assert_cmpstr(gtk_label_get_text(g_object_get_data(G_OBJECT(pin), "letter")), ==, "S");
     gtk_label_set_text(g_object_get_data(G_OBJECT(second), "tab-title"), "éclair");
-    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(pin)), ==, "É");
+    g_assert_cmpstr(gtk_label_get_text(g_object_get_data(G_OBJECT(pin), "letter")), ==, "É");
     g_assert_cmpstr(gtk_widget_get_tooltip_text(pin), ==, "éclair");
 
+    tab_sidebar_update_icon(second, NULL, TRUE, FALSE);
+    g_assert_true(gtk_widget_get_visible(g_object_get_data(G_OBJECT(pin), "image")));
+    tab_sidebar_update_icon(second, NULL, FALSE, FALSE);
+    g_assert_true(gtk_widget_get_visible(g_object_get_data(G_OBJECT(pin), "letter")));
     gtk_notebook_set_show_tabs(tabs, TRUE);
     gtk_notebook_set_current_page(tabs, 0);
     gtk_notebook_set_show_tabs(tabs, FALSE);

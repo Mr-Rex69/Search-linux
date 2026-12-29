@@ -108,11 +108,14 @@ typedef struct {
     GtkWidget *page;
     GtkWidget *title;
     GtkWidget *pin;
+    GtkWidget *icon;
+    gboolean muted;
     WebKitWebView *view;
     int id;
     guint64 last_used;
 } BrowserTab;
 
+static const TabActions tab_actions;
 static BrowserTab *tab_for_page(GtkWidget *page) {
     return page ? g_object_get_data(G_OBJECT(page), "browser-tab") : NULL;
 }
@@ -3792,6 +3795,22 @@ static void apply_browser_extensions(Browser *browser,
     g_dir_close(directory);
 }
 
+static void update_tab_icon(WebKitWebView *view, GParamSpec *pspec, Browser *browser) {
+    (void)pspec;
+    BrowserTab *tab = tab_for_view(view);
+    if (!tab || browser->closing) return;
+    GdkPaintable *icon = GDK_PAINTABLE(webkit_web_view_get_favicon(view));
+    gboolean playing = webkit_web_view_is_playing_audio(view);
+    tab->muted = webkit_web_view_get_is_muted(view);
+    tab_sidebar_update_icon(tab->page, icon, playing, tab->muted);
+    if (tab->muted || playing)
+        gtk_image_set_from_icon_name(GTK_IMAGE(tab->icon), tab->muted
+            ? "audio-volume-muted-symbolic" : "audio-volume-high-symbolic");
+    else
+        gtk_image_set_from_paintable(GTK_IMAGE(tab->icon), icon);
+    gtk_widget_set_visible(tab->icon, icon || playing || tab->muted);
+}
+
 static void pane_focused(GtkEventControllerFocus *focus, Browser *browser) {
     if (browser->split.changing || browser->closing) return;
     GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(focus));
@@ -3832,6 +3851,10 @@ static void ensure_view(BrowserTab *tab) {
     g_signal_connect(focus, "enter", G_CALLBACK(pane_focused), browser);
     gtk_widget_add_controller(GTK_WIDGET(view), focus);
     gtk_stack_add_child(browser->split.stack, GTK_WIDGET(view));
+    g_signal_connect(view, "notify::favicon", G_CALLBACK(update_tab_icon), browser);
+    g_signal_connect(view, "notify::is-playing-audio", G_CALLBACK(update_tab_icon), browser);
+    g_signal_connect(view, "notify::is-muted", G_CALLBACK(update_tab_icon), browser);
+    if (tab->muted) webkit_web_view_set_is_muted(view, TRUE);
     g_signal_connect(view, "notify::uri", G_CALLBACK(update_address), browser);
     g_signal_connect(view, "notify::title", G_CALLBACK(update_title), browser);
     g_signal_connect(view, "load-changed", G_CALLBACK(page_load_changed), browser);
@@ -3861,10 +3884,16 @@ static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean 
     gtk_widget_add_css_class(close, "flat");
     gtk_widget_set_focusable(close, FALSE);
     gtk_widget_set_tooltip_text(close, "Close tab");
+    tab->icon = gtk_image_new();
+    gtk_image_set_pixel_size(GTK_IMAGE(tab->icon), 16);
+    gtk_widget_set_visible(tab->icon, FALSE);
+    gtk_box_append(GTK_BOX(tab_box), tab->icon);
     gtk_box_append(GTK_BOX(tab_box), tab->title);
     gtk_box_append(GTK_BOX(tab_box), tab->pin);
     gtk_box_append(GTK_BOX(tab_box), close);
     g_object_set_data(G_OBJECT(tab->page), "tab-title", tab->title);
+    g_object_set_data(G_OBJECT(tab->page), "private-tab", GINT_TO_POINTER(state->private_tab));
+    tab_actions_attach(tab_box, tab->page, &tab_actions, FALSE);
     g_signal_connect_object(close, "clicked", G_CALLBACK(close_tab), tab->page, 0);
     g_signal_connect_object(tab->pin, "clicked", G_CALLBACK(toggle_pin_tab), tab->page, 0);
     refresh_tab_label(tab);
@@ -4230,6 +4259,71 @@ static void split_toggle(GtkButton *button, Browser *browser) {
     split_view_present(&browser->split, view);
     gtk_widget_grab_focus(view);
 }
+
+static void tab_command(GtkWidget *page, TabAction action) {
+    BrowserTab *tab = tab_for_page(page);
+    if (!tab || tab_position(tab) < 0) return;
+    Browser *browser = tab->browser;
+    switch (action) {
+    case TAB_PIN: set_tab_pinned(tab, !tab->state->pinned); break;
+    case TAB_RELOAD:
+        if (tab->view) webkit_web_view_reload(tab->view);
+        else ensure_view(tab);
+        break;
+    case TAB_DUPLICATE: {
+        g_autoptr(SessionTab) state = session_tab_copy(tab->state);
+        state->pinned = FALSE;
+        open_tab(browser, state, TRUE);
+        break;
+    }
+    case TAB_COPY_ADDRESS:
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(browser->window), tab->state->uri);
+        break;
+    case TAB_MUTE:
+        tab->muted = !tab->muted;
+        if (tab->view) webkit_web_view_set_is_muted(tab->view, tab->muted);
+        else tab_sidebar_update_icon(page, NULL, FALSE, tab->muted);
+        break;
+    case TAB_SPLIT:
+        if (tab == current_tab(browser)) split_toggle(NULL, browser);
+        else if (!join_split(current_tab(browser), tab))
+            gtk_label_set_text(GTK_LABEL(browser->status), "Select a different tab of the same privacy type. A split holds four pages.");
+        break;
+    case TAB_CLOSE:
+        close_tab(NULL, page);
+        break;
+    case TAB_CLOSE_BELOW: case TAB_CLOSE_OTHERS: {
+        int start = action == TAB_CLOSE_BELOW ? tab_position(tab) + 1 : 0;
+        int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+        /* Never remove pinned tabs or cross the private browsing boundary. */
+        select_tab(tab);
+        for (int i = count - 1; i >= start; i--) {
+            BrowserTab *other = tab_at(browser, i);
+            if (other != tab && !other->state->pinned &&
+                other->state->private_tab == tab->state->private_tab)
+                close_tab(NULL, other->page);
+        }
+        break;
+    }
+    }
+}
+
+static gboolean drop_tab(GtkWidget *page, GtkWidget *destination) {
+    BrowserTab *tab = tab_for_page(page);
+    if (!tab || tab_position(tab) < 0) return FALSE;
+    Browser *browser = tab->browser;
+    if (!destination) return join_split(current_tab(browser), tab);
+    BrowserTab *target = tab_for_page(destination);
+    if (!target || tab == target || target->browser != browser || tab_position(target) < 0)
+        return FALSE;
+    gboolean pinned = target->state->pinned;
+    int index = tab_position(target);
+    if (pinned != tab->state->pinned) set_tab_pinned(tab, pinned);
+    gtk_notebook_reorder_child(GTK_NOTEBOOK(browser->tabs), page, index);
+    return TRUE;
+}
+
+static const TabActions tab_actions = {tab_command, drop_tab};
 
 static void pip_finished(GObject *object, GAsyncResult *result, gpointer user_data) {
     Browser *browser = user_data;
@@ -5810,6 +5904,7 @@ static void build_controls(Browser *browser) {
     gtk_box_append(GTK_BOX(controls), browser->top_add);
     GtkWidget *add = action_button(browser, NULL, "＋  New tab", G_CALLBACK(new_tab));
     gtk_widget_add_css_class(add, "dim-label");
+    browser->sidebar.actions = &tab_actions;
     tab_sidebar_init(&browser->sidebar, GTK_NOTEBOOK(browser->tabs), add, G_CALLBACK(close_tab));
     gtk_box_append(GTK_BOX(controls), browser->sidebar.scroll);
     set_layout(browser, top);
@@ -5881,6 +5976,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     gtk_widget_set_hexpand(stack, TRUE);
     gtk_box_append(GTK_BOX(pages), stack);
     split_view_init(&browser->split, GTK_STACK(stack));
+    tab_actions_drop_zone(stack, &tab_actions);
 
     browser->status = gtk_label_new("");
     gtk_widget_set_visible(browser->status, FALSE);
@@ -6029,6 +6125,8 @@ static void startup(GtkApplication *app, Browser *browser) {
         browser->shortcuts[i] = g_key_file_get_string(browser->state, "shortcuts",
                                                        shortcut_keys[i], NULL);
 
+    webkit_website_data_manager_set_favicons_enabled(
+        webkit_network_session_get_website_data_manager(browser->network_session), TRUE);
     /* Configure extensions before the first WebKit web process is created. */
     WebKitWebContext *web_context = webkit_web_context_get_default();
     g_signal_connect(web_context, "initialize-web-process-extensions",

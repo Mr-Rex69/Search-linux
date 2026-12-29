@@ -13,10 +13,10 @@ The native GTK 4 and WebKitGTK 6 implementation lives in `linux/`. Work continue
 
 | Upstream area | Linux implementation | Remaining work |
 | --- | --- | --- |
-| Side, TabBar, Pins | Left and top layouts, folding, letter pins, persisted layout and real tab groups | Dragging in the sidebar, icons, context actions and fine layout details |
+| Side, TabBar, Pins | Left and top layouts, folding, favicons, letter pins, tab menus, audio indicators, dragging, saved layout and named groups | Finer layout and hover behavior, multi-select, more pin controls |
 | Session, Tab, TabSwitcher | On-demand views, cached titles, pin and group restoration, in-memory reopen, duplicate, local tab search and recent order | Background sleep policy, keep-awake controls, thumbnails and session crash recovery |
 | Address, Omnibox, History | Local completion by title or URL, empty and local-file inputs, LAN, IPv6, international names, multiple search providers | Engine suggestions with explicit opt-in, site card and configurable search shortcuts |
-| Split, Spaces, Little, Peek | Two to four resizable panes backed by real tabs, focus tracking, separate without reload, named tab groups | Drag into split, persistent splits, multiple spaces, small windows, link previews |
+| Split, Spaces, Little, Peek | Two to four resizable panes backed by real tabs, focus tracking, separate without reload, named tab groups | Persistent splits, multiple spaces, small windows, link previews |
 | Design, HomeTheme, HomeTiles | Native GTK styling, configurable blank page or homepage | Theme selection, backgrounds and editable tiles |
 | Shield, Curtain, Reading | Basic tracker lists, limited ABP, manual CSS hider and reader window | Persistent site-specific rules, element picker, exceptions and reading controls |
 | Downloads, Bookmarks | Stored download records, bookmark folders and HTML import/export | Download search, management, queues, history export and browser-to-browser migration |

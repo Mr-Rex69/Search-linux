@@ -20,6 +20,32 @@ static gboolean initial(GBinding *binding, const GValue *from, GValue *to,
     return TRUE;
 }
 
+static void render_icon(GtkWidget *page) {
+    GtkWidget *button = g_object_get_data(G_OBJECT(page), "sidebar-button");
+    if (!button) return;
+    GtkWidget *image = g_object_get_data(G_OBJECT(button), "image");
+    GtkWidget *letter = g_object_get_data(G_OBJECT(button), "letter");
+    GdkPaintable *icon = g_object_get_data(G_OBJECT(page), "tab-icon");
+    gboolean playing = g_object_get_data(G_OBJECT(page), "playing") != NULL;
+    gboolean muted = g_object_get_data(G_OBJECT(page), "muted") != NULL;
+    gboolean private_tab = g_object_get_data(G_OBJECT(page), "private-tab") != NULL;
+    if (muted || playing)
+        gtk_image_set_from_icon_name(GTK_IMAGE(image),
+            muted ? "audio-volume-muted-symbolic" : "audio-volume-high-symbolic");
+    else if (private_tab) gtk_image_set_from_icon_name(GTK_IMAGE(image), "view-conceal-symbolic");
+    else gtk_image_set_from_paintable(GTK_IMAGE(image), icon);
+    gboolean show_image = icon || playing || muted || private_tab;
+    gtk_widget_set_visible(image, show_image);
+    gtk_widget_set_visible(letter, !show_image);
+}
+
+void tab_sidebar_update_icon(GtkWidget *page, GdkPaintable *icon, gboolean playing, gboolean muted) {
+    g_object_set_data_full(G_OBJECT(page), "tab-icon", icon ? g_object_ref(icon) : NULL, g_object_unref);
+    g_object_set_data(G_OBJECT(page), "playing", GINT_TO_POINTER(playing));
+    g_object_set_data(G_OBJECT(page), "muted", GINT_TO_POINTER(muted));
+    render_icon(page);
+}
+
 static void append_page(TabSidebar *sidebar, GtkWidget *page, guint pin_index) {
     GtkWidget *title = g_object_get_data(G_OBJECT(page), "tab-title");
     gboolean pinned = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned"));
@@ -29,11 +55,24 @@ static void append_page(TabSidebar *sidebar, GtkWidget *page, guint pin_index) {
     g_signal_connect_object(button, "clicked", G_CALLBACK(select_page), page, 0);
     g_object_bind_property(title, "label", button, "tooltip-text", G_BINDING_SYNC_CREATE);
 
+    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *image = gtk_image_new();
+    GtkWidget *letter = gtk_label_new(NULL);
+    gtk_widget_add_css_class(letter, "tab-letter");
+    gtk_widget_set_size_request(letter, 16, 16);
+    gtk_image_set_pixel_size(GTK_IMAGE(image), 16);
+    g_object_bind_property_full(title, "label", letter, "label",
+        G_BINDING_SYNC_CREATE, initial, NULL, NULL, NULL);
+    gtk_box_append(GTK_BOX(body), image);
+    gtk_box_append(GTK_BOX(body), letter);
+    gtk_button_set_child(GTK_BUTTON(button), body);
+    g_object_set_data(G_OBJECT(button), "image", image);
+    g_object_set_data(G_OBJECT(button), "letter", letter);
+    if (sidebar->actions) tab_actions_attach(button, page, sidebar->actions, TRUE);
     if (pinned) {
+        gtk_widget_set_halign(body, GTK_ALIGN_CENTER);
         gtk_widget_add_css_class(button, "search-pin");
         gtk_widget_set_size_request(button, 36, 34);
-        g_object_bind_property_full(title, "label", button, "label",
-            G_BINDING_SYNC_CREATE, initial, NULL, NULL, NULL);
         gtk_grid_attach(GTK_GRID(sidebar->pins), button,
                         pin_index % 5, pin_index / 5, 1, 1);
     } else {
@@ -42,10 +81,13 @@ static void append_page(TabSidebar *sidebar, GtkWidget *page, guint pin_index) {
         gtk_label_set_xalign(GTK_LABEL(label), 0);
         gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
         gtk_widget_set_hexpand(button, TRUE);
-        gtk_button_set_child(GTK_BUTTON(button), label);
+        gtk_widget_add_css_class(row, "tab-row");
+        gtk_widget_set_hexpand(label, TRUE);
+        gtk_box_append(GTK_BOX(body), label);
         g_object_bind_property(title, "label", label, "label", G_BINDING_SYNC_CREATE);
         GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic");
         gtk_widget_add_css_class(close, "flat");
+        gtk_widget_add_css_class(close, "tab-close");
         gtk_widget_set_tooltip_text(close, "Close tab");
         g_signal_connect_object(close, "clicked", sidebar->close_tab, page, 0);
         gtk_box_append(GTK_BOX(row), button);
@@ -53,6 +95,7 @@ static void append_page(TabSidebar *sidebar, GtkWidget *page, guint pin_index) {
         gtk_box_append(GTK_BOX(sidebar->rows), row);
     }
     g_object_set_data(G_OBJECT(page), "sidebar-button", button);
+    render_icon(page);
 }
 
 static gboolean reveal_selected(GtkWidget *scroll, GdkFrameClock *clock, gpointer data) {
@@ -133,6 +176,9 @@ void tab_sidebar_init(TabSidebar *sidebar, GtkNotebook *tabs,
 
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
+        ".search-tabs .tab-row:not(:hover):not(:focus-within) .tab-close { opacity: 0; }"
+        ".search-tabs .tab-row .tab-letter { border-radius: 4px; background-color: alpha(currentColor, 0.07);"
+        " font-size: 0.8em; font-weight: bold; }"
         ".search-tabs button { padding: 4px 8px; border-radius: 8px; }"
         ".search-tabs button.search-pin { padding: 4px; font-weight: bold;"
         " background-color: alpha(currentColor, 0.055); }"
