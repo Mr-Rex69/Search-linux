@@ -28,6 +28,7 @@
 
 #include "preferences.h"
 #include "downloads.h"
+#include "links.h"
 #include "shortcuts.h"
 
 typedef struct {
@@ -206,6 +207,8 @@ static void navigate(Browser *browser, const char *text);
 static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab);
 static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean active);
 static void ensure_view(BrowserTab *tab);
+static void create_view(BrowserTab *tab, WebKitWebView *related);
+static gboolean join_split(BrowserTab *active, BrowserTab *next);
 static gboolean view_is_private(WebKitWebView *view);
 static void set_tab_pinned(BrowserTab *tab, gboolean pinned);
 static void apply_custom_filters(Browser *browser, WebKitUserContentManager *manager);
@@ -2647,8 +2650,24 @@ static gboolean permission_request(WebKitWebView *view,
     return TRUE;
 }
 
+static void update_view_preferences(Browser *browser, WebKitWebView *view) {
+    WebKitSettings *settings = webkit_web_view_get_settings(view);
+    webkit_settings_set_enable_back_forward_navigation_gestures(settings,
+        !g_key_file_get_boolean(browser->state, "settings", "disable-gestures", NULL));
+    webkit_settings_set_javascript_can_open_windows_automatically(settings, browser->allow_popups);
+}
+
+static void refresh_view_preferences(Browser *browser) {
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        WebKitWebView *view = tab_at(browser, i)->view;
+        if (view) update_view_preferences(browser, view);
+    }
+}
+
 static void popup_setting_toggled(GtkCheckButton *button, Browser *browser) {
     browser->allow_popups = gtk_check_button_get_active(button);
+    refresh_view_preferences(browser);
     g_key_file_set_boolean(browser->state, "settings", "allow-popups",
                            browser->allow_popups);
     save_session(browser);
@@ -2707,7 +2726,7 @@ static void show_site_permissions(GtkButton *button, Browser *browser) {
     gtk_window_set_child(GTK_WINDOW(window), root);
 
     GtkWidget *popups = gtk_check_button_new_with_label(
-        "Allow websites to open pop-ups in new tabs");
+        "Allow pop-ups without a click");
     gtk_check_button_set_active(GTK_CHECK_BUTTON(popups), browser->allow_popups);
     g_signal_connect(popups, "toggled", G_CALLBACK(popup_setting_toggled), browser);
     gtk_box_append(GTK_BOX(root), popups);
@@ -2774,16 +2793,64 @@ static void show_site_permissions(GtkButton *button, Browser *browser) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
+static gboolean open_link(WebKitWebView *view, const char *uri, LinkTarget target) {
+    BrowserTab *from = tab_for_view(view);
+    if (!tab_in_space(from) || from->browser->closing || !address_is_web(uri)) return FALSE;
+    Browser *browser = from->browser;
+    g_autofree char *url = address_web_only(uri);
+    if (!url) return FALSE;
+    if (target == LINK_SPLIT && split_view_contains(&browser->split, GTK_WIDGET(view)) &&
+        browser->split.count == SPLIT_MAX_PAGES) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Split view holds up to four pages");
+        return TRUE;
+    }
+    gboolean private_tab = from->state->private_tab || target == LINK_PRIVATE;
+    g_autoptr(SessionTab) state = session_tab_new(url, private_tab);
+    BrowserTab *next = open_tab(browser, state, FALSE);
+    if (target == LINK_SPLIT && join_split(from, next)) return TRUE;
+    if (target == LINK_BACKGROUND) ensure_view(next);
+    else select_tab(next);
+    return TRUE;
+}
+
+static void popup_ready(WebKitWebView *view, Browser *browser) {
+    BrowserTab *tab = tab_for_view(view);
+    if (!tab || browser->closing) return;
+    gtk_widget_set_visible(GTK_WIDGET(view), TRUE);
+    int opener = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "popup-opener"));
+    BrowserTab *current = current_tab(browser);
+    if (current && current->id == opener &&
+        !g_object_get_data(G_OBJECT(view), "popup-behind")) select_tab(tab);
+}
+
+static void popup_closed(WebKitWebView *view, Browser *browser) {
+    BrowserTab *tab = tab_for_view(view);
+    if (!tab || browser->closing) return;
+    int opener = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "popup-opener"));
+    if (tab == current_tab(browser)) select_tab(tab_by_id(browser, opener));
+    close_tab(NULL, tab->page);
+}
+
 static WebKitWebView *create_popup(WebKitWebView *parent, WebKitNavigationAction *action,
                                    Browser *browser) {
-    (void)action;
-    if (!browser->allow_popups || !tab_in_space(tab_for_view(parent))) {
-        gtk_label_set_text(GTK_LABEL(browser->status), "Pop-up blocked");
+    BrowserTab *opener = tab_for_view(parent);
+    if (browser->closing || !tab_in_space(opener)) return NULL;
+    if (!browser->allow_popups && !webkit_navigation_action_is_user_gesture(action)) {
+        if (opener == current_tab(browser))
+            gtk_label_set_text(GTK_LABEL(browser->status), "Pop-up blocked");
         return NULL;
     }
-    gboolean private_tab = view_is_private(parent);
-    add_tab_full(browser, "about:blank", private_tab);
-    return current_view(browser);
+    /* WebKit loads the request, including POST bodies, into the related view.
+     * A competing about:blank load would break the opener relationship. */
+    g_autoptr(SessionTab) state = session_tab_new("about:blank", opener->state->private_tab);
+    BrowserTab *tab = open_tab(browser, state, FALSE);
+    create_view(tab, parent);
+    WebKitWebView *view = tab->view;
+    g_object_set_data(G_OBJECT(view), "popup-opener", GINT_TO_POINTER(opener->id));
+    g_object_set_data(G_OBJECT(view), "popup-behind", GINT_TO_POINTER(link_behind(action)));
+    g_signal_connect(view, "ready-to-show", G_CALLBACK(popup_ready), browser);
+    g_signal_connect(view, "close", G_CALLBACK(popup_closed), browser);
+    return g_object_ref(view);
 }
 
 static gboolean handle_pdf_response(WebKitWebView *view,
@@ -3688,17 +3755,29 @@ static WebKitNetworkSession *network_for_space(Browser *browser, const Space *sp
 }
 
 static void ensure_view(BrowserTab *tab) {
-    if (!tab || tab->view) return;
+    if (tab && !tab->view) create_view(tab, NULL);
+}
+
+static void create_view(BrowserTab *tab, WebKitWebView *related) {
     Browser *browser = tab->browser;
     gboolean private_tab = tab->state->private_tab;
     g_autoptr(WebKitNetworkSession) ephemeral = NULL;
-    if (private_tab) {
-        ephemeral = webkit_network_session_new_ephemeral();
-        g_signal_connect(ephemeral, "download-started", G_CALLBACK(download_started), browser);
+    WebKitWebView *view;
+    if (related) {
+        g_autoptr(WebKitUserContentManager) scripts = webkit_user_content_manager_new();
+        g_autoptr(WebKitSettings) settings = webkit_settings_new();
+        view = g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                            "user-content-manager", scripts, "settings", settings, NULL);
+        gtk_widget_set_visible(GTK_WIDGET(view), FALSE);
+    } else {
+        if (private_tab) {
+            ephemeral = webkit_network_session_new_ephemeral();
+            g_signal_connect(ephemeral, "download-started", G_CALLBACK(download_started), browser);
+        }
+        view = g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
+            private_tab ? ephemeral : network_for_space(browser,
+                spaces_find(browser->spaces, tab->state->space_id)), NULL);
     }
-    WebKitWebView *view = g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
-        private_tab ? ephemeral : network_for_space(browser,
-            spaces_find(browser->spaces, tab->state->space_id)), NULL);
     tab->view = view;
     g_object_add_weak_pointer(G_OBJECT(view), (gpointer *)&tab->view);
     tab->sleep.last_active = g_get_monotonic_time();
@@ -3712,8 +3791,8 @@ static void ensure_view(BrowserTab *tab) {
     g_object_set_data(G_OBJECT(manager), "browser-view", view);
     g_object_set_data(G_OBJECT(tab->page), "content-manager", manager);
     apply_site_options(tab, TRUE);
-    webkit_settings_set_enable_back_forward_navigation_gestures(webkit_web_view_get_settings(view),
-        !g_key_file_get_boolean(browser->state, "settings", "disable-gestures", NULL));
+    update_view_preferences(browser, view);
+    links_attach(view, open_link);
     apply_user_scripts(browser, manager, private_tab);
     apply_browser_extensions(browser, manager, private_tab);
     gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
@@ -3732,6 +3811,7 @@ static void ensure_view(BrowserTab *tab) {
     g_signal_connect(view, "decide-policy", G_CALLBACK(handle_pdf_response), browser);
     g_signal_connect(view, "permission-request", G_CALLBACK(permission_request), browser);
     g_signal_connect(view, "create", G_CALLBACK(create_popup), browser);
+    if (related) return;
     tab->waiting_for_filter = !browser->filters_prepared && address_is_web(tab->state->uri)
         && !tab->filters_off;
     if (!tab->waiting_for_filter && !tab_sleep_restore(view, &tab->sleep))
@@ -5375,13 +5455,7 @@ static void read_preferences(Browser *browser) {
 static void preferences_applied(gpointer data) {
     Browser *browser = data;
     read_preferences(browser);
-    gboolean gestures = !g_key_file_get_boolean(browser->state, "settings", "disable-gestures", NULL);
-    int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
-    for (int i = 0; i < pages; i++) {
-        WebKitWebView *view = tab_at(browser, i)->view;
-        if (view) webkit_settings_set_enable_back_forward_navigation_gestures(
-            webkit_web_view_get_settings(view), gestures);
-    }
+    refresh_view_preferences(browser);
     for (guint i = 0; i < G_N_ELEMENTS(browser->layout_items); i++) {
         GtkWidget *item = browser->layout_items[i];
         const char *key = g_object_get_data(G_OBJECT(item), "flag");

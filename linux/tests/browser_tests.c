@@ -4,6 +4,7 @@
 #include "../src/main.c"
 #undef main
 #include "../src/home_tiles.h"
+#include "x11_input.h"
 
 static void wait_for_title(Browser *browser, const char *title) {
     gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
@@ -208,6 +209,14 @@ static void local_page(SoupServer *server, SoupServerMessage *message, const cha
     const char *html;
     if (g_str_equal(path, "/first")) html = "<!DOCTYPE html><title>Sleep back</title><p>Back</p>"
         "<aside id='promo'>Announcement</aside><div class='adsbygoogle' id='ad'>Ad</div>";
+    else if (g_str_equal(path, "/links"))
+        html = "<!DOCTYPE html><title>Links</title><style>body{margin:0}"
+            "a,button{display:block;width:100%;height:120px}</style>"
+            "<a href='/first'>Open in the background</a>"
+            "<a href='/second' target='_blank'>Open another page</a>"
+            "<button onclick=\"window.open('/first')\">Open with JavaScript</button>"
+            "<script>window.addEventListener('load',()=>{"
+            "window.denied=window.open('/should-be-blocked')===null})</script>";
     else if (g_str_equal(path, "/second"))
         html = "<title>Sleep front</title><input><div style='height:4000px'>Page</div>";
     else {
@@ -452,6 +461,99 @@ static void test_download_context(Browser *browser, const char *base) {
     downloads_close(downloads);
 }
 
+#ifdef SEARCH_X11_INPUT
+static void settle(guint milliseconds) {
+    gint64 end = g_get_monotonic_time() + milliseconds * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < end) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+}
+
+static BrowserTab *click_link(Browser *browser, BrowserTab *from, int y, guint button,
+                              GdkModifierType mods, const char *title, gboolean behind) {
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    settle(200);
+    fixture_click(GTK_WIDGET(from->view), 120, y, button, mods);
+    gint64 end = g_get_monotonic_time() + 7 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < end && gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs)) == count)
+        settle(10);
+    g_assert_cmpint(gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs)), ==, count + 1);
+    BrowserTab *next = tab_at(browser, count);
+    g_assert_nonnull(next->view);
+    wait_for_load(next->view, title);
+    g_assert_true(current_tab(browser) == (behind ? from : next));
+    g_assert_cmpint(next->state->private_tab, ==, from->state->private_tab);
+    g_assert_cmpstr(next->state->space_id, ==, from->state->space_id);
+    g_assert_true(webkit_web_view_get_user_content_manager(next->view) !=
+                  webkit_web_view_get_user_content_manager(from->view));
+    return next;
+}
+
+static void test_link_input(Browser *browser, const char *base) {
+    BrowserTab *tab = current_tab(browser);
+    g_autofree char *uri = g_strconcat(base, "links", NULL);
+    webkit_web_view_load_uri(tab->view, uri);
+    wait_for_load(tab->view, "Links");
+    g_autoptr(JSCValue) blocked = run_script(tab->view, "window.denied");
+    g_assert_true(jsc_value_to_boolean(blocked));
+    g_test_message("Ctrl-click a link");
+    BrowserTab *child = click_link(browser, tab, 50, 1, GDK_CONTROL_MASK, "Sleep back", TRUE);
+    g_assert_true(webkit_web_view_get_network_session(child->view) ==
+                  webkit_web_view_get_network_session(tab->view));
+    close_tab(NULL, child->page);
+    g_test_message("Middle-click a link");
+    child = click_link(browser, tab, 50, 2, 0, "Sleep back", TRUE);
+    close_tab(NULL, child->page);
+    g_test_message("Ctrl-Shift-click a link");
+    child = click_link(browser, tab, 50, 1, GDK_CONTROL_MASK | GDK_SHIFT_MASK, "Sleep back", FALSE);
+    close_tab(NULL, child->page);
+    g_test_message("Open a target=_blank link");
+    child = click_link(browser, tab, 165, 1, 0, "Sleep front", FALSE);
+    close_tab(NULL, child->page);
+    g_test_message("Open a script-created page and let it close itself");
+    child = click_link(browser, tab, 285, 1, 0, "Sleep back", FALSE);
+    int child_id = child->id;
+    g_autoptr(JSCValue) has_opener = run_script(child->view,
+        "setTimeout(()=>window.close(),50);window.opener!==null");
+    g_assert_true(jsc_value_to_boolean(has_opener));
+    gint64 end = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (tab_by_id(browser, child_id) && g_get_monotonic_time() < end) settle(10);
+    g_assert_null(tab_by_id(browser, child_id));
+    g_assert_true(current_tab(browser) == tab);
+    g_test_message("Keep a private popup in the opener's ephemeral session");
+    add_tab_full(browser, uri, TRUE);
+    BrowserTab *secret = current_tab(browser);
+    wait_for_load(secret->view, "Links");
+    child = click_link(browser, secret, 285, 1, 0, "Sleep back", FALSE);
+    WebKitNetworkSession *network = webkit_web_view_get_network_session(child->view);
+    g_assert_true(webkit_network_session_is_ephemeral(network));
+    g_assert_true(network == webkit_web_view_get_network_session(secret->view));
+    close_tab(NULL, child->page);
+    close_tab(NULL, secret->page);
+    g_assert_true(current_tab(browser) == tab);
+}
+#endif
+
+static void test_links(Browser *browser, const char *base) {
+    BrowserTab *tab = current_tab(browser);
+    g_autofree char *uri = g_strconcat(base, "first", NULL);
+    g_assert_false(open_link(tab->view, "javascript:alert(1)", LINK_BACKGROUND));
+    g_assert_true(open_link(tab->view, uri, LINK_SPLIT));
+    BrowserTab *other = current_tab(browser);
+    g_assert_true(other != tab);
+    g_assert_true(split_view_contains(&browser->split, GTK_WIDGET(other->view)));
+    wait_for_load(other->view, "Sleep back");
+    close_tab(NULL, other->page);
+    g_assert_true(current_tab(browser) == tab);
+    if (g_strcmp0(g_getenv("SEARCH_TEST_X11_INPUT"), "1") != 0) return;
+#ifdef SEARCH_X11_INPUT
+    test_link_input(browser, base);
+#else
+    g_error("The Xvfb input tests require GTK X11, Xlib and Xtst development files");
+#endif
+}
+
 static void test_spaces(Browser *browser) {
     g_assert_false(gtk_widget_get_visible(browser->space_panel.button));
     BrowserTab *home = current_tab(browser);
@@ -477,6 +579,7 @@ static void test_spaces(Browser *browser) {
     g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
     g_autofree char *base = start_fixture_server(server);
     test_download_context(browser, base);
+    test_links(browser, base);
     test_sleep(browser, base);
     BrowserTab *second = current_tab(browser);
     g_assert_true(second != first);
@@ -699,6 +802,7 @@ static void browser_session(void) {
     test_spaces(&browser);
     test_home(&browser);
     test_preferences(&browser);
+    guint closed_before_private = g_queue_get_length(&browser.closed_tabs);
     g_key_file_set_boolean(browser.state, "settings", "suggest-online", TRUE);
     new_private_tab(NULL, &browser);
     gtk_editable_set_text(GTK_EDITABLE(browser.omnibox.entry), "record");
@@ -712,7 +816,7 @@ static void browser_session(void) {
     webkit_web_view_load_html(current_view(&browser), "<title>Private fixture</title>", NULL);
     wait_for_title(&browser, "Private fixture");
     close_tab(NULL, current_tab(&browser)->page);
-    g_assert_true(g_queue_is_empty(&browser.closed_tabs));
+    g_assert_cmpuint(g_queue_get_length(&browser.closed_tabs), ==, closed_before_private);
     gtk_window_close(GTK_WINDOW(browser.window));
     g_autofree char *saved = NULL;
     g_assert_true(g_file_get_contents(browser.state_path, &saved, NULL, NULL));

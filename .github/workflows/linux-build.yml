@@ -72,13 +72,14 @@ jobs:
       - name: Install WebKitGTK and test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsecret-1-dev libsoup-3.0-dev libjson-glib-dev libarchive-dev xvfb xauth dbus-x11 apparmor
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsecret-1-dev libsoup-3.0-dev libjson-glib-dev libarchive-dev libxtst-dev xvfb xauth dbus-x11 apparmor
       - name: Test the browser with local pages
         env:
           GDK_BACKEND: x11
           GTK_A11Y: none
           GSETTINGS_BACKEND: memory
           SEARCH_REQUIRE_TEST_DISPLAY: 1
+          SEARCH_TEST_X11_INPUT: 1
           SEARCH_TEST_SCREENSHOTS: ${{ github.workspace }}/build-linux/screenshots
           WEBKIT_DISABLE_DMABUF_RENDERER: 1
           GSK_RENDERER: cairo

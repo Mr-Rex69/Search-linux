@@ -54,6 +54,7 @@ browser_sources = files(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/links.c',
   'src/engine_suggest.c',
   'src/shortcuts.c',
   'src/preferences.c',
@@ -172,12 +173,25 @@ tab_sidebar_tests = executable(
 )
 test('Tab sidebar interactions', tab_sidebar_tests)
 
+# Pointer input is opt-in on a dedicated Xvfb server in CI. Keep X11
+# libraries out of the browser and optional for ordinary Wayland builds.
+input_deps = []
+input_args = []
+x11 = dependency('x11', required: false)
+xtst = dependency('xtst', required: false)
+gtk_x11 = dependency('gtk4-x11', required: false, include_type: 'system')
+if x11.found() and xtst.found() and gtk_x11.found()
+  input_deps = [x11, xtst, gtk_x11]
+  input_args = ['-DSEARCH_X11_INPUT']
+endif
+
 browser_tests = executable(
   'browser-tests',
   'tests/browser_tests.c',
   browser_sources,
   browser_resources,
-  dependencies: [gtk, webkit, secret, soup, json_glib, archive],
+  c_args: input_args,
+  dependencies: [gtk, webkit, secret, soup, json_glib, archive] + input_deps,
 )
 test('Browser window and session', browser_tests,
   suite: 'webkit',

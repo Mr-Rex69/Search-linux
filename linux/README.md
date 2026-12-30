@@ -11,9 +11,10 @@ Tabs open on the left by default. Drag the edge to resize the column. The browse
 - **Ctrl+T** and **New tab** focus the address field and respect the new-tab homepage setting. A fresh profile starts with a blank tab.
 - **Browser menu → Pin or unpin tab** moves the current tab into or out of the grid above the list. Pins show the site icon or the first letter of the tab label. Hover to see the full label. **Ctrl+W** closes the active tab, including a pin.
 - Right-click a tab to pin, reload, duplicate, copy its address, mute, split or close it. Middle-click closes a tab. Bulk close leaves pins alone and stays within regular or private tabs.
+- **Ctrl+click** or middle-click a web link for a background tab. **Ctrl+Shift+click** brings it forward. Right-click a link to open it in a private tab or split view. Clicked links and sign-in windows can open new tabs. Unsolicited pop-ups are blocked unless you allow them in Settings.
 - **Ctrl+D** duplicates the active tab. **Ctrl+Shift+T** reopens the most recently closed regular tab. Up to 25 are kept in memory until exit. Closing a blank or private tab does not add it to this list.
 - Restored tabs keep their titles, groups and pin positions. Only the selected page creates a WebKit view at launch. Selecting a restored page loads it on demand.
-- **Ctrl+Shift+N** opens a private tab. Private tabs are marked in the tab list and address field and are excluded from session restore. Each private tab has an ephemeral network session. Private download records stay in memory, while files you download remain on disk.
+- **Ctrl+Shift+N** opens a private tab. Private tabs are marked in the tab list and address field and are excluded from session restore. Each independently opened private tab has an ephemeral network session. A pop-up created by a private page shares its opener’s ephemeral session so sign-ins can work. Private download records stay in memory, while files you download remain on disk.
 - The browser menu also contains bookmarks, history, downloads, extensions, profiles, settings and page tools.
 
 ## Settings and search
