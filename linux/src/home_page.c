@@ -309,7 +309,7 @@ void home_page_init(HomePage *home, GtkWindow *parent, GKeyFile *state, const ch
 }
 
 void home_page_clear(HomePage *home) {
-    g_free(home->image_path);
+    g_clear_pointer(&home->image_path, g_free);
     g_clear_object(&home->icons);
     if (home->style && gdk_display_get_default())
         gtk_style_context_remove_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(home->style));

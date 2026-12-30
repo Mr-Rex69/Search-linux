@@ -254,6 +254,9 @@ void omnibox_init(Omnibox *box, GtkOverlay *parent, GKeyFile *state, OmniboxLook
     g_signal_connect(box->entry, "changed", G_CALLBACK(changed), box);
     g_signal_connect(box->entry, "activate", G_CALLBACK(submitted), box);
 
+    GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(parent));
+    if (g_object_get_data(G_OBJECT(display), "search-omnibox-style")) return;
+    g_object_set_data(G_OBJECT(display), "search-omnibox-style", GINT_TO_POINTER(1));
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
         "button.search-backdrop { background: rgba(0,0,0,0.12); border: none; box-shadow: none; border-radius: 0; }"
@@ -263,7 +266,7 @@ void omnibox_init(Omnibox *box, GtkOverlay *parent, GKeyFile *state, OmniboxLook
         ".search-omnibox list { background-color: transparent; }"
         ".search-omnibox row { padding: 8px 10px; border-radius: 8px; }"
         ".search-omnibox .caption { font-size: 0.9em; }");
-    gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(parent)),
+    gtk_style_context_add_provider_for_display(display,
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
 }

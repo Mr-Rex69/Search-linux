@@ -17,6 +17,12 @@ Tabs open on the left by default. Drag the edge to resize the column. The browse
 - **Ctrl+Shift+N** opens a private tab. Private tabs are marked in the tab list and address field and are excluded from session restore. Each independently opened private tab has an ephemeral network session. A pop-up created by a private page shares its opener’s ephemeral session so sign-ins can work. Private download records stay in memory, while files you download remain on disk.
 - The browser menu also contains bookmarks, history, downloads, extensions, profiles, settings and page tools.
 
+## Windows
+
+Press **Ctrl+N** to open a window in the current space. Each window has its own tabs, selected space and recently closed tabs. Windows share profile settings, history, bookmarks, downloads and sign-ins within the same space.
+
+**Ctrl+Shift+W** closes one window. Closing the last window keeps its regular tabs for the next launch. **Ctrl+Q** saves all open windows together and quits Search. Choose **Restore session** in Settings to reopen them. Private tabs and temporary previews are excluded.
+
 ## Settings and search
 
 Open **Settings** with **Ctrl+,**. Use **Ctrl+F** there to find a setting across categories. Choose how to start, which tabs to put to sleep and whether to use the system, light or dark GTK appearance. Under **Shortcuts**, click an action’s shortcut and press the new keys. Esc cancels recording. Restore defaults and individual edits take effect when you save.
@@ -151,7 +157,7 @@ Normal downloads keep their source, destination, time, size and completion state
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+L | Edit the address or search, with local suggestions from open tabs, bookmarks and recent history |
+| Ctrl+N / Ctrl+Shift+W / Ctrl+Q | New window, close window or quit all windows |\n| Ctrl+L | Edit the address or search, with local suggestions from open tabs, bookmarks and recent history |
 | Ctrl+Shift+V | Paste and go in the current tab |
 | Ctrl+F / Ctrl+G / Ctrl+Shift+G | Find in page, next match or previous match |
 | Ctrl+Alt+P / Ctrl+Shift+M | Pin or unpin the tab, mute or unmute its audio |

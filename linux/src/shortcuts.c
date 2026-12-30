@@ -41,7 +41,9 @@ const ShortcutInfo shortcut_info[CMD_COUNT] = {
     [CMD_PASSWORDS] = {"passwords", "Passwords", "<Control><Alt>l"},
     [CMD_SETTINGS] = {"settings", "Settings", "<Control>comma"},
     [CMD_FULLSCREEN] = {"fullscreen", "Enter or leave fullscreen", "F11"},
-    [CMD_CLOSE_WINDOW] = {"close-window", "Close window", "<Control><Shift>w"}
+    [CMD_NEW_WINDOW] = {"new-window", "New window", "<Control>n"},
+    [CMD_CLOSE_WINDOW] = {"close-window", "Close window", "<Control><Shift>w"},
+    [CMD_QUIT] = {"quit", "Quit Search", "<Control>q"}
 };
 
 KeyBinding shortcut_binding(guint key, GdkModifierType state) {

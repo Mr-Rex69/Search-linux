@@ -832,6 +832,96 @@ static void test_home(Browser *browser) {
     update_home(browser, TRUE);
 }
 
+static void save_now(Browser *browser) {
+    g_clear_handle_id(&browser->profile->save_timeout, g_source_remove);
+    flush_session(browser->profile);
+}
+
+static void test_windows(Browser *browser) {
+    BrowserTab *before = current_tab(browser);
+    Space *personal = browser->spaces->active;
+    g_assert_true(key_pressed(NULL, GDK_KEY_n, 0, GDK_CONTROL_MASK, browser));
+    Browser *other = g_ptr_array_index(browser->windows, browser->windows->len - 1);
+    g_assert_true(other != browser);
+    g_assert_true(other->window != browser->window);
+    g_assert_true(other->state == browser->state);
+    g_assert_true(other->spaces->items == browser->spaces->items);
+    g_assert_cmpint(gtk_notebook_get_n_pages(GTK_NOTEBOOK(other->tabs)), ==, 1);
+    g_assert_true(current_tab(browser) == before);
+    g_assert_true(current_tab(other)->id != before->id);
+    g_assert_true(webkit_web_view_get_network_session(current_view(other)) ==
+                  webkit_web_view_get_network_session(before->view));
+    g_assert_true(omnibox_visible(&other->omnibox));
+    omnibox_hide(&other->omnibox);
+    Space *work = g_ptr_array_index(other->spaces->items, 1);
+    switch_space(other, work);
+    g_assert_true(browser->spaces->active == personal);
+    g_assert_true(other->spaces->active == work);
+    g_assert_true(webkit_web_view_get_network_session(current_view(other)) == network_for_space(browser, work));
+    g_key_file_set_string(other->state, "settings", "search-engine", "Qwant");
+    preferences_applied(other);
+    g_assert_cmpstr(browser->search_engine, ==, "Qwant");
+    g_assert_cmpstr(other->search_engine, ==, "Qwant");
+    webkit_web_view_load_html(current_view(other), "<title>Other window</title>", NULL);
+    wait_for_title(other, "Other window");
+    add_tab_full(other, "about:blank", TRUE);
+    webkit_web_view_load_html(current_view(other), "<title>Secret window</title>", NULL);
+    wait_for_title(other, "Secret window");
+    save_now(other);
+    g_assert_cmpuint(tab_session_window_count(browser->state), ==, 2);
+    g_autofree char *snapshot = g_key_file_to_data(browser->state, NULL, NULL);
+    g_assert_nonnull(strstr(snapshot, "Other window"));
+    g_assert_null(strstr(snapshot, "Secret window"));
+    g_autofree char *first_space = g_key_file_get_string(browser->state, "session", "active-space", NULL);
+    int slot = g_strcmp0(first_space, work->id) == 0 ? 0 : 1;
+    Browser *restored = another_window(other, slot);
+    g_assert_true(restored->spaces->active == work);
+    g_assert_cmpint(gtk_notebook_get_n_pages(GTK_NOTEBOOK(restored->tabs)), ==, 2);
+    g_assert_true(restored->spaces->active != browser->spaces->active);
+    g_assert_false(current_tab(restored)->state->private_tab);
+    g_assert_cmpstr(current_tab(restored)->state->title, ==, "Other window");
+    g_assert_null(tab_at(restored, 0)->view);
+    gtk_window_close(GTK_WINDOW(restored->window));
+    g_assert_true(restored->closing);
+    gtk_window_close(GTK_WINDOW(other->window));
+    g_assert_true(other->closing);
+    g_assert_true(active_browser(browser) == browser);
+    g_assert_true(current_tab(browser) == before);
+    g_assert_cmpuint(tab_session_window_count(browser->state), ==, 1);
+    g_autofree char *single = g_key_file_to_data(browser->state, NULL, NULL);
+    g_assert_null(strstr(single, "Other window"));
+    g_assert_null(strstr(single, "Secret window"));
+}
+
+static void test_close_primary(Browser *browser) {
+    Browser *other = another_window(browser, -1);
+    gtk_window_close(GTK_WINDOW(browser->window));
+    g_assert_true(browser->closing);
+    g_assert_true(active_browser(browser) == other);
+    g_assert_false(other->closing);
+    omnibox_hide(&other->omnibox);
+    webkit_web_view_load_html(current_view(other), "<title>Last open window</title>", NULL);
+    wait_for_title(other, "Last open window");
+    g_assert_cmpuint(browser->save_timeout, !=, 0);
+    save_now(other);
+    g_assert_cmpuint(tab_session_window_count(browser->state), ==, 1);
+    Browser *last = another_window(other, -1);
+    omnibox_hide(&last->omnibox);
+    webkit_web_view_load_html(current_view(last), "<title>Quit together</title>", NULL);
+    wait_for_title(last, "Quit together");
+    g_assert_true(key_pressed(NULL, GDK_KEY_q, 0, GDK_CONTROL_MASK, last));
+    g_assert_true(other->closing);
+    g_assert_true(last->closing);
+    g_assert_null(active_browser(browser));
+    g_assert_cmpuint(tab_session_window_count(browser->state), ==, 2);
+    g_autofree char *saved = NULL;
+    g_assert_true(g_file_get_contents(browser->state_path, &saved, NULL, NULL));
+    g_assert_nonnull(strstr(saved, "Last open window"));
+    g_assert_nonnull(strstr(saved, "Quit together"));
+    g_assert_null(strstr(saved, "Local fixture"));
+    g_assert_null(strstr(saved, "Private fixture"));
+}
+
 static void browser_session(void) {
     Browser browser = {0};
     browser.profile_name = g_strdup("test");
@@ -873,6 +963,7 @@ static void browser_session(void) {
     test_spaces(&browser);
     test_home(&browser);
     test_preferences(&browser);
+    test_windows(&browser);
     guint closed_before_private = g_queue_get_length(&browser.closed_tabs);
     g_key_file_set_boolean(browser.state, "settings", "suggest-online", TRUE);
     new_private_tab(NULL, &browser);
@@ -888,11 +979,12 @@ static void browser_session(void) {
     wait_for_title(&browser, "Private fixture");
     close_tab(NULL, current_tab(&browser)->page);
     g_assert_cmpuint(g_queue_get_length(&browser.closed_tabs), ==, closed_before_private);
-    gtk_window_close(GTK_WINDOW(browser.window));
+    save_now(&browser);
     g_autofree char *saved = NULL;
     g_assert_true(g_file_get_contents(browser.state_path, &saved, NULL, NULL));
     g_assert_null(strstr(saved, "Private fixture"));
     g_assert_nonnull(strstr(saved, "Local fixture"));
+    test_close_primary(&browser);
     clear_browser(&browser);
 }
 

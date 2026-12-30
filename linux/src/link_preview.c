@@ -104,12 +104,15 @@ void link_preview_init(LinkPreview *preview, GtkOverlay *canvas,
     gtk_box_append(GTK_BOX(preview->panel), GTK_WIDGET(preview->stack));
     gtk_widget_set_visible(preview->overlay, FALSE);
     gtk_overlay_add_overlay(canvas, preview->overlay);
+    GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(canvas));
+    if (g_object_get_data(G_OBJECT(display), "search-link_preview-style")) return;
+    g_object_set_data(G_OBJECT(display), "search-link_preview-style", GINT_TO_POINTER(1));
     g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
         "button.preview-backdrop { background: rgba(6,9,15,0.34); border: none; border-radius: 0; box-shadow: none; }"
         ".link-preview { background-color: @theme_bg_color; color: @theme_fg_color; border-radius: 16px;"
         "box-shadow: 0 10px 32px rgba(0,0,0,0.28); }"
         ".link-preview .dim-label { font-size: .9em; }");
-    gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(canvas)),
+    gtk_style_context_add_provider_for_display(display,
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 }

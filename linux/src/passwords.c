@@ -432,6 +432,7 @@ static void fill_page(GtkButton *button, gpointer user_data) {
 static void password_dialog_free(gpointer data) {
     PasswordDialog *dialog = data;
     if (!dialog) return;
+    if (dialog->view) g_object_remove_weak_pointer(G_OBJECT(dialog->view), (gpointer *)&dialog->view);
     g_free(dialog->profile_name);
     g_free(dialog);
 }
@@ -440,12 +441,15 @@ void passwords_show(GtkWindow *parent, const char *initial_uri,
                     WebKitWebView *view, const char *profile_name) {
     PasswordDialog *dialog = g_new0(PasswordDialog, 1);
     dialog->view = view;
+    if (view) g_object_add_weak_pointer(G_OBJECT(view), (gpointer *)&dialog->view);
     dialog->profile_name = g_strdup(profile_name ? profile_name : "default");
     dialog->window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(dialog->window), "Password manager");
     gtk_window_set_default_size(GTK_WINDOW(dialog->window), 520, 300);
-    if (parent)
+    if (parent) {
         gtk_window_set_transient_for(GTK_WINDOW(dialog->window), parent);
+        gtk_window_set_destroy_with_parent(GTK_WINDOW(dialog->window), TRUE);
+    }
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_set_margin_start(root, 16);

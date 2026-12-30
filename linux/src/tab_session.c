@@ -1,4 +1,5 @@
 #include "tab_session.h"
+#include <string.h>
 
 SessionTab *session_tab_new(const char *uri, gboolean private_tab) {
     SessionTab *tab = g_new0(SessionTab, 1);
@@ -34,7 +35,43 @@ void tab_remember_closed(GQueue *closed, const SessionTab *tab) {
     if (closed->length > 25) session_tab_free(g_queue_pop_tail(closed));
 }
 
+/* Index zero keeps the existing session keys for single-window profiles. */
+static char *window_key(guint index) {
+    return index == 0 ? g_strdup("session") : g_strdup_printf("session-window-%u", index);
+}
+
+guint tab_session_window_count(GKeyFile *state) {
+    int requested = g_key_file_get_integer(state, "session", "windows", NULL);
+    guint count = 1;
+    while ((int)count < requested) {
+        g_autofree char *key = window_key(count);
+        if (!g_key_file_has_key(state, key, "tabs", NULL)) break;
+        count++;
+    }
+    return count;
+}
+
+void tab_session_finish_windows(GKeyFile *state, guint count) {
+    g_auto(GStrv) groups = g_key_file_get_groups(state, NULL);
+    for (int i = 0; groups[i]; i++) {
+        const char *prefix = "session-window-";
+        if (!g_str_has_prefix(groups[i], prefix)) continue;
+        guint64 index = 0;
+        if (g_ascii_string_to_unsigned(groups[i] + strlen(prefix), 10, 1, G_MAXUINT, &index, NULL) &&
+            index >= count) g_key_file_remove_group(state, groups[i], NULL);
+    }
+    g_key_file_set_integer(state, "session", "windows", count);
+}
+
 void tab_session_write(GKeyFile *state, const GPtrArray *tabs, guint active) {
+    tab_session_write_window(state, 0, tabs, active, NULL);
+}
+
+void tab_session_write_window(GKeyFile *state, guint index, const GPtrArray *tabs,
+                              guint active, const char *space) {
+    g_autofree char *key = window_key(index);
+    if (space) g_key_file_set_string(state, key, "active-space", space);
+    else g_key_file_remove_key(state, key, "active-space", NULL);
     /* Use the same index for all lists, even with legacy untitled tabs. */
     g_autofree const char **uris = g_new0(const char *, tabs->len + 1);
     g_autofree const char **titles = g_new0(const char *, tabs->len + 1);
@@ -57,27 +94,33 @@ void tab_session_write(GKeyFile *state, const GPtrArray *tabs, guint active) {
         pins[count] = tab->pinned ? "true" : "false";
         count++;
     }
-    g_key_file_set_string_list(state, "session", "tabs", uris, count);
-    g_key_file_set_string_list(state, "session", "titles", titles, count);
-    g_key_file_set_string_list(state, "session", "groups", groups, count);
-    g_key_file_set_string_list(state, "session", "pinned", pins, count);
-    g_key_file_set_string_list(state, "session", "spaces", spaces, count);
-    g_key_file_set_boolean_list(state, "session", "keep-awake", awake, count);
-    g_key_file_set_integer_list(state, "session", "recent", recent, count);
-    g_key_file_set_integer(state, "session", "active", (int)selected);
+    g_key_file_set_string_list(state, key, "tabs", uris, count);
+    g_key_file_set_string_list(state, key, "titles", titles, count);
+    g_key_file_set_string_list(state, key, "groups", groups, count);
+    g_key_file_set_string_list(state, key, "pinned", pins, count);
+    g_key_file_set_string_list(state, key, "spaces", spaces, count);
+    g_key_file_set_boolean_list(state, key, "keep-awake", awake, count);
+    g_key_file_set_integer_list(state, key, "recent", recent, count);
+    g_key_file_set_integer(state, key, "active", (int)selected);
 }
 
 GPtrArray *tab_session_read(GKeyFile *state, guint *active) {
+    return tab_session_read_window(state, 0, active, NULL);
+}
+
+GPtrArray *tab_session_read_window(GKeyFile *state, guint index, guint *active, char **space) {
+    g_autofree char *key = window_key(index);
+    if (space) *space = g_key_file_get_string(state, key, "active-space", NULL);
     gsize count = 0, title_count = 0, group_count = 0, pin_count = 0;
-    g_auto(GStrv) uris = g_key_file_get_string_list(state, "session", "tabs", &count, NULL);
-    g_auto(GStrv) titles = g_key_file_get_string_list(state, "session", "titles", &title_count, NULL);
-    g_auto(GStrv) groups = g_key_file_get_string_list(state, "session", "groups", &group_count, NULL);
-    g_auto(GStrv) pins = g_key_file_get_string_list(state, "session", "pinned", &pin_count, NULL);
+    g_auto(GStrv) uris = g_key_file_get_string_list(state, key, "tabs", &count, NULL);
+    g_auto(GStrv) titles = g_key_file_get_string_list(state, key, "titles", &title_count, NULL);
+    g_auto(GStrv) groups = g_key_file_get_string_list(state, key, "groups", &group_count, NULL);
+    g_auto(GStrv) pins = g_key_file_get_string_list(state, key, "pinned", &pin_count, NULL);
     gsize space_count = 0, recent_count = 0, awake_count = 0;
-    g_autofree gboolean *awake = g_key_file_get_boolean_list(state, "session", "keep-awake", &awake_count, NULL);
-    g_autofree int *recent = g_key_file_get_integer_list(state, "session", "recent", &recent_count, NULL);
-    g_auto(GStrv) spaces = g_key_file_get_string_list(state, "session", "spaces", &space_count, NULL);
-    int selected = g_key_file_get_integer(state, "session", "active", NULL);
+    g_autofree gboolean *awake = g_key_file_get_boolean_list(state, key, "keep-awake", &awake_count, NULL);
+    g_autofree int *recent = g_key_file_get_integer_list(state, key, "recent", &recent_count, NULL);
+    g_auto(GStrv) spaces = g_key_file_get_string_list(state, key, "spaces", &space_count, NULL);
+    int selected = g_key_file_get_integer(state, key, "active", NULL);
     if (selected < 0 || (gsize)selected >= count) selected = 0;
 
     /* Top tabs can be dragged across the pinned boundary. Restore pins first,

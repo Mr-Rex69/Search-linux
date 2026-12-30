@@ -107,6 +107,36 @@ static void closed_tabs(void) {
     g_queue_clear_full(&closed, session_tab_free);
 }
 
+static void windows(void) {
+    g_autoptr(GKeyFile) state = g_key_file_new();
+    g_assert_cmpuint(tab_session_window_count(state), ==, 1);
+    g_autoptr(GPtrArray) tabs = g_ptr_array_new_with_free_func(session_tab_free);
+    g_ptr_array_add(tabs, session_tab_new("https://one.invalid", FALSE));
+    tab_session_write_window(state, 0, tabs, 0, "personal");
+    g_ptr_array_set_size(tabs, 0);
+    g_ptr_array_add(tabs, session_tab_new("https://two.invalid", FALSE));
+    g_ptr_array_add(tabs, session_tab_new("https://secret.invalid", TRUE));
+    g_ptr_array_add(tabs, session_tab_new("https://three.invalid", FALSE));
+    tab_session_write_window(state, 1, tabs, 2, "work");
+    tab_session_finish_windows(state, 2);
+    g_assert_cmpuint(tab_session_window_count(state), ==, 2);
+    guint active = 0;
+    g_autofree char *space = NULL;
+    g_autoptr(GPtrArray) second = tab_session_read_window(state, 1, &active, &space);
+    g_assert_cmpstr(space, ==, "work");
+    g_assert_cmpuint(second->len, ==, 2);
+    g_assert_cmpuint(active, ==, 1);
+    g_assert_cmpstr(((SessionTab *)g_ptr_array_index(second, active))->uri, ==, "https://three.invalid");
+    g_autoptr(GPtrArray) first = tab_session_read(state, &active);
+    g_assert_cmpstr(((SessionTab *)g_ptr_array_index(first, active))->uri, ==, "https://one.invalid");
+    g_autofree char *serialized = g_key_file_to_data(state, NULL, NULL);
+    g_assert_null(strstr(serialized, "secret.invalid"));
+    tab_session_finish_windows(state, 1);
+    g_assert_false(g_key_file_has_group(state, "session-window-1"));
+    g_key_file_set_integer(state, "session", "windows", G_MAXINT);
+    g_assert_cmpuint(tab_session_window_count(state), ==, 1);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/session/pins-and-selection", restore_pins);
@@ -114,5 +144,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/session/empty", restore_empty);
     g_test_add_func("/session/private-round-trip", save_excludes_private);
     g_test_add_func("/session/closed-tabs", closed_tabs);
+    g_test_add_func("/session/windows", windows);
     return g_test_run();
 }

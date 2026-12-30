@@ -4,12 +4,15 @@ void split_view_init(SplitView *split, GtkStack *stack) {
     split->stack = stack;
     gtk_stack_set_hhomogeneous(stack, FALSE);
     gtk_stack_set_vhomogeneous(stack, FALSE);
+    GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(stack));
+    if (g_object_get_data(G_OBJECT(display), "search-split_view-style")) return;
+    g_object_set_data(G_OBJECT(display), "search-split_view-style", GINT_TO_POINTER(1));
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
         ".search-pane { padding: 2px; border-radius: 6px; }"
         ".search-pane.focused { background-color: @theme_selected_bg_color; }"
         "paned.search-split > separator { min-width: 5px; background: transparent; }");
-    gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(stack)),
+    gtk_style_context_add_provider_for_display(display,
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
 }

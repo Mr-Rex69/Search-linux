@@ -191,6 +191,9 @@ void tab_sidebar_init(TabSidebar *sidebar, GtkNotebook *tabs,
     gtk_box_append(GTK_BOX(content), new_tab);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sidebar->scroll), content);
 
+    GdkDisplay *display = gtk_widget_get_display(sidebar->scroll);
+    if (g_object_get_data(G_OBJECT(display), "search-tab_sidebar-style")) return;
+    g_object_set_data(G_OBJECT(display), "search-tab_sidebar-style", GINT_TO_POINTER(1));
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
         ".search-chrome { background-color: @theme_base_color; color: @theme_text_color; }"
@@ -214,7 +217,7 @@ void tab_sidebar_init(TabSidebar *sidebar, GtkNotebook *tabs,
         ".search-tabs .tab-row button.tab-close:hover { background-color: alpha(currentColor, 0.078); }"
         ".search-edge { background: alpha(@theme_text_color, 0.09); }"
         ".search-edge:hover { background: @theme_selected_bg_color; }");
-    gtk_style_context_add_provider_for_display(gtk_widget_get_display(sidebar->scroll),
+    gtk_style_context_add_provider_for_display(display,
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
 }
