@@ -55,6 +55,7 @@ browser_sources = files(
   'src/suggestions.c',
   'src/omnibox.c',
   'src/links.c',
+  'src/link_preview.c',
   'src/engine_suggest.c',
   'src/shortcuts.c',
   'src/preferences.c',

@@ -22,7 +22,7 @@ typedef struct {
     GtkWidget *engine, *custom_search, *custom_suggest, *online;
     GtkWidget *homepage, *startup, *new_tabs, *sleep, *appearance;
     GtkWidget *sidebar, *address, *icons, *popups, *gestures;
-    GtkWidget *history, *local;
+    GtkWidget *history, *local, *preview;
     ShortcutMap shortcuts;
     GtkWidget *record[CMD_COUNT];
     BrowserCommand recording;
@@ -254,6 +254,7 @@ static void save(GtkButton *button, Preferences *prefs) {
     g_key_file_set_boolean(state, "settings", "hide-saved", !enabled(prefs->local));
     g_key_file_set_boolean(state, "settings", "pause-history", !enabled(prefs->history));
     g_key_file_set_boolean(state, "settings", "disable-gestures", !enabled(prefs->gestures));
+    g_key_file_set_boolean(state, "settings", "disable-link-preview", !enabled(prefs->preview));
     g_key_file_set_boolean(state, "settings", "allow-popups", enabled(prefs->popups));
     g_key_file_set_integer(state, "settings", "sleep-pace", selected(prefs->sleep));
     g_key_file_set_integer(state, "settings", "appearance", selected(prefs->appearance));
@@ -304,6 +305,9 @@ static void populate(Preferences *prefs) {
     prefs->sleep = choice(prefs, TABS, "Put idle tabs to sleep",
         "Release memory after a period of inactivity. Playing media and edited pages stay awake.",
         paces, g_key_file_get_integer(state, "settings", "sleep-pace", NULL));
+    prefs->preview = toggle(prefs, TABS, "Preview links with Shift-click",
+        "Read a page over the current tab. Press Esc to dismiss it or Ctrl+Enter to keep it.",
+        !flag(prefs, "disable-link-preview"));
     prefs->gestures = toggle(prefs, TABS, "Swipe to go back and forward",
         "Use trackpad gestures to navigate.", !flag(prefs, "disable-gestures"));
 

@@ -497,6 +497,17 @@ static void test_link_input(Browser *browser, const char *base) {
     wait_for_load(tab->view, "Links");
     g_autoptr(JSCValue) blocked = run_script(tab->view, "window.denied");
     g_assert_true(jsc_value_to_boolean(blocked));
+    g_test_message("Shift-click a link to preview it");
+    settle(200);
+    fixture_click(GTK_WIDGET(tab->view), 120, 50, 1, GDK_SHIFT_MASK);
+    gint64 until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (!link_preview_view(&browser->preview) && g_get_monotonic_time() < until) settle(10);
+    WebKitWebView *peek = link_preview_view(&browser->preview);
+    g_assert_nonnull(peek);
+    wait_for_load(peek, "Sleep back");
+    g_signal_emit_by_name(browser->preview.close, "clicked");
+    g_assert_true(current_tab(browser) == tab);
+    g_assert_null(link_preview_view(&browser->preview));
     g_test_message("Ctrl-click a link");
     BrowserTab *child = click_link(browser, tab, 50, 1, GDK_CONTROL_MASK, "Sleep back", TRUE);
     g_assert_true(webkit_web_view_get_network_session(child->view) ==
@@ -534,6 +545,65 @@ static void test_link_input(Browser *browser, const char *base) {
     g_assert_true(current_tab(browser) == tab);
 }
 #endif
+
+static void test_preview(Browser *browser, const char *base) {
+    BrowserTab *parent = current_tab(browser);
+    GtkNotebook *tabs = GTK_NOTEBOOK(browser->tabs);
+    int initial_count = gtk_notebook_get_n_pages(tabs);
+    guint initial_closed = g_queue_get_length(&browser->closed_tabs);
+    g_autofree char *uri = g_strconcat(base, "second?preview-only", NULL);
+    g_assert_true(open_link(parent->view, uri, LINK_PREVIEW));
+    WebKitWebView *view = link_preview_view(&browser->preview);
+    g_assert_nonnull(view);
+    wait_for_load(view, "Sleep front");
+    g_assert_true(front_view(browser) == view);
+    g_assert_true(current_tab(browser) == parent);
+    g_assert_false(gtk_widget_get_visible(front_tab(browser)->page));
+    g_assert_null(tab_by_id(browser, front_tab(browser)->id));
+    g_assert_false(tab_can_sleep(front_tab(browser), FALSE));
+    g_autoptr(JSCValue) typed = run_script(view, "document.querySelector('input').value='Draft in preview'");
+    g_clear_handle_id(&browser->save_timeout, g_source_remove);
+    flush_session(browser);
+    g_autofree char *saved = g_key_file_to_data(browser->state, NULL, NULL);
+    g_assert_null(strstr(saved, "preview-only"));
+    widget_picture(browser->window, "link-preview.png");
+
+    g_autofree char *second = g_strconcat(base, "first", NULL);
+    g_assert_true(open_link(view, second, LINK_PREVIEW));
+    g_assert_true(view != front_view(browser));
+    wait_for_load(front_view(browser), "Sleep back");
+    g_assert_true(webkit_web_view_get_is_muted(view));
+    g_assert_true(key_pressed(NULL, GDK_KEY_Escape, 0, 0, browser));
+    g_assert_true(front_view(browser) == view);
+    g_assert_false(webkit_web_view_get_is_muted(view));
+    g_assert_cmpuint(g_queue_get_length(&browser->closed_tabs), ==, initial_closed);
+
+    add_tab(browser, "about:blank");
+    g_assert_null(link_preview_view(&browser->preview));
+    g_assert_true(webkit_web_view_get_is_muted(view));
+    close_tab(NULL, current_tab(browser)->page);
+    g_assert_true(front_view(browser) == view);
+    g_assert_true(key_pressed(NULL, GDK_KEY_Return, 0, GDK_CONTROL_MASK, browser));
+    g_assert_null(link_preview_view(&browser->preview));
+    g_assert_true(current_view(browser) == view);
+    g_assert_cmpint(tab_position(current_tab(browser)), ==, tab_position(parent) + 1);
+    g_autoptr(JSCValue) kept = run_script(view, "document.querySelector('input').value");
+    g_autofree char *value = jsc_value_to_string(kept);
+    g_assert_cmpstr(value, ==, "Draft in preview");
+    close_tab(NULL, current_tab(browser)->page);
+    g_assert_true(current_tab(browser) == parent);
+    add_tab_full(browser, "about:blank", TRUE);
+    BrowserTab *secret = current_tab(browser);
+    g_assert_true(open_link(secret->view, second, LINK_PREVIEW));
+    WebKitNetworkSession *session = webkit_web_view_get_network_session(front_view(browser));
+    g_assert_true(webkit_network_session_is_ephemeral(session));
+    g_assert_true(session != webkit_web_view_get_network_session(secret->view));
+    wait_for_load(front_view(browser), "Sleep back");
+    close_tab(NULL, secret->page);
+    g_assert_null(link_preview_view(&browser->preview));
+    g_assert_cmpint(gtk_notebook_get_n_pages(tabs), ==, initial_count);
+    g_assert_true(current_tab(browser) == parent);
+}
 
 static void test_links(Browser *browser, const char *base) {
     BrowserTab *tab = current_tab(browser);
@@ -580,6 +650,7 @@ static void test_spaces(Browser *browser) {
     g_autofree char *base = start_fixture_server(server);
     test_download_context(browser, base);
     test_links(browser, base);
+    test_preview(browser, base);
     test_sleep(browser, base);
     BrowserTab *second = current_tab(browser);
     g_assert_true(second != first);

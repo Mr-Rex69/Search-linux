@@ -29,6 +29,7 @@
 #include "preferences.h"
 #include "downloads.h"
 #include "links.h"
+#include "link_preview.h"
 #include "shortcuts.h"
 
 typedef struct {
@@ -49,6 +50,7 @@ typedef struct {
     Omnibox omnibox;
     HomePage home;
     SiteCard card;
+    LinkPreview preview;
     GtkWidget *address;
     GtkWidget *address_text;
     GtkWidget *address_icon;
@@ -126,6 +128,8 @@ typedef struct {
     char *site_group;
     gboolean filters_off;
     gboolean waiting_for_filter;
+    int preview_parent;
+    gboolean preview_parked;
 } BrowserTab;
 
 static const TabActions tab_actions;
@@ -142,7 +146,8 @@ static BrowserTab *tab_at(Browser *browser, int index) {
 }
 
 static gboolean tab_in_space(const BrowserTab *tab) {
-    return tab && g_strcmp0(tab->state->space_id, tab->browser->spaces->active->id) == 0;
+    return tab && !tab->preview_parent &&
+        g_strcmp0(tab->state->space_id, tab->browser->spaces->active->id) == 0;
 }
 
 /* Notebook indices also count parked tabs. Shortcuts and menus use the
@@ -167,6 +172,16 @@ static BrowserTab *current_tab(Browser *browser) {
 
 static WebKitWebView *current_view(Browser *browser) {
     BrowserTab *tab = current_tab(browser);
+    return tab ? tab->view : NULL;
+}
+
+static BrowserTab *front_tab(Browser *browser) {
+    BrowserTab *peek = tab_for_view(link_preview_view(&browser->preview));
+    return peek ? peek : current_tab(browser);
+}
+
+static WebKitWebView *front_view(Browser *browser) {
+    BrowserTab *tab = front_tab(browser);
     return tab ? tab->view : NULL;
 }
 
@@ -206,6 +221,7 @@ static void free_tab(gpointer data) {
 static void navigate(Browser *browser, const char *text);
 static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab);
 static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean active);
+static BrowserTab *open_tab_shell(Browser *browser, const SessionTab *state, gboolean active, int parent);
 static void ensure_view(BrowserTab *tab);
 static void create_view(BrowserTab *tab, WebKitWebView *related);
 static gboolean join_split(BrowserTab *active, BrowserTab *next);
@@ -223,10 +239,16 @@ static gboolean flush_session(gpointer data) {
     g_autoptr(GPtrArray) tabs = g_ptr_array_new();
     GtkNotebook *notebook = GTK_NOTEBOOK(browser->tabs);
     int pages = gtk_notebook_get_n_pages(notebook);
-    for (int i = 0; i < pages; i++)
-        g_ptr_array_add(tabs, tab_at(browser, i)->state);
+    guint selected = 0;
+    BrowserTab *active = current_tab(browser);
+    for (int i = 0; i < pages; i++) {
+        BrowserTab *tab = tab_at(browser, i);
+        if (tab->preview_parent) continue;
+        if (tab == active) selected = tabs->len;
+        g_ptr_array_add(tabs, tab->state);
+    }
     spaces_write(browser->spaces, browser->state);
-    tab_session_write(browser->state, tabs, MAX(0, gtk_notebook_get_current_page(notebook)));
+    tab_session_write(browser->state, tabs, selected);
     g_autoptr(GError) error = NULL;
     if (!g_key_file_save_to_file(browser->state, browser->state_path, &error))
         g_warning("Could not save browser state: %s", error->message);
@@ -398,7 +420,8 @@ static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *brow
         update_home(browser, FALSE);
     }
     refresh_tab_label(tab);
-    if (!view_is_private(view) && !g_key_file_get_boolean(browser->state, "settings", "pause-history", NULL))
+    if (tab->preview_parent) link_preview_update(&browser->preview, view);
+    else if (!view_is_private(view) && !g_key_file_get_boolean(browser->state, "settings", "pause-history", NULL))
         history_visit(browser->state, uri);
     save_session(browser);
 }
@@ -410,7 +433,8 @@ static void update_title(WebKitWebView *view, GParamSpec *pspec, Browser *browse
     const char *title = webkit_web_view_get_title(view);
     g_free(tab->state->title);
     tab->state->title = title && *title ? g_strdup(title) : NULL;
-    if (!tab->state->private_tab && !g_key_file_get_boolean(browser->state, "settings", "pause-history", NULL))
+    if (tab->preview_parent) link_preview_update(&browser->preview, view);
+    else if (!tab->state->private_tab && !g_key_file_get_boolean(browser->state, "settings", "pause-history", NULL))
         history_set_title(browser->state, tab->state->uri, title);
     if (view == current_view(browser)) update_home(browser, FALSE);
     refresh_tab_label(tab);
@@ -2320,7 +2344,7 @@ static void show_hidden_elements(GtkButton *button, Browser *browser) {
 }
 
 static void navigate(Browser *browser, const char *text) {
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (!view) return;
     g_autofree char *uri = address_resolve(text, browser->search_engine, TRUE);
     if (uri)
@@ -2355,12 +2379,12 @@ static void commit_suggestion(gpointer data, int id, const char *uri) {
     } else if (uri) {
         navigate(browser, uri);
     }
-    if (current_view(browser)) gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
+    if (front_view(browser)) gtk_widget_grab_focus(GTK_WIDGET(front_view(browser)));
 }
 
 static void edit_address(GtkButton *button, Browser *browser) {
     (void)button;
-    BrowserTab *tab = current_tab(browser);
+    BrowserTab *tab = front_tab(browser);
     if (!tab) return;
     const char *uri = tab->state->uri;
     omnibox_open(&browser->omnibox, OMNI_ADDRESS, g_str_equal(uri, "about:blank") ? "" : uri);
@@ -2373,19 +2397,19 @@ static void search_tabs(GtkButton *button, Browser *browser) {
 
 static void go_back(GtkButton *button, Browser *browser) {
     (void)button;
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (view && webkit_web_view_can_go_back(view)) webkit_web_view_go_back(view);
 }
 
 static void go_forward(GtkButton *button, Browser *browser) {
     (void)button;
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (view && webkit_web_view_can_go_forward(view)) webkit_web_view_go_forward(view);
 }
 
 static void reload_page(GtkButton *button, Browser *browser) {
     (void)button;
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (view) webkit_web_view_reload(view);
 }
 
@@ -2424,12 +2448,91 @@ static void toggle_pin_tab(GtkButton *button, GtkWidget *page) {
     if (tab) set_tab_pinned(tab, !tab->state->pinned);
 }
 
+static void park_preview(BrowserTab *tab, gboolean parked) {
+    if (tab->preview_parked == parked || !tab->view) return;
+    tab->preview_parked = parked;
+    webkit_web_view_set_is_muted(tab->view, parked || tab->muted);
+    if (!parked) return;
+    /* A parked preview cannot keep capturing behind another page. */
+    if (webkit_web_view_get_camera_capture_state(tab->view) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
+        webkit_web_view_set_camera_capture_state(tab->view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+    if (webkit_web_view_get_microphone_capture_state(tab->view) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
+        webkit_web_view_set_microphone_capture_state(tab->view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+    if (webkit_web_view_get_display_capture_state(tab->view) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
+        webkit_web_view_set_display_capture_state(tab->view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+}
+
+static void follow_preview(Browser *browser) {
+    BrowserTab *parent = current_tab(browser);
+    if (!parent || browser->closing) return;
+    BrowserTab *top = NULL;
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        BrowserTab *tab = tab_at(browser, i);
+        if (!tab->preview_parent || !tab->view) continue;
+        if (tab->preview_parent == parent->id && gtk_widget_get_visible(GTK_WIDGET(tab->view)) &&
+            (!top || tab->id > top->id)) {
+            if (top) park_preview(top, TRUE);
+            top = tab;
+        } else park_preview(tab, TRUE);
+    }
+    if (top) park_preview(top, FALSE);
+    link_preview_present(&browser->preview, top ? top->view : NULL);
+    BrowserTab *front = top ? top : parent;
+    downloads_scope(&browser->downloads, front->state->private_tab ? front->id : 0, front->state->space_id);
+}
+
+static void discard_previews(Browser *browser, int parent_id) {
+    GtkNotebook *tabs = GTK_NOTEBOOK(browser->tabs);
+    for (int i = gtk_notebook_get_n_pages(tabs) - 1; i >= 0; i--) {
+        BrowserTab *tab = tab_at(browser, i);
+        if (tab->preview_parent == parent_id) gtk_notebook_remove_page(tabs, i);
+    }
+}
+
+static void preview_action(gpointer data, gboolean keep) {
+    Browser *browser = data;
+    BrowserTab *tab = tab_for_view(link_preview_view(&browser->preview));
+    BrowserTab *parent = current_tab(browser);
+    if (!parent || !tab || tab->preview_parent != parent->id || browser->closing) return;
+    GtkNotebook *tabs = GTK_NOTEBOOK(browser->tabs);
+    if (!keep) {
+        gtk_notebook_remove_page(tabs, tab_position(tab));
+        follow_preview(browser);
+        if (!link_preview_view(&browser->preview) && parent->view)
+            gtk_widget_grab_focus(GTK_WIDGET(parent->view));
+        return;
+    }
+
+    /* Move the running page, including history, form data and scroll. */
+    g_autoptr(WebKitWebView) view = g_object_ref(tab->view);
+    gtk_stack_remove(browser->preview.stack, GTK_WIDGET(view));
+    gtk_stack_add_child(browser->split.stack, GTK_WIDGET(view));
+    tab->preview_parent = 0;
+    gtk_widget_set_visible(tab->page, TRUE);
+    gtk_notebook_reorder_child(tabs, tab->page, MAX((int)pinned_tab_count(browser), tab_position(parent) + 1));
+    if (!tab->state->private_tab && !g_key_file_get_boolean(browser->state, "settings", "pause-history", NULL)) {
+        history_visit(browser->state, tab->state->uri);
+        history_set_title(browser->state, tab->state->uri, tab->state->title);
+    }
+    tab_sidebar_refresh(&browser->sidebar);
+    select_tab(tab);
+    save_session(browser);
+}
+
 static void close_tab(GtkButton *button, GtkWidget *page) {
     (void)button;
     BrowserTab *tab = tab_for_page(page);
     if (!tab) return;
     Browser *browser = tab->browser;
     GtkNotebook *tabs = GTK_NOTEBOOK(browser->tabs);
+    if (tab->preview_parent) {
+        int position = tab_position(tab);
+        if (position >= 0) gtk_notebook_remove_page(tabs, position);
+        follow_preview(browser);
+        return;
+    }
+    discard_previews(browser, tab->id);
     int index = tab_position(tab);
     if (index < 0) return;
     tab_remember_closed(&browser->closed_tabs, tab->state);
@@ -2487,6 +2590,7 @@ static void page_load_changed(WebKitWebView *view, WebKitLoadEvent event,
     if (!tab || browser->closing) return;
     if (event == WEBKIT_LOAD_STARTED) curtain_cancel(view);
     tab_sleep_loaded(view, &tab->sleep, event);
+    if (tab->preview_parent) link_preview_update(&browser->preview, view);
     if (event != WEBKIT_LOAD_FINISHED) return;
     const char *uri = webkit_web_view_get_uri(view);
     if (!uri || (!g_str_has_prefix(uri, "https://") &&
@@ -2795,10 +2899,22 @@ static void show_site_permissions(GtkButton *button, Browser *browser) {
 
 static gboolean open_link(WebKitWebView *view, const char *uri, LinkTarget target) {
     BrowserTab *from = tab_for_view(view);
-    if (!tab_in_space(from) || from->browser->closing || !address_is_web(uri)) return FALSE;
+    if (!from || from->browser->closing || !address_is_web(uri)) return FALSE;
     Browser *browser = from->browser;
+    if (!tab_in_space(from) && front_tab(browser) != from) return FALSE;
     g_autofree char *url = address_web_only(uri);
     if (!url) return FALSE;
+    if (target == LINK_SHIFT) target = g_key_file_get_boolean(browser->state, "settings",
+        "disable-link-preview", NULL) ? LINK_FOREGROUND : LINK_PREVIEW;
+    if (target == LINK_PREVIEW) {
+        int owner = from->preview_parent ? from->preview_parent : from->id;
+        g_autoptr(SessionTab) state = session_tab_new(url, from->state->private_tab);
+        BrowserTab *peek = open_tab_shell(browser, state, FALSE, owner);
+        ensure_view(peek);
+        follow_preview(browser);
+        return TRUE;
+    }
+    if (target == LINK_SPLIT && from->preview_parent) preview_action(browser, TRUE);
     if (target == LINK_SPLIT && split_view_contains(&browser->split, GTK_WIDGET(view)) &&
         browser->split.count == SPLIT_MAX_PAGES) {
         gtk_label_set_text(GTK_LABEL(browser->status), "Split view holds up to four pages");
@@ -2817,6 +2933,10 @@ static void popup_ready(WebKitWebView *view, Browser *browser) {
     BrowserTab *tab = tab_for_view(view);
     if (!tab || browser->closing) return;
     gtk_widget_set_visible(GTK_WIDGET(view), TRUE);
+    if (tab->preview_parent) {
+        follow_preview(browser);
+        return;
+    }
     int opener = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "popup-opener"));
     BrowserTab *current = current_tab(browser);
     if (current && current->id == opener &&
@@ -2834,7 +2954,7 @@ static void popup_closed(WebKitWebView *view, Browser *browser) {
 static WebKitWebView *create_popup(WebKitWebView *parent, WebKitNavigationAction *action,
                                    Browser *browser) {
     BrowserTab *opener = tab_for_view(parent);
-    if (browser->closing || !tab_in_space(opener)) return NULL;
+    if (browser->closing || !opener || (!tab_in_space(opener) && front_tab(browser) != opener)) return NULL;
     if (!browser->allow_popups && !webkit_navigation_action_is_user_gesture(action)) {
         if (opener == current_tab(browser))
             gtk_label_set_text(GTK_LABEL(browser->status), "Pop-up blocked");
@@ -2843,7 +2963,8 @@ static WebKitWebView *create_popup(WebKitWebView *parent, WebKitNavigationAction
     /* WebKit loads the request, including POST bodies, into the related view.
      * A competing about:blank load would break the opener relationship. */
     g_autoptr(SessionTab) state = session_tab_new("about:blank", opener->state->private_tab);
-    BrowserTab *tab = open_tab(browser, state, FALSE);
+    int owner = link_behind(action) ? 0 : opener->preview_parent;
+    BrowserTab *tab = open_tab_shell(browser, state, FALSE, owner);
     create_view(tab, parent);
     WebKitWebView *view = tab->view;
     g_object_set_data(G_OBJECT(view), "popup-opener", GINT_TO_POINTER(opener->id));
@@ -3716,7 +3837,7 @@ static void update_tab_icon(WebKitWebView *view, GParamSpec *pspec, Browser *bro
     gboolean playing = webkit_web_view_is_playing_audio(view);
     if (playing || g_object_get_data(G_OBJECT(tab->page), "playing"))
         tab->sleep.last_heard = g_get_monotonic_time();
-    tab->muted = webkit_web_view_get_is_muted(view);
+    if (!tab->preview_parked) tab->muted = webkit_web_view_get_is_muted(view);
     tab_sidebar_update_icon(tab->page, icon, playing, tab->muted);
     if (tab->muted || playing)
         gtk_image_set_from_icon_name(GTK_IMAGE(tab->icon), tab->muted
@@ -3800,7 +3921,7 @@ static void create_view(BrowserTab *tab, WebKitWebView *related) {
     GtkEventController *focus = gtk_event_controller_focus_new();
     g_signal_connect(focus, "enter", G_CALLBACK(pane_focused), browser);
     gtk_widget_add_controller(GTK_WIDGET(view), focus);
-    gtk_stack_add_child(browser->split.stack, GTK_WIDGET(view));
+    gtk_stack_add_child(tab->preview_parent ? browser->preview.stack : browser->split.stack, GTK_WIDGET(view));
     g_signal_connect(view, "notify::favicon", G_CALLBACK(update_tab_icon), browser);
     g_signal_connect(view, "notify::is-playing-audio", G_CALLBACK(update_tab_icon), browser);
     g_signal_connect(view, "notify::is-muted", G_CALLBACK(update_tab_icon), browser);
@@ -3820,7 +3941,12 @@ static void create_view(BrowserTab *tab, WebKitWebView *related) {
 }
 
 static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean active) {
+    return open_tab_shell(browser, state, active, 0);
+}
+
+static BrowserTab *open_tab_shell(Browser *browser, const SessionTab *state, gboolean active, int parent) {
     BrowserTab *tab = g_new0(BrowserTab, 1);
+    tab->preview_parent = parent;
     tab->browser = browser;
     tab->state = session_tab_copy(state);
     if (state->private_tab) tab->private_settings = g_key_file_new();
@@ -3861,7 +3987,7 @@ static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean 
     gtk_notebook_append_page(tabs, tab->page, tab_box);
     gtk_notebook_set_tab_reorderable(tabs, tab->page, TRUE);
     if (state->pinned) set_tab_pinned(tab, TRUE);
-    else if (!browser->restoring) tab_sidebar_append(&browser->sidebar, tab->page);
+    else if (!browser->restoring && !parent) tab_sidebar_append(&browser->sidebar, tab->page);
     if (active) select_tab(tab);
     save_session(browser);
     return tab;
@@ -3917,7 +4043,6 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     g_object_add_weak_pointer(G_OBJECT(page), (gpointer *)&browser->foreground_page);
     tab->sleep.last_active = g_get_monotonic_time();
     tab->state->last_used = ++browser->selection_count;
-    downloads_scope(&browser->downloads, tab->state->private_tab ? tab->id : 0, tab->state->space_id);
     split_view_present(&browser->split, GTK_WIDGET(tab->view));
     show_address(browser, tab->state->uri);
     if (omnibox_visible(&browser->omnibox)) omnibox_hide(&browser->omnibox);
@@ -3927,6 +4052,7 @@ static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
     update_home(browser, TRUE);
     gtk_widget_grab_focus(gtk_widget_get_visible(browser->home.root)
         ? browser->home.field : GTK_WIDGET(tab->view));
+    follow_preview(browser);
     save_session(browser);
 }
 
@@ -3942,6 +4068,10 @@ static void detach_view(BrowserTab *tab) {
     g_object_remove_weak_pointer(G_OBJECT(view), (gpointer *)&tab->view);
     tab->view = NULL;
     tab->waiting_for_filter = FALSE;
+    if (tab->preview_parent) {
+        gtk_stack_remove(browser->preview.stack, GTK_WIDGET(view));
+        return;
+    }
     split_view_remove(&browser->split, GTK_WIDGET(view));
     split_view_present(&browser->split, GTK_WIDGET(current_view(browser)));
 }
@@ -3963,7 +4093,7 @@ static void tabs_changed(GtkNotebook *notebook, GtkWidget *page,
 
 static void find_update(GtkEditable *editable, Browser *browser) {
     (void)editable;
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (!view) return;
     const char *query = gtk_editable_get_text(GTK_EDITABLE(browser->find_entry));
     WebKitFindController *controller = webkit_web_view_get_find_controller(view);
@@ -3977,25 +4107,25 @@ static void find_update(GtkEditable *editable, Browser *browser) {
 
 static void find_next_clicked(GtkButton *button, Browser *browser) {
     (void)button;
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (view) webkit_find_controller_search_next(
         webkit_web_view_get_find_controller(view));
 }
 
 static void find_previous_clicked(GtkButton *button, Browser *browser) {
     (void)button;
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (view) webkit_find_controller_search_previous(
         webkit_web_view_get_find_controller(view));
 }
 
 static void find_close_clicked(GtkButton *button, Browser *browser) {
     (void)button;
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (view) webkit_find_controller_search_finish(
         webkit_web_view_get_find_controller(view));
     gtk_widget_set_visible(browser->find_bar, FALSE);
-    gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
+    gtk_widget_grab_focus(GTK_WIDGET(front_view(browser)));
 }
 
 
@@ -4013,7 +4143,7 @@ static void pasted(GObject *source, GAsyncResult *result, gpointer data) {
     g_free(request);
     if (!page || !gtk_widget_get_root(page)) return;
     BrowserTab *tab = tab_for_page(page);
-    if (!tab || tab->browser->closing || tab != current_tab(tab->browser) ||
+    if (!tab || tab->browser->closing || tab != front_tab(tab->browser) ||
         selection != tab->browser->selection_count) return;
     Browser *browser = tab->browser;
     if (!text || !*g_strstrip(text)) {
@@ -4027,7 +4157,7 @@ static void pasted(GObject *source, GAsyncResult *result, gpointer data) {
 
 static void paste_and_go(GtkButton *button, Browser *browser) {
     (void)button;
-    BrowserTab *tab = current_tab(browser);
+    BrowserTab *tab = front_tab(browser);
     if (!tab) return;
     PasteRequest *request = g_new0(PasteRequest, 1);
     g_weak_ref_init(&request->page, tab->page);
@@ -4110,13 +4240,30 @@ static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
     GdkModifierType mods = state & gtk_accelerator_get_default_mod_mask();
     guint key = gdk_keyval_to_lower(keyval);
     WebKitWebView *view = current_view(browser);
-    if (key == GDK_KEY_Escape && curtain_cancel(view)) {
+    if (key == GDK_KEY_Escape && curtain_cancel(front_view(browser))) {
         gtk_label_set_text(GTK_LABEL(browser->status), "");
         return TRUE;
     }
     if (omnibox_key(&browser->omnibox, keyval, mods)) return TRUE;
     BrowserCommand command = shortcut_command(&browser->shortcuts, keyval, state);
     BrowserTab *tab = current_tab(browser);
+    WebKitWebView *peek = link_preview_view(&browser->preview);
+    if (peek && !omnibox_visible(&browser->omnibox)) {
+        if (key == GDK_KEY_Escape || command == CMD_CLOSE_TAB) {
+            preview_action(browser, FALSE);
+            return TRUE;
+        }
+        if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && mods == GDK_CONTROL_MASK) {
+            preview_action(browser, TRUE);
+            return TRUE;
+        }
+        if (command == CMD_COPY_ADDRESS) {
+            const char *url = webkit_web_view_get_uri(peek);
+            if (url) gdk_clipboard_set_text(gtk_widget_get_clipboard(browser->window), url);
+            return TRUE;
+        }
+        view = peek;
+    }
     switch (command) {
     case CMD_ADDRESS: edit_address(NULL, browser); return TRUE;
     case CMD_SEARCH_TABS: search_tabs(NULL, browser); return TRUE;
@@ -4329,7 +4476,7 @@ static void split_toggle(GtkButton *button, Browser *browser) {
 static gboolean tab_can_sleep(BrowserTab *tab, gboolean manual) {
     WebKitWebView *view = tab->view;
     Browser *browser = tab->browser;
-    if (!view || tab->state->private_tab || browser->closing || browser->restoring ||
+    if (!view || tab->preview_parent || tab->state->private_tab || browser->closing || browser->restoring ||
         tab_sleep_busy(view) || split_view_contains(&browser->split, GTK_WIDGET(view)))
         return FALSE;
     if (!manual && (tab == current_tab(browser) || tab->state->keep_awake || site_option(tab, "keep-awake") ||
@@ -4420,7 +4567,7 @@ static gboolean sleep_idle_tab(gpointer data) {
 }
 
 static void print_page(Browser *browser) {
-    WebKitWebView *view = current_view(browser);
+    WebKitWebView *view = front_view(browser);
     if (!view) return;
     WebKitPrintOperation *operation = webkit_print_operation_new(view);
     webkit_print_operation_run_dialog(operation, GTK_WINDOW(browser->window));
@@ -6253,6 +6400,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     home_page_init(&browser->home, GTK_WINDOW(browser->window), browser->state,
                    browser->data_dir, home_navigate, save_home, browser);
     gtk_overlay_add_overlay(GTK_OVERLAY(canvas), browser->home.root);
+    link_preview_init(&browser->preview, GTK_OVERLAY(canvas), preview_action, browser);
     split_view_init(&browser->split, GTK_STACK(stack));
     tab_actions_drop_zone(stack, &tab_actions);
 

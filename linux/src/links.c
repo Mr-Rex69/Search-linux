@@ -14,7 +14,8 @@ typedef struct {
 LinkTarget link_target(guint button, GdkModifierType modifiers) {
     if (button != GDK_BUTTON_PRIMARY && button != GDK_BUTTON_MIDDLE) return LINK_DEFAULT;
     if (modifiers & (GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK)) return LINK_DEFAULT;
-    if (modifiers & GDK_SHIFT_MASK) return LINK_FOREGROUND;
+    if (modifiers & GDK_SHIFT_MASK)
+        return button == GDK_BUTTON_MIDDLE || (modifiers & GDK_CONTROL_MASK) ? LINK_FOREGROUND : LINK_SHIFT;
     if (button == GDK_BUTTON_MIDDLE || (modifiers & GDK_CONTROL_MASK)) return LINK_BACKGROUND;
     return LINK_DEFAULT;
 }
@@ -67,6 +68,7 @@ static gboolean menu(WebKitWebView *view, WebKitContextMenu *menu,
     const struct { const char *name, *title; LinkTarget target; } items[] = {
         {"link-in-tab", "Open Link in New Tab", LINK_BACKGROUND},
         {"link-in-private-tab", "Open Link in Private Tab", LINK_PRIVATE},
+        {"preview-link", "Preview Link", LINK_PREVIEW},
         {"link-in-split", "Open Link in Split View", LINK_SPLIT},
     };
     for (guint i = 0; i < G_N_ELEMENTS(items); i++) {

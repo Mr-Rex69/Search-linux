@@ -31,6 +31,12 @@ See [the porting notes](PORTING.md) for current coverage, limitations and testin
 
 Press **Ctrl+Alt+N** to add a blank page alongside the current one. Choose **Add page to split view** in the browser menu for a third or fourth pane. Drag dividers to resize them. Click in a page or use **Ctrl+Alt+Left / Right** to change focus. **Ctrl+W** closes the focused tab. **Ctrl+Alt+N** separates the panes without closing the pages. A window has one split at a time. Splits do not mix regular and private pages. The tabs themselves restore on restart as separate tabs.
 
+## Link previews
+
+**Shift+click** a web link or select **Preview Link** from its context menu. The page opens over the current tab. Press **Esc** or click outside to dismiss it. **Ctrl+Enter** keeps the loaded page as a tab, including edits and scroll position. Shift-click inside a preview to stack another page.
+
+Switching tabs puts a preview away until you return. Closing the parent closes its previews. Unkept preview pages stay out of the saved tab list and local history. Disable Shift-click previews under **Settings → Tabs** to open a foreground tab instead.
+
 ## Site controls
 
 Click the selected tab in the sidebar, right-click a tab and choose **Site information**, or press **Ctrl+I**. The site card includes the full address, connection type, sign-in scope, zoom, copy, reload and print controls. **Ctrl+P** opens the print dialog. The options for native content filtering, automatic playback and keeping pages awake apply to the exact host. A private tab keeps these changes in memory and discards them when closed. Changing filtering reloads an idle page. When edits or media are detected, reload manually after saving your work.
