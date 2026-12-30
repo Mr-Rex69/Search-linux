@@ -1,0 +1,5905 @@
+#include <gtk/gtk.h>
+#include <glib/gstdio.h>
+#include <string.h>
+#include <webkit/webkit.h>
+#include <libsoup/soup.h>
+#include <json-glib/json-glib.h>
+#include "passwords.h"
+#include "filters.h"
+#include "userscripts.h"
+#include "bookmarks.h"
+#include "config.h"
+#include "extensions_runtime.h"
+#include "extensions.h"
+
+#define APP_ID "com.mrrex.SearchLinux"
+#define SEARCH_URL "https://duckduckgo.com/?q="
+
+typedef struct {
+    char *name;
+    char *path;
+    char *filter_id;
+    WebKitUserContentFilter *filter;
+    gboolean enabled;
+    guint accepted;
+    guint skipped;
+    GtkWidget *row;
+} ImportedFilter;
+
+typedef struct {
+    GtkApplication *app;
+    GtkWidget *window;
+    GtkWidget *tabs;
+    GtkWidget *address;
+    GtkWidget *status;
+    GtkWidget *find_bar;
+    GtkWidget *find_entry;
+    char *state_path;
+    char *data_dir;
+    char *profile_name;
+    WebKitNetworkSession *network_session;
+    GKeyFile *state;
+    gboolean restoring;
+    WebKitUserContentFilterStore *filter_store;
+    WebKitUserContentFilter *content_filter;
+    WebKitNetworkSession *private_session;
+    SoupSession *http_session;
+    GPtrArray *custom_filters;
+    GPtrArray *filter_entries;
+    char *filter_lists_path;
+    GtkWidget *split_paned;
+    GtkWidget *split_view;
+    gboolean split_enabled;
+    GPtrArray *downloads;
+    GtkWidget *downloads_window;
+    GtkWidget *downloads_list;
+    gboolean allow_popups;
+    char *search_engine;
+    char *homepage;
+    gboolean use_homepage_new_tabs;
+    char *startup_mode;
+    char *userscripts_path;
+    char *extensions_path;
+    char *shortcuts[5];
+    int next_tab_id;
+    GHashTable *extension_backgrounds;
+} Browser;
+
+typedef struct {
+    Browser *browser;
+    WebKitDownload *download;
+    char *path;
+    char *filename;
+    char *error;
+    char *url;
+    gboolean finished;
+    gboolean failed;
+    gboolean historical;
+    GtkWidget *row;
+    GtkWidget *status;
+    GtkWidget *progress;
+    GtkWidget *cancel_button;
+    GtkWidget *open_button;
+} DownloadItem;
+
+static char *normalise_address(Browser *browser, const char *input) {
+    char *value = g_strdup(input ? input : "");
+    g_strstrip(value);
+    if (!*value) {
+        g_free(value);
+        return g_strdup("about:blank");
+    }
+    if (g_str_has_prefix(value, "about:") ||
+        g_str_has_prefix(value, "file://") ||
+        g_str_has_prefix(value, "http://") ||
+        g_str_has_prefix(value, "https://")) return value;
+
+    if (strchr(value, ' ') || !strchr(value, '.')) {
+        char *escaped = g_uri_escape_string(value, NULL, FALSE);
+        const char *engine = browser->search_engine ? browser->search_engine : "DuckDuckGo";
+        const char *template = g_str_equal(engine, "Google")
+            ? "https://www.google.com/search?q="
+            : g_str_equal(engine, "Brave")
+                ? "https://search.brave.com/search?q="
+                : SEARCH_URL;
+        char *url = g_strconcat(template, escaped, NULL);
+        g_free(escaped);
+        g_free(value);
+        return url;
+    }
+    char *url = g_strconcat("https://", value, NULL);
+    g_free(value);
+    return url;
+}
+
+static WebKitWebView *current_view(Browser *browser) {
+    int index = gtk_notebook_get_current_page(GTK_NOTEBOOK(browser->tabs));
+    GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), index);
+    return page ? WEBKIT_WEB_VIEW(page) : NULL;
+}
+
+static void navigate(Browser *browser, const char *text);
+static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab);
+static WebKitNetworkSession *get_private_session(Browser *browser);
+static gboolean view_is_private(WebKitWebView *view);
+static void set_tab_pinned(WebKitWebView *view, gboolean pinned);
+static void apply_custom_filters(Browser *browser, WebKitUserContentManager *manager);
+static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manager, gboolean private_tab);
+static void import_userscript_clicked(GtkButton *button, Browser *browser);
+static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
+                             Browser *browser);
+
+static void save_session(Browser *browser) {
+    if (!browser->state || !browser->tabs || browser->restoring) return;
+    int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *pinned = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *groups = g_ptr_array_new_with_free_func(g_free);
+    int active_page = gtk_notebook_get_current_page(GTK_NOTEBOOK(browser->tabs));
+    int saved_active = 0;
+    for (int i = 0; i < pages; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        if (view_is_private(WEBKIT_WEB_VIEW(page))) continue;
+        if (i == active_page) saved_active = (int)uris->len;
+        const char *uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(page));
+        g_ptr_array_add(uris, g_strdup(uri && *uri ? uri : "about:blank"));
+        g_ptr_array_add(pinned, g_strdup(
+            GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned")) ? "true" : "false"));
+        const char *group = g_object_get_data(G_OBJECT(page), "tab-group");
+        g_ptr_array_add(groups, g_strdup(group ? group : ""));
+    }
+    g_ptr_array_add(uris, NULL);
+    g_ptr_array_add(pinned, NULL);
+    g_ptr_array_add(groups, NULL);
+    g_key_file_set_string_list(browser->state, "session", "tabs",
+        (const gchar * const *)uris->pdata, uris->len - 1);
+    g_key_file_set_string_list(browser->state, "session", "pinned",
+        (const gchar * const *)pinned->pdata, pinned->len - 1);
+    g_key_file_set_string_list(browser->state, "session", "groups",
+        (const gchar * const *)groups->pdata, groups->len - 1);
+    g_key_file_set_integer(browser->state, "session", "active", saved_active);
+    gsize length = 0;
+    char *data = g_key_file_to_data(browser->state, &length, NULL);
+    if (data) {
+        GError *error = NULL;
+        if (!g_file_set_contents(browser->state_path, data, (gssize)length, &error)) {
+            g_warning("Could not save browser state: %s", error->message);
+            g_clear_error(&error);
+        }
+        g_free(data);
+    }
+    g_ptr_array_unref(groups);
+    g_ptr_array_unref(pinned);
+    g_ptr_array_unref(uris);
+}
+
+static void record_history(Browser *browser, const char *uri) {
+    if (!uri || !*uri || g_str_has_prefix(uri, "about:")) return;
+    gsize length = 0;
+    GError *error = NULL;
+    char **old = g_key_file_get_string_list(browser->state, "history", "items",
+                                             &length, &error);
+    g_clear_error(&error);
+    GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(items, g_strdup(uri));
+    for (gsize i = 0; old && old[i] && items->len < 200; i++) {
+        if (g_strcmp0(old[i], uri) != 0) g_ptr_array_add(items, g_strdup(old[i]));
+    }
+    g_ptr_array_add(items, NULL);
+    g_key_file_set_string_list(browser->state, "history", "items",
+                               (const gchar * const *)items->pdata, items->len - 1);
+    g_strfreev(old);
+    g_ptr_array_unref(items);
+}
+
+static char *site_zoom_key(WebKitWebView *view) {
+    if (!view || view_is_private(view)) return NULL;
+    const char *uri = webkit_web_view_get_uri(view);
+    if (!uri) return NULL;
+    GUri *parsed = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+    if (!parsed) return NULL;
+    const char *host = g_uri_get_host(parsed);
+    if (!host || !*host) {
+        g_uri_unref(parsed);
+        return NULL;
+    }
+    char *normalized_host = g_ascii_strdown(host, -1);
+    int port = g_uri_get_port(parsed);
+    char *key = port > 0
+        ? g_strdup_printf("%s:%d", normalized_host, port)
+        : g_strdup(normalized_host);
+    g_free(normalized_host);
+    g_uri_unref(parsed);
+    return key;
+}
+
+static void apply_saved_site_zoom(Browser *browser, WebKitWebView *view) {
+    char *key = site_zoom_key(view);
+    if (!key) return;
+    if (g_key_file_has_key(browser->state, "site-zoom", key, NULL)) {
+        double zoom = g_key_file_get_double(browser->state, "site-zoom", key, NULL);
+        webkit_web_view_set_zoom_level(view, CLAMP(zoom, 0.3, 3.0));
+    }
+    g_free(key);
+}
+
+static void save_site_zoom(Browser *browser, WebKitWebView *view) {
+    char *key = site_zoom_key(view);
+    if (!key) return;
+    g_key_file_set_double(browser->state, "site-zoom", key,
+                          webkit_web_view_get_zoom_level(view));
+    g_free(key);
+    save_session(browser);
+}
+
+static void update_address(WebKitWebView *view, GParamSpec *pspec, Browser *browser) {
+    (void)pspec;
+    const char *uri = webkit_web_view_get_uri(view);
+    apply_saved_site_zoom(browser, view);
+    if (view == current_view(browser))
+        gtk_editable_set_text(GTK_EDITABLE(browser->address), uri ? uri : "");
+    if (uri && !view_is_private(view)) record_history(browser, uri);
+    save_session(browser);
+}
+
+static void update_title(WebKitWebView *view, GParamSpec *pspec, Browser *browser) {
+    (void)pspec;
+    const char *title = webkit_web_view_get_title(view);
+    const char *group = g_object_get_data(G_OBJECT(view), "tab-group");
+    GtkWidget *label = g_object_get_data(G_OBJECT(view), "tab-title");
+    if (label) {
+        char *display = group && *group
+            ? g_strdup_printf("%s · %s", group, title && *title ? title : "New tab")
+            : g_strdup(title && *title ? title : "New tab");
+        gtk_label_set_text(GTK_LABEL(label), display);
+        g_free(display);
+    }
+    if (view == current_view(browser))
+        gtk_window_set_title(GTK_WINDOW(browser->window),
+                             title && *title ? title : "Search");
+}
+
+
+typedef struct {
+    Browser *browser;
+    char *group;
+} SavedListContext;
+
+static void remove_saved_uri(SavedListContext *context, const char *uri) {
+    gsize count = 0, title_count = 0;
+    char **items = g_key_file_get_string_list(context->browser->state,
+        context->group, "items", &count, NULL);
+    char **titles = g_key_file_get_string_list(context->browser->state,
+        context->group, "titles", &title_count, NULL);
+    GPtrArray *kept = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *kept_titles = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; items && i < count; i++) {
+        if (g_strcmp0(items[i], uri) != 0) {
+            g_ptr_array_add(kept, g_strdup(items[i]));
+            if (g_str_has_prefix(context->group, "bookmark-folder-"))
+                g_ptr_array_add(kept_titles, g_strdup(i < title_count && titles[i]
+                    ? titles[i] : items[i]));
+        }
+    }
+    if (kept->len) {
+        g_key_file_set_string_list(context->browser->state, context->group,
+            "items", (const gchar * const *)kept->pdata, kept->len);
+        if (g_str_has_prefix(context->group, "bookmark-folder-"))
+            g_key_file_set_string_list(context->browser->state, context->group,
+                "titles", (const gchar * const *)kept_titles->pdata, kept_titles->len);
+    } else {
+        g_key_file_remove_key(context->browser->state, context->group, "items", NULL);
+        g_key_file_remove_key(context->browser->state, context->group, "titles", NULL);
+    }
+    g_strfreev(items); g_strfreev(titles);
+    g_ptr_array_unref(kept); g_ptr_array_unref(kept_titles);
+    save_session(context->browser);
+}
+
+static gboolean saved_row_filter(GtkListBoxRow *row, gpointer user_data) {
+    SavedListContext *context = user_data;
+    GtkWidget *box = gtk_list_box_row_get_child(row);
+    GtkWidget *label = box ? gtk_widget_get_first_child(box) : NULL;
+    const char *display = label ? gtk_label_get_text(GTK_LABEL(label)) : "";
+    const char *uri = g_object_get_data(G_OBJECT(row), "saved-uri");
+    GtkWidget *list = gtk_widget_get_parent(GTK_WIDGET(row));
+    GtkWidget *search = list ? g_object_get_data(G_OBJECT(list), "saved-search") : NULL;
+    const char *query = search
+        ? gtk_editable_get_text(GTK_EDITABLE(search)) : "";
+    if (!query || !*query) return TRUE;
+    char *folded_display = g_utf8_casefold(display, -1);
+    char *folded_uri = g_utf8_casefold(uri ? uri : "", -1);
+    char *folded_query = g_utf8_casefold(query, -1);
+    gboolean visible = strstr(folded_display, folded_query) != NULL ||
+                       strstr(folded_uri, folded_query) != NULL;
+    g_free(folded_display);
+    g_free(folded_uri);
+    g_free(folded_query);
+    (void)context;
+    return visible;
+}
+
+static void saved_search_changed(GtkSearchEntry *entry, GtkListBox *list) {
+    (void)entry;
+    gtk_list_box_invalidate_filter(list);
+}
+
+static void saved_remove_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkListBoxRow *row = GTK_LIST_BOX_ROW(user_data);
+    GtkWidget *list = gtk_widget_get_parent(GTK_WIDGET(row));
+    SavedListContext *context = list
+        ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *uri = g_object_get_data(G_OBJECT(row), "saved-uri");
+    if (!context || !uri) return;
+    char *uri_copy = g_strdup(uri);
+    remove_saved_uri(context, uri_copy);
+    gtk_list_box_remove(GTK_LIST_BOX(list), GTK_WIDGET(row));
+    g_free(uri_copy);
+}
+
+static void saved_row_activated(GtkListBox *list, GtkListBoxRow *row,
+                                Browser *browser) {
+    (void)list;
+    const char *uri = g_object_get_data(G_OBJECT(row), "saved-uri");
+    if (!uri) return;
+    navigate(browser, uri);
+    gtk_widget_grab_focus(browser->address);
+}
+
+static void clear_saved_items(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkListBox *list = GTK_LIST_BOX(user_data);
+    SavedListContext *context =
+        g_object_get_data(G_OBJECT(list), "saved-context");
+    if (!context) return;
+    g_key_file_remove_key(context->browser->state, context->group, "items", NULL);
+    g_key_file_remove_key(context->browser->state, context->group, "titles", NULL);
+    save_session(context->browser);
+    GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(list));
+    while (child) {
+        GtkWidget *next = gtk_widget_get_next_sibling(child);
+        gtk_list_box_remove(list, child);
+        child = next;
+    }
+    gtk_label_set_text(GTK_LABEL(context->browser->status),
+        g_strcmp0(context->group, "history") == 0
+            ? "Browsing history cleared" : "Bookmarks cleared");
+}
+
+static void saved_context_free(gpointer data) {
+    SavedListContext *context = data;
+    if (!context) return;
+    g_free(context->group);
+    g_free(context);
+}
+
+
+static char **bookmark_folders_load(Browser *browser, gsize *count);
+static char *bookmark_folder_group(const char *name);
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *title_entry;
+    GtkWidget *row;
+    GtkWidget *list;
+    char *folder;
+    char *old_url;
+} BookmarkEntryContext;
+
+static char *bookmark_folder_from_group(Browser *browser, const char *group) {
+    gsize count = 0;
+    char **names = bookmark_folders_load(browser, &count);
+    char *found = NULL;
+    for (gsize i = 0; names && i < count; i++) {
+        char *candidate = bookmark_folder_group(names[i]);
+        if (g_strcmp0(candidate, group) == 0) found = g_strdup(names[i]);
+        g_free(candidate);
+        if (found) break;
+    }
+    g_strfreev(names);
+    return found;
+}
+
+static void bookmark_entry_edit_finish(GtkButton *button, gpointer user_data) {
+    BookmarkEntryContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        const char *raw = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+        GError *error = NULL;
+        if (bookmark_entry_update(context->browser->state, context->folder,
+                                  context->old_url, raw, &error)) {
+            char *clean = g_strdup(raw);
+            g_strstrip(clean);
+            GtkWidget *row_box = gtk_list_box_row_get_child(GTK_LIST_BOX_ROW(context->row));
+            GtkWidget *label = gtk_widget_get_first_child(row_box);
+            gtk_label_set_text(GTK_LABEL(label), clean);
+            g_object_set_data_full(G_OBJECT(context->row), "saved-uri",
+                                   g_strdup(clean), g_free);
+            const char *new_title = gtk_editable_get_text(GTK_EDITABLE(context->title_entry));
+            GError *title_error = NULL;
+            if (!bookmark_entry_set_title(context->browser->state, context->folder,
+                                          clean, new_title, &title_error)) {
+                gtk_label_set_text(GTK_LABEL(context->browser->status),
+                    title_error ? title_error->message : "URL updated; title could not be saved");
+            }
+            g_clear_error(&title_error);
+            save_session(context->browser);
+            gtk_label_set_text(GTK_LABEL(context->browser->status), "Bookmark updated");
+            g_free(clean);
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Could not update bookmark");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context->folder); g_free(context->old_url); g_free(context);
+}
+
+static void bookmark_entry_edit_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row_box = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row = row_box ? gtk_widget_get_parent(row_box) : NULL;
+    GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
+    SavedListContext *saved = list ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *old_url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
+    if (!saved || !old_url) return;
+    char *folder = bookmark_folder_from_group(saved->browser, saved->group);
+    if (!folder) return;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Edit bookmark URL");
+    gtk_window_set_default_size(GTK_WINDOW(window), 460, 140);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(saved->browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry), old_url);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Bookmark URL");
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *title_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(title_entry), "Bookmark title");
+    gtk_box_append(GTK_BOX(root), title_entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *save = gtk_button_new_with_label("Save");
+    gtk_box_append(GTK_BOX(actions), cancel); gtk_box_append(GTK_BOX(actions), save);
+    gtk_box_append(GTK_BOX(root), actions);
+    BookmarkEntryContext *context = g_new0(BookmarkEntryContext, 1);
+    context->browser = saved->browser; context->window = window; context->entry = entry;
+    context->title_entry = title_entry;
+    context->row = row; context->list = list; context->folder = folder;
+    char *group = bookmark_folder_group(folder);
+    gsize url_count = 0, title_count = 0;
+    char **urls = g_key_file_get_string_list(saved->browser->state, group, "items", &url_count, NULL);
+    char **titles = g_key_file_get_string_list(saved->browser->state, group, "titles", &title_count, NULL);
+    for (gsize i = 0; urls && i < url_count; i++) {
+        if (g_strcmp0(urls[i], old_url) == 0) {
+            gtk_editable_set_text(GTK_EDITABLE(title_entry),
+                i < title_count && titles[i] ? titles[i] : old_url);
+            break;
+        }
+    }
+    g_strfreev(urls); g_strfreev(titles); g_free(group);
+    context->old_url = g_strdup(old_url);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(save), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(bookmark_entry_edit_finish), context);
+    g_signal_connect(save, "clicked", G_CALLBACK(bookmark_entry_edit_finish), context);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void bookmark_entry_move_finish(GtkButton *button, gpointer user_data) {
+    BookmarkEntryContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        GtkWidget *dropdown = g_object_get_data(G_OBJECT(context->window), "destination");
+        GObject *selected = gtk_drop_down_get_selected_item(GTK_DROP_DOWN(dropdown));
+        const char *destination = selected
+            ? gtk_string_object_get_string(GTK_STRING_OBJECT(selected)) : NULL;
+        GError *error = NULL;
+        if (destination && bookmark_entry_move(context->browser->state,
+                context->folder, destination, context->old_url, &error)) {
+            save_session(context->browser);
+            GtkWidget *parent = gtk_widget_get_parent(context->row);
+            if (parent && GTK_IS_LIST_BOX(parent))
+                gtk_list_box_remove(GTK_LIST_BOX(parent), context->row);
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                               "Bookmark moved to another folder");
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Choose a destination folder");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context->folder); g_free(context->old_url); g_free(context);
+}
+
+static void bookmark_entry_move_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row_box = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row = row_box ? gtk_widget_get_parent(row_box) : NULL;
+    GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
+    SavedListContext *saved = list ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
+    if (!saved || !url) return;
+    char *folder = bookmark_folder_from_group(saved->browser, saved->group);
+    if (!folder) return;
+    gsize count = 0;
+    char **names = bookmark_folders_load(saved->browser, &count);
+    GPtrArray *destinations = g_ptr_array_new_with_free_func(g_free);
+    for (gsize i = 0; names && i < count; i++)
+        if (g_strcmp0(names[i], folder) != 0)
+            g_ptr_array_add(destinations, g_strdup(names[i]));
+    if (!destinations->len) {
+        gtk_label_set_text(GTK_LABEL(saved->browser->status),
+                           "Create another folder before moving this bookmark");
+        g_ptr_array_unref(destinations); g_strfreev(names); g_free(folder); return;
+    }
+    g_ptr_array_add(destinations, NULL);
+    GtkStringList *model = gtk_string_list_new((const char * const *)destinations->pdata);
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Move bookmark");
+    gtk_window_set_default_size(GTK_WINDOW(window), 360, 150);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(saved->browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *dropdown = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(dropdown), 0);
+    gtk_box_append(GTK_BOX(root), gtk_label_new("Move to folder:"));
+    gtk_box_append(GTK_BOX(root), dropdown);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *move = gtk_button_new_with_label("Move");
+    gtk_box_append(GTK_BOX(actions), cancel); gtk_box_append(GTK_BOX(actions), move);
+    gtk_box_append(GTK_BOX(root), actions);
+    g_object_set_data(G_OBJECT(window), "destination", dropdown);
+    BookmarkEntryContext *context = g_new0(BookmarkEntryContext, 1);
+    context->browser = saved->browser; context->window = window;
+    context->row = row; context->list = list; context->folder = folder;
+    context->old_url = g_strdup(url);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(move), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(bookmark_entry_move_finish), context);
+    g_signal_connect(move, "clicked", G_CALLBACK(bookmark_entry_move_finish), context);
+    gtk_window_present(GTK_WINDOW(window));
+    g_ptr_array_unref(destinations); g_strfreev(names);
+}
+
+static void show_saved_items(Browser *browser, const char *group, const char *title);
+
+
+static void bookmark_reorder_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row_box = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *row = row_box ? gtk_widget_get_parent(row_box) : NULL;
+    GtkWidget *list = row ? gtk_widget_get_parent(row) : NULL;
+    SavedListContext *saved = list
+        ? g_object_get_data(G_OBJECT(list), "saved-context") : NULL;
+    const char *url = row ? g_object_get_data(G_OBJECT(row), "saved-uri") : NULL;
+    if (!saved || !url) return;
+    gint offset = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "move-offset"));
+    Browser *browser = saved->browser;
+    char *group = g_strdup(saved->group);
+    char *folder = bookmark_folder_from_group(browser, group);
+    if (!folder) { g_free(group); return; }
+    GError *error = NULL;
+    if (bookmark_entry_reorder(browser->state, folder, url, offset, &error)) {
+        save_session(browser);
+        char *window_title = g_strdup_printf("Bookmarks — %s", folder);
+        GtkRoot *root = gtk_widget_get_root(list);
+        if (root && GTK_IS_WINDOW(root)) gtk_window_destroy(GTK_WINDOW(root));
+        show_saved_items(browser, group, window_title);
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Bookmark order updated and saved");
+        g_free(window_title);
+    } else {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not move bookmark");
+    }
+    g_clear_error(&error);
+    g_free(folder);
+    g_free(group);
+}
+
+static void bookmark_sort_changed(GObject *object, GParamSpec *pspec,
+                                    gpointer user_data) {
+    (void)pspec;
+    GtkDropDown *dropdown = GTK_DROP_DOWN(object);
+    GtkWidget *list = GTK_WIDGET(user_data);
+    SavedListContext *saved = g_object_get_data(G_OBJECT(list), "saved-context");
+    guint selected = gtk_drop_down_get_selected(dropdown);
+    if (!saved || selected == GTK_INVALID_LIST_POSITION || selected == 0) return;
+    Browser *browser = saved->browser;
+    char *group = g_strdup(saved->group);
+    char *folder = bookmark_folder_from_group(browser, group);
+    if (!folder) { g_free(group); return; }
+    GError *error = NULL;
+    if (bookmark_folder_sort(browser->state, folder, selected - 1, &error)) {
+        save_session(browser);
+        char *window_title = g_strdup_printf("Bookmarks — %s", folder);
+        GtkRoot *root = gtk_widget_get_root(list);
+        if (root && GTK_IS_WINDOW(root)) gtk_window_destroy(GTK_WINDOW(root));
+        show_saved_items(browser, group, window_title);
+        g_free(window_title);
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Bookmark order updated and saved");
+    } else {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not sort bookmarks");
+    }
+    g_clear_error(&error);
+    g_free(folder);
+    g_free(group);
+}
+
+static void show_saved_items(Browser *browser, const char *group,
+                             const char *title) {
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), title);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 620, 520);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), FALSE);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+    gtk_window_set_child(GTK_WINDOW(dialog), root);
+
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *search = gtk_search_entry_new();
+    gtk_widget_set_hexpand(search, TRUE);
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(search),
+                                           "Search saved addresses");
+    GtkWidget *clear = gtk_button_new_with_label("Clear all");
+    gtk_box_append(GTK_BOX(toolbar), search);
+    GtkWidget *sort_dropdown = NULL;
+    if (g_str_has_prefix(group, "bookmark-folder-")) {
+        const char *sort_options[] = {"Manual order", "Title A–Z", "Title Z–A",
+                                      "URL A–Z", "URL Z–A", NULL};
+        GtkStringList *sort_model = gtk_string_list_new(sort_options);
+        GtkWidget *sort = gtk_drop_down_new(G_LIST_MODEL(sort_model), NULL);
+        sort_dropdown = sort;
+        char *folder_name = bookmark_folder_from_group(browser, group);
+        if (folder_name) {
+            char *folder_group = bookmark_folder_group(folder_name);
+            gint saved_sort = g_key_file_get_integer(browser->state, folder_group,
+                                                       "sort-mode", NULL);
+            if (saved_sort >= 1 && saved_sort <= 4)
+                gtk_drop_down_set_selected(GTK_DROP_DOWN(sort), (guint)saved_sort);
+            g_free(folder_group);
+            g_free(folder_name);
+        }
+        gtk_widget_set_tooltip_text(sort, "Sort and save this bookmark folder");
+        gtk_box_append(GTK_BOX(toolbar), sort);
+    }
+    gtk_box_append(GTK_BOX(toolbar), clear);
+    gtk_box_append(GTK_BOX(root), toolbar);
+
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(root), scroll);
+
+    SavedListContext *context = g_new0(SavedListContext, 1);
+    context->browser = browser;
+    context->group = g_strdup(group);
+    g_object_set_data_full(G_OBJECT(list), "saved-context",
+                           context, saved_context_free);
+    g_object_set_data(G_OBJECT(list), "saved-search", search);
+    if (sort_dropdown)
+        g_signal_connect(sort_dropdown, "notify::selected",
+                         G_CALLBACK(bookmark_sort_changed), list);
+    gtk_list_box_set_filter_func(GTK_LIST_BOX(list), saved_row_filter,
+                                 context, NULL);
+    g_signal_connect(search, "search-changed",
+                     G_CALLBACK(saved_search_changed), list);
+    g_signal_connect(clear, "clicked",
+                     G_CALLBACK(clear_saved_items), list);
+
+    gsize count = 0;
+    char **items = g_key_file_get_string_list(browser->state, group, "items",
+                                               &count, NULL);
+    gsize title_count = 0;
+    char **titles = g_str_has_prefix(group, "bookmark-folder-")
+        ? g_key_file_get_string_list(browser->state, group, "titles", &title_count, NULL)
+        : NULL;
+    for (gsize i = 0; items && i < count; i++) {
+        GtkWidget *row = gtk_list_box_row_new();
+        GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        const char *display_title = i < title_count && titles[i] && *titles[i]
+            ? titles[i] : items[i];
+        GtkWidget *label = gtk_label_new(display_title);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_hexpand(label, TRUE);
+        gtk_widget_set_margin_start(label, 8);
+        gtk_widget_set_margin_top(label, 8);
+        gtk_widget_set_margin_bottom(label, 8);
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        gtk_widget_set_valign(remove, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(row_box), label);
+        if (g_str_has_prefix(group, "bookmark-folder-")) {
+            GtkWidget *up = gtk_button_new_with_label("↑");
+            GtkWidget *down = gtk_button_new_with_label("↓");
+            gtk_widget_set_tooltip_text(up, "Move bookmark up");
+            gtk_widget_set_tooltip_text(down, "Move bookmark down");
+            gtk_widget_set_sensitive(up, i > 0);
+            gtk_widget_set_sensitive(down, i + 1 < count);
+            g_object_set_data(G_OBJECT(up), "move-offset", GINT_TO_POINTER(-1));
+            g_object_set_data(G_OBJECT(down), "move-offset", GINT_TO_POINTER(1));
+            gtk_box_append(GTK_BOX(row_box), up);
+            gtk_box_append(GTK_BOX(row_box), down);
+            g_signal_connect(up, "clicked", G_CALLBACK(bookmark_reorder_clicked), NULL);
+            g_signal_connect(down, "clicked", G_CALLBACK(bookmark_reorder_clicked), NULL);
+            GtkWidget *edit = gtk_button_new_with_label("Edit");
+            GtkWidget *move = gtk_button_new_with_label("Move");
+            gtk_widget_set_valign(edit, GTK_ALIGN_CENTER);
+            gtk_widget_set_valign(move, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(row_box), edit);
+            gtk_box_append(GTK_BOX(row_box), move);
+            g_signal_connect(edit, "clicked", G_CALLBACK(bookmark_entry_edit_clicked), NULL);
+            g_signal_connect(move, "clicked", G_CALLBACK(bookmark_entry_move_clicked), NULL);
+        }
+        gtk_box_append(GTK_BOX(row_box), remove);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), row_box);
+        g_object_set_data_full(G_OBJECT(row), "saved-uri",
+                               g_strdup(items[i]), g_free);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+        g_signal_connect(remove, "clicked",
+                         G_CALLBACK(saved_remove_clicked), row);
+    }
+    g_strfreev(items);
+    g_strfreev(titles);
+    g_signal_connect(list, "row-activated",
+                     G_CALLBACK(saved_row_activated), browser);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static char **bookmark_folders_load(Browser *browser, gsize *count) {
+    char **folders = g_key_file_get_string_list(browser->state,
+        "bookmark-folders", "names", count, NULL);
+    if (!folders || !folders[0]) {
+        g_strfreev(folders);
+        const char *defaults[] = {"Bookmarks", NULL};
+        g_key_file_set_string_list(browser->state, "bookmark-folders", "names",
+                                   defaults, 1);
+        folders = g_strdupv((char **)defaults);
+        if (count) *count = 1;
+        gsize legacy_count = 0;
+        char **legacy = g_key_file_get_string_list(browser->state, "bookmarks",
+            "items", &legacy_count, NULL);
+        if (legacy && legacy_count) {
+            char *key = g_compute_checksum_for_string(G_CHECKSUM_SHA256,
+                                                        "Bookmarks", -1);
+            char *group = g_strdup_printf("bookmark-folder-%s", key);
+            g_key_file_set_string_list(browser->state, group, "items",
+                                       (const gchar * const *)legacy, legacy_count);
+            g_free(group);
+            g_free(key);
+        }
+        g_strfreev(legacy);
+    }
+    return folders;
+}
+
+static char *bookmark_folder_group(const char *name) {
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, name, -1);
+    char *group = g_strdup_printf("bookmark-folder-%s", hash);
+    g_free(hash);
+    return group;
+}
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    char *uri;
+    GtkDropDown *folder;
+} BookmarkDialogContext;
+
+static void bookmark_dialog_finish(GtkButton *button, gpointer user_data) {
+    BookmarkDialogContext *context = user_data;
+    gboolean accept = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"));
+    if (accept) {
+        GObject *selected = gtk_drop_down_get_selected_item(context->folder);
+        const char *folder_name = selected
+            ? gtk_string_object_get_string(GTK_STRING_OBJECT(selected)) : NULL;
+        if (folder_name && *folder_name) {
+            char *group = bookmark_folder_group(folder_name);
+            gsize count = 0;
+            char **old = g_key_file_get_string_list(context->browser->state,
+                group, "items", &count, NULL);
+            gboolean exists = FALSE;
+            for (gsize i = 0; old && i < count; i++)
+                if (g_strcmp0(old[i], context->uri) == 0) exists = TRUE;
+            if (!exists) {
+                GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
+                g_ptr_array_add(items, g_strdup(context->uri));
+                for (gsize i = 0; old && i < count; i++)
+                    g_ptr_array_add(items, g_strdup(old[i]));
+                g_key_file_set_string_list(context->browser->state, group,
+                    "items", (const gchar * const *)items->pdata, items->len);
+                gsize title_count = 0;
+                char **old_titles = g_key_file_get_string_list(context->browser->state,
+                    group, "titles", &title_count, NULL);
+                GPtrArray *titles = g_ptr_array_new_with_free_func(g_free);
+                const char *page_title = webkit_web_view_get_title(current_view(context->browser));
+                g_ptr_array_add(titles, g_strdup(page_title && *page_title ? page_title : context->uri));
+                for (gsize i = 0; old && i < count; i++)
+                    g_ptr_array_add(titles, g_strdup(i < title_count && old_titles[i]
+                        ? old_titles[i] : old[i]));
+                g_key_file_set_string_list(context->browser->state, group, "titles",
+                    (const gchar * const *)titles->pdata, titles->len);
+                g_ptr_array_unref(titles);
+                g_strfreev(old_titles);
+                g_ptr_array_unref(items);
+                save_session(context->browser);
+                gtk_label_set_text(GTK_LABEL(context->browser->status),
+                                   "Bookmark saved");
+            } else {
+                gtk_label_set_text(GTK_LABEL(context->browser->status),
+                                   "Already bookmarked in that folder");
+            }
+            g_strfreev(old);
+            g_free(group);
+        }
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context->uri);
+    g_free(context);
+}
+
+static void add_bookmark(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    const char *uri = view ? webkit_web_view_get_uri(view) : NULL;
+    if (!uri || !*uri || g_str_has_prefix(uri, "about:")) return;
+
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), "Save bookmark");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 360, 150);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_widget_set_margin_top(content, 16);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
+    gtk_box_append(GTK_BOX(content), gtk_label_new("Save this page in:"));
+
+    gsize count = 0;
+    char **folders = bookmark_folders_load(browser, &count);
+    GtkStringList *model = gtk_string_list_new((const char * const *)folders);
+    GtkWidget *dropdown = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(dropdown), 0);
+    gtk_box_append(GTK_BOX(content), dropdown);
+    g_strfreev(folders);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *save = gtk_button_new_with_label("Save");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), save);
+    gtk_box_append(GTK_BOX(content), actions);
+
+    BookmarkDialogContext *context = g_new0(BookmarkDialogContext, 1);
+    context->browser = browser;
+    context->window = dialog;
+    context->uri = g_strdup(uri);
+    context->folder = GTK_DROP_DOWN(dropdown);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(save), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(bookmark_dialog_finish), context);
+    g_signal_connect(save, "clicked", G_CALLBACK(bookmark_dialog_finish), context);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *entry;
+} BookmarkFolderDialogContext;
+
+static void bookmark_folder_dialog_finish(GtkButton *button, gpointer user_data) {
+    BookmarkFolderDialogContext *context = user_data;
+    gboolean accept = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"));
+    if (accept) {
+        const char *name = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+        char *clean = g_strdup(name ? name : "");
+        g_strstrip(clean);
+        if (*clean) {
+            gsize count = 0;
+            char **folders = bookmark_folders_load(context->browser, &count);
+            gboolean exists = FALSE;
+            for (gsize i = 0; folders && i < count; i++)
+                if (g_ascii_strcasecmp(folders[i], clean) == 0) exists = TRUE;
+            if (!exists) {
+                GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
+                for (gsize i = 0; folders && i < count; i++)
+                    g_ptr_array_add(items, g_strdup(folders[i]));
+                g_ptr_array_add(items, g_strdup(clean));
+                g_key_file_set_string_list(context->browser->state,
+                    "bookmark-folders", "names",
+                    (const gchar * const *)items->pdata, items->len);
+                save_session(context->browser);
+                gtk_label_set_text(GTK_LABEL(context->browser->status),
+                                   "Bookmark folder created");
+                g_ptr_array_unref(items);
+            } else {
+                gtk_label_set_text(GTK_LABEL(context->browser->status),
+                                   "That bookmark folder already exists");
+            }
+            g_strfreev(folders);
+        }
+        g_free(clean);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context);
+}
+
+static void create_bookmark_folder(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), "New bookmark folder");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 360, 130);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_widget_set_margin_top(content, 16);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Folder name");
+    gtk_box_append(GTK_BOX(content), entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *create = gtk_button_new_with_label("Create");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), create);
+    gtk_box_append(GTK_BOX(content), actions);
+
+    BookmarkFolderDialogContext *context = g_new0(BookmarkFolderDialogContext, 1);
+    context->browser = browser;
+    context->window = dialog;
+    context->entry = entry;
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(create), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked",
+        G_CALLBACK(bookmark_folder_dialog_finish), context);
+    g_signal_connect(create, "clicked",
+        G_CALLBACK(bookmark_folder_dialog_finish), context);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void bookmark_folder_open(GtkButton *button, gpointer user_data) {
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    const char *name = g_object_get_data(G_OBJECT(button), "folder-name");
+    if (!browser || !name) return;
+    char *group = bookmark_folder_group(name);
+    char *title = g_strdup_printf("Bookmarks — %s", name);
+    show_saved_items(browser, group, title);
+    g_free(title);
+    g_free(group);
+    (void)user_data;
+}
+
+
+static GPtrArray *bookmark_folders_snapshot(Browser *browser) {
+    gsize count = 0;
+    char **names = bookmark_folders_load(browser, &count);
+    GPtrArray *folders = g_ptr_array_new_with_free_func(bookmark_folder_free);
+    for (gsize i = 0; names && i < count; i++) {
+        BookmarkFolder *folder = bookmark_folder_new(names[i]);
+        char *group = bookmark_folder_group(names[i]);
+        gsize url_count = 0, title_count = 0;
+        char **urls = g_key_file_get_string_list(browser->state, group,
+                                                   "items", &url_count, NULL);
+        char **titles = g_key_file_get_string_list(browser->state, group,
+                                                    "titles", &title_count, NULL);
+        for (gsize j = 0; urls && j < url_count; j++) {
+            g_ptr_array_add(folder->urls, g_strdup(urls[j]));
+            g_ptr_array_add(folder->titles, g_strdup(j < title_count && titles[j]
+                ? titles[j] : urls[j]));
+        }
+        g_strfreev(urls);
+        g_strfreev(titles);
+        g_free(group);
+        g_ptr_array_add(folders, folder);
+    }
+    g_strfreev(names);
+    return folders;
+}
+
+static void bookmark_export_saved(GObject *source, GAsyncResult *result,
+                                  gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (!file) {
+        if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error);
+        g_object_unref(source);
+        return;
+    }
+    GPtrArray *folders = bookmark_folders_snapshot(browser);
+    char *html = bookmark_html_export(folders);
+    char *path = g_file_get_path(file);
+    if (path && g_file_set_contents(path, html, -1, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Bookmarks exported");
+    } else {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Choose a local file to export bookmarks");
+    }
+    g_clear_error(&error);
+    g_free(path);
+    g_free(html);
+    g_ptr_array_unref(folders);
+    g_object_unref(file);
+    g_object_unref(source);
+}
+
+static void bookmark_export_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Export bookmarks");
+    gtk_file_dialog_set_initial_name(dialog, "bookmarks.html");
+    gtk_file_dialog_save(dialog, GTK_WINDOW(browser->window), NULL,
+                         bookmark_export_saved, browser);
+}
+
+static void bookmark_import_opened(GObject *source, GAsyncResult *result,
+                                   gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (!file) {
+        if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error);
+        g_object_unref(source);
+        return;
+    }
+    char *path = g_file_get_path(file);
+    char *contents = NULL;
+    if (!path || !g_file_get_contents(path, &contents, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Choose a local bookmark HTML file");
+    } else {
+        GPtrArray *imported = bookmark_html_import(contents, &error);
+        if (!imported) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                error ? error->message : "Could not read bookmark file");
+        } else {
+            gsize name_count = 0;
+            char **old_names = bookmark_folders_load(browser, &name_count);
+            GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+            for (gsize i = 0; old_names && i < name_count; i++)
+                g_ptr_array_add(names, g_strdup(old_names[i]));
+            guint added = 0;
+            for (guint i = 0; i < imported->len; i++) {
+                BookmarkFolder *incoming = g_ptr_array_index(imported, i);
+                char *group = bookmark_folder_group(incoming->name);
+                gboolean folder_exists = FALSE;
+                for (guint j = 0; j < names->len; j++)
+                    if (g_strcmp0(g_ptr_array_index(names, j), incoming->name) == 0)
+                        folder_exists = TRUE;
+                if (!folder_exists)
+                    g_ptr_array_add(names, g_strdup(incoming->name));
+                gsize existing_count = 0, existing_title_count = 0;
+                char **existing = g_key_file_get_string_list(browser->state,
+                    group, "items", &existing_count, NULL);
+                char **existing_titles = g_key_file_get_string_list(browser->state,
+                    group, "titles", &existing_title_count, NULL);
+                GPtrArray *merged = g_ptr_array_new_with_free_func(g_free);
+                GPtrArray *merged_titles = g_ptr_array_new_with_free_func(g_free);
+                for (gsize j = 0; existing && j < existing_count; j++) {
+                    g_ptr_array_add(merged, g_strdup(existing[j]));
+                    g_ptr_array_add(merged_titles, g_strdup(j < existing_title_count && existing_titles[j]
+                        ? existing_titles[j] : existing[j]));
+                }
+                for (guint j = 0; j < incoming->urls->len; j++) {
+                    const char *url = g_ptr_array_index(incoming->urls, j);
+                    gboolean duplicate = FALSE;
+                    for (guint k = 0; k < merged->len; k++)
+                        if (g_strcmp0(g_ptr_array_index(merged, k), url) == 0)
+                            duplicate = TRUE;
+                    if (!duplicate) {
+                        g_ptr_array_add(merged, g_strdup(url));
+                        const char *title = j < incoming->titles->len
+                            ? g_ptr_array_index(incoming->titles, j) : url;
+                        g_ptr_array_add(merged_titles, g_strdup(title));
+                        added++;
+                    }
+                }
+                if (merged->len) {
+                    g_key_file_set_string_list(browser->state, group, "items",
+                        (const gchar * const *)merged->pdata, merged->len);
+                    g_key_file_set_string_list(browser->state, group, "titles",
+                        (const gchar * const *)merged_titles->pdata, merged_titles->len);
+                }
+                g_ptr_array_unref(merged);
+                g_ptr_array_unref(merged_titles);
+                g_strfreev(existing);
+                g_strfreev(existing_titles);
+                g_free(group);
+            }
+            g_ptr_array_add(names, NULL);
+            g_key_file_set_string_list(browser->state, "bookmark-folders", "names",
+                (const gchar * const *)names->pdata, names->len - 1);
+            save_session(browser);
+            char *message = g_strdup_printf("Imported %u new bookmark%s",
+                added, added == 1 ? "" : "s");
+            gtk_label_set_text(GTK_LABEL(browser->status), message);
+            g_free(message);
+            g_ptr_array_unref(names);
+            g_strfreev(old_names);
+            g_ptr_array_unref(imported);
+        }
+    }
+    g_clear_error(&error);
+    g_free(contents);
+    g_free(path);
+    g_object_unref(file);
+    g_object_unref(source);
+}
+
+static void bookmark_import_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Import bookmarks (HTML)");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(browser->window), NULL,
+                         bookmark_import_opened, browser);
+}
+
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *dialog;
+    GtkWidget *entry;
+    GtkWidget *folder_button;
+    GtkWidget *row;
+    char *old_name;
+} FolderManageContext;
+
+static void folder_manage_context_free(FolderManageContext *context) {
+    if (!context) return;
+    g_free(context->old_name);
+    g_free(context);
+}
+
+static void folder_rename_finish(GtkButton *button, gpointer user_data) {
+    FolderManageContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        const char *raw = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+        GError *error = NULL;
+        if (bookmark_folder_rename(context->browser->state, context->old_name,
+                                   raw, &error)) {
+            char *clean = g_strdup(raw);
+            g_strstrip(clean);
+            g_object_set_data_full(G_OBJECT(context->folder_button), "folder-name",
+                                   g_strdup(clean), g_free);
+            gtk_button_set_label(GTK_BUTTON(context->folder_button), clean);
+            save_session(context->browser);
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                               "Bookmark folder renamed");
+            g_free(clean);
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Could not rename bookmark folder");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->dialog));
+    folder_manage_context_free(context);
+}
+
+static void folder_rename_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    GtkWidget *folder_button = row ? gtk_widget_get_first_child(row) : NULL;
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    const char *name = g_object_get_data(G_OBJECT(button), "folder-name");
+    if (!browser || !name || !folder_button) return;
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), "Rename bookmark folder");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 360, 140);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_widget_set_margin_top(content, 16);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry), name);
+    gtk_box_append(GTK_BOX(content), entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *rename = gtk_button_new_with_label("Rename");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), rename);
+    gtk_box_append(GTK_BOX(content), actions);
+    FolderManageContext *context = g_new0(FolderManageContext, 1);
+    context->browser = browser; context->dialog = dialog; context->entry = entry;
+    context->folder_button = folder_button; context->row = row;
+    context->old_name = g_strdup(name);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(rename), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(folder_rename_finish), context);
+    g_signal_connect(rename, "clicked", G_CALLBACK(folder_rename_finish), context);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void folder_delete_finish(GtkButton *button, gpointer user_data) {
+    FolderManageContext *context = user_data;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"))) {
+        GError *error = NULL;
+        if (bookmark_folder_delete(context->browser->state, context->old_name, &error)) {
+            save_session(context->browser);
+            GtkWidget *list_row = gtk_widget_get_parent(context->row);
+            GtkWidget *list = list_row ? gtk_widget_get_parent(list_row) : NULL;
+            if (list && GTK_IS_LIST_BOX(list))
+                gtk_list_box_remove(GTK_LIST_BOX(list), list_row);
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                "Folder deleted; its bookmarks were moved to Bookmarks");
+        } else {
+            gtk_label_set_text(GTK_LABEL(context->browser->status),
+                error ? error->message : "Could not delete bookmark folder");
+        }
+        g_clear_error(&error);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->dialog));
+    folder_manage_context_free(context);
+}
+
+static void folder_delete_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(button));
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    const char *name = g_object_get_data(G_OBJECT(button), "folder-name");
+    if (!browser || !name || !row) return;
+    if (g_ascii_strcasecmp(name, "Bookmarks") == 0) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "The default Bookmarks folder cannot be deleted");
+        return;
+    }
+    GtkWidget *dialog = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dialog), "Delete bookmark folder?");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 380, 150);
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_widget_set_margin_top(content, 16);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_window_set_child(GTK_WINDOW(dialog), content);
+    char *message = g_strdup_printf("Delete “%s”? Its bookmarks will be moved to Bookmarks.", name);
+    gtk_box_append(GTK_BOX(content), gtk_label_new(message));
+    g_free(message);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *remove = gtk_button_new_with_label("Delete folder");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), remove);
+    gtk_box_append(GTK_BOX(content), actions);
+    FolderManageContext *context = g_new0(FolderManageContext, 1);
+    context->browser = browser; context->dialog = dialog; context->row = row;
+    context->old_name = g_strdup(name);
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(remove), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(folder_delete_finish), context);
+    g_signal_connect(remove, "clicked", G_CALLBACK(folder_delete_finish), context);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void show_bookmarks(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Bookmark folders");
+    gtk_window_set_default_size(GTK_WINDOW(window), 420, 460);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *transfer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *import = gtk_button_new_with_label("Import HTML…");
+    GtkWidget *export = gtk_button_new_with_label("Export HTML…");
+    gtk_box_append(GTK_BOX(transfer), import);
+    gtk_box_append(GTK_BOX(transfer), export);
+    gtk_box_append(GTK_BOX(root), transfer);
+    g_signal_connect(import, "clicked", G_CALLBACK(bookmark_import_clicked), browser);
+    g_signal_connect(export, "clicked", G_CALLBACK(bookmark_export_clicked), browser);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_widget_set_vexpand(list, TRUE);
+    gtk_box_append(GTK_BOX(root), list);
+    gsize count = 0;
+    char **folders = bookmark_folders_load(browser, &count);
+    for (gsize i = 0; folders && i < count; i++) {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *open = gtk_button_new_with_label(folders[i]);
+        gtk_widget_set_hexpand(open, TRUE);
+        gtk_widget_set_halign(open, GTK_ALIGN_FILL);
+        g_object_set_data(G_OBJECT(open), "browser", browser);
+        g_object_set_data_full(G_OBJECT(open), "folder-name",
+                               g_strdup(folders[i]), g_free);
+        g_signal_connect(open, "clicked", G_CALLBACK(bookmark_folder_open), NULL);
+        gtk_box_append(GTK_BOX(row), open);
+        GtkWidget *rename = gtk_button_new_with_label("Rename");
+        GtkWidget *remove = gtk_button_new_with_label("Delete");
+        g_object_set_data(G_OBJECT(rename), "browser", browser);
+        g_object_set_data(G_OBJECT(remove), "browser", browser);
+        g_object_set_data_full(G_OBJECT(rename), "folder-name", g_strdup(folders[i]), g_free);
+        g_object_set_data_full(G_OBJECT(remove), "folder-name", g_strdup(folders[i]), g_free);
+        g_signal_connect(rename, "clicked", G_CALLBACK(folder_rename_clicked), NULL);
+        g_signal_connect(remove, "clicked", G_CALLBACK(folder_delete_clicked), NULL);
+        gtk_box_append(GTK_BOX(row), rename);
+        gtk_box_append(GTK_BOX(row), remove);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    g_strfreev(folders);
+    GtkWidget *create = gtk_button_new_with_label("Create folder");
+    gtk_box_append(GTK_BOX(root), create);
+    g_signal_connect(create, "clicked", G_CALLBACK(create_bookmark_folder), browser);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void show_history(GtkButton *button, Browser *browser) {
+    (void)button;
+    show_saved_items(browser, "history", "History");
+}
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *entry;
+    WebKitWebView *view;
+} TabGroupDialogContext;
+
+static void tab_group_dialog_finish(GtkButton *button, gpointer user_data) {
+    TabGroupDialogContext *context = user_data;
+    gboolean accept = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "accept"));
+    if (accept) {
+        const char *raw = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+        char *name = g_strdup(raw ? raw : "");
+        g_strstrip(name);
+        if (*name) {
+            gsize count = 0;
+            char **old = g_key_file_get_string_list(context->browser->state,
+                "tab-groups", "names", &count, NULL);
+            gboolean exists = FALSE;
+            for (gsize i = 0; old && i < count; i++)
+                if (g_ascii_strcasecmp(old[i], name) == 0) exists = TRUE;
+            if (!exists) {
+                GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+                for (gsize i = 0; old && i < count; i++)
+                    g_ptr_array_add(names, g_strdup(old[i]));
+                g_ptr_array_add(names, g_strdup(name));
+                g_key_file_set_string_list(context->browser->state, "tab-groups",
+                    "names", (const gchar * const *)names->pdata, names->len);
+                g_ptr_array_unref(names);
+            }
+            g_strfreev(old);
+            g_object_set_data_full(G_OBJECT(context->view), "tab-group",
+                                   g_strdup(name), g_free);
+        } else {
+            g_object_set_data_full(G_OBJECT(context->view), "tab-group", NULL, NULL);
+        }
+        update_title(context->view, NULL, context->browser);
+        save_session(context->browser);
+        gtk_label_set_text(GTK_LABEL(context->browser->status),
+            *name ? "Tab group updated" : "Tab removed from group");
+        g_free(name);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_free(context);
+}
+
+static void show_tab_group_dialog(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (!view || view_is_private(view)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            "Private tabs cannot be saved in tab groups");
+        return;
+    }
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Tab group");
+    gtk_window_set_default_size(GTK_WINDOW(window), 360, 140);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 16);
+    gtk_widget_set_margin_end(root, 16);
+    gtk_widget_set_margin_top(root, 16);
+    gtk_widget_set_margin_bottom(root, 16);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    gtk_box_append(GTK_BOX(root), gtk_label_new(
+        "Enter a group name. Leave it empty to ungroup this tab."));
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "e.g. Work, Research, Personal");
+    const char *current = g_object_get_data(G_OBJECT(view), "tab-group");
+    if (current) gtk_editable_set_text(GTK_EDITABLE(entry), current);
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *apply = gtk_button_new_with_label("Apply");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), apply);
+    gtk_box_append(GTK_BOX(root), actions);
+    TabGroupDialogContext *context = g_new0(TabGroupDialogContext, 1);
+    context->browser = browser;
+    context->window = window;
+    context->entry = entry;
+    context->view = view;
+    g_object_set_data(G_OBJECT(cancel), "accept", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(apply), "accept", GINT_TO_POINTER(TRUE));
+    g_signal_connect(cancel, "clicked", G_CALLBACK(tab_group_dialog_finish), context);
+    g_signal_connect(apply, "clicked", G_CALLBACK(tab_group_dialog_finish), context);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+
+static gboolean profile_name_is_valid(const char *name) {
+    if (!name || !*name || strlen(name) > 32 || !g_ascii_isalpha(name[0]))
+        return FALSE;
+    for (const char *p = name; *p; p++)
+        if (!g_ascii_isalnum(*p) && *p != '-') return FALSE;
+    return TRUE;
+}
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *status;
+} ProfileDialog;
+
+static void profile_launch(ProfileDialog *context, const char *profile) {
+    char *executable = g_file_read_link("/proc/self/exe", NULL);
+    if (!executable) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Could not locate the Search Linux executable in PATH.");
+        return;
+    }
+    char *argv[] = { executable, NULL };
+    char **base_env = g_get_environ();
+    char **env = g_environ_setenv(base_env,
+        "SEARCH_LINUX_PROFILE", profile, TRUE);
+    g_strfreev(base_env);
+    GError *error = NULL;
+    if (!g_spawn_async(NULL, argv, env, G_SPAWN_SEARCH_PATH,
+                       NULL, NULL, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message : "Could not launch this profile.");
+        g_clear_error(&error);
+    } else {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Profile launched in a separate browser instance.");
+    }
+    g_strfreev(env);
+    g_free(executable);
+}
+
+static void profile_launch_clicked(GtkButton *button, gpointer user_data) {
+    ProfileDialog *context = user_data;
+    const char *profile = g_object_get_data(G_OBJECT(button), "profile-name");
+    if (profile) profile_launch(context, profile);
+}
+
+static void profile_create_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ProfileDialog *context = user_data;
+    char *name = g_ascii_strdown(
+        gtk_editable_get_text(GTK_EDITABLE(context->entry)), -1);
+    if (!profile_name_is_valid(name)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Use 1–32 letters, digits or hyphens; begin with a letter.");
+        g_free(name);
+        return;
+    }
+    if (g_str_equal(name, "default")) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "The default profile already exists.");
+        g_free(name);
+        return;
+    }
+    char *path = g_build_filename(g_get_user_data_dir(), "search-linux",
+                                  "profiles", name, NULL);
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "That profile already exists. Select it from the list.");
+    } else if (g_mkdir_with_parents(path, 0700) != 0) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Could not create the profile directory.");
+    } else {
+        profile_launch(context, name);
+    }
+    g_free(path);
+    g_free(name);
+}
+
+
+typedef struct {
+    ProfileDialog *manager;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *status;
+    char *old_name;
+} ProfileRenameDialog;
+
+static void profile_rename_finish(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ProfileRenameDialog *rename = user_data;
+    char *new_name = g_ascii_strdown(
+        gtk_editable_get_text(GTK_EDITABLE(rename->entry)), -1);
+    if (!profile_name_is_valid(new_name) || g_str_equal(new_name, "default")) {
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            "Use 1–32 letters, digits or hyphens; begin with a letter.");
+        g_free(new_name);
+        return;
+    }
+    if (g_str_equal(new_name, rename->old_name)) {
+        gtk_label_set_text(GTK_LABEL(rename->status), "Choose a different name.");
+        g_free(new_name);
+        return;
+    }
+    char *data_root = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", NULL);
+    char *cache_root = g_build_filename(g_get_user_cache_dir(),
+        "search-linux", "profiles", NULL);
+    char *old_data = g_build_filename(data_root, rename->old_name, NULL);
+    char *new_data = g_build_filename(data_root, new_name, NULL);
+    char *old_cache = g_build_filename(cache_root, rename->old_name, NULL);
+    char *new_cache = g_build_filename(cache_root, new_name, NULL);
+    if (g_file_test(new_data, G_FILE_TEST_EXISTS)) {
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            "A profile with that name already exists.");
+        goto rename_cleanup;
+    }
+    GFile *source_data = g_file_new_for_path(old_data);
+    GFile *target_data = g_file_new_for_path(new_data);
+    GError *error = NULL;
+    if (!g_file_move(source_data, target_data, G_FILE_COPY_NONE,
+                     NULL, NULL, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            error ? error->message : "Could not rename the profile data.");
+        g_clear_error(&error);
+        g_object_unref(source_data);
+        g_object_unref(target_data);
+        goto rename_cleanup;
+    }
+    g_object_unref(source_data);
+    g_object_unref(target_data);
+    gboolean cache_moved = FALSE;
+    if (g_file_test(old_cache, G_FILE_TEST_EXISTS)) {
+        GFile *source_cache = g_file_new_for_path(old_cache);
+        GFile *target_cache = g_file_new_for_path(new_cache);
+        if (!g_file_move(source_cache, target_cache, G_FILE_COPY_NONE,
+                         NULL, NULL, NULL, &error)) {
+            GFile *rollback_source = g_file_new_for_path(new_data);
+            GFile *rollback_target = g_file_new_for_path(old_data);
+            GError *rollback_error = NULL;
+            g_file_move(rollback_source, rollback_target, G_FILE_COPY_NONE,
+                        NULL, NULL, NULL, &rollback_error);
+            gtk_label_set_text(GTK_LABEL(rename->status),
+                error ? error->message : "Could not rename the profile cache.");
+            if (rollback_error) {
+                g_warning("Profile rename rollback failed: %s",
+                          rollback_error->message);
+                g_clear_error(&rollback_error);
+            }
+            g_clear_error(&error);
+            g_object_unref(rollback_source);
+            g_object_unref(rollback_target);
+            g_object_unref(source_cache);
+            g_object_unref(target_cache);
+            goto rename_cleanup;
+        }
+        g_object_unref(source_cache);
+        g_object_unref(target_cache);
+        cache_moved = TRUE;
+    }
+
+    if (!passwords_rename_profile(rename->old_name, new_name, &error)) {
+        GFile *rollback_data_source = g_file_new_for_path(new_data);
+        GFile *rollback_data_target = g_file_new_for_path(old_data);
+        GError *rollback_error = NULL;
+        if (!g_file_move(rollback_data_source, rollback_data_target,
+                         G_FILE_COPY_NONE, NULL, NULL, NULL, &rollback_error)) {
+            g_warning("Profile data rollback after credential migration failure: %s",
+                      rollback_error ? rollback_error->message : "unknown error");
+            g_clear_error(&rollback_error);
+        }
+        g_object_unref(rollback_data_source);
+        g_object_unref(rollback_data_target);
+        if (cache_moved && g_file_test(new_cache, G_FILE_TEST_EXISTS)) {
+            GFile *rollback_cache_source = g_file_new_for_path(new_cache);
+            GFile *rollback_cache_target = g_file_new_for_path(old_cache);
+            rollback_error = NULL;
+            if (!g_file_move(rollback_cache_source, rollback_cache_target,
+                             G_FILE_COPY_NONE, NULL, NULL, NULL, &rollback_error)) {
+                g_warning("Profile cache rollback after credential migration failure: %s",
+                          rollback_error ? rollback_error->message : "unknown error");
+                g_clear_error(&rollback_error);
+            }
+            g_object_unref(rollback_cache_source);
+            g_object_unref(rollback_cache_target);
+        }
+        gtk_label_set_text(GTK_LABEL(rename->status),
+            error ? error->message : "Could not migrate saved profile credentials.");
+        g_clear_error(&error);
+        goto rename_cleanup;
+    }
+
+    gtk_label_set_text(GTK_LABEL(rename->status),
+        "Profile renamed. Browsing data and saved credentials moved. Opening the renamed profile…");
+    profile_launch(rename->manager, new_name);
+
+rename_cleanup:
+    g_free(data_root); g_free(cache_root);
+    g_free(old_data); g_free(new_data);
+    g_free(old_cache); g_free(new_cache);
+    g_free(new_name);
+}
+
+static void profile_rename_dialog_free(gpointer data) {
+    ProfileRenameDialog *context = data;
+    if (!context) return;
+    g_free(context->old_name);
+    g_free(context);
+}
+
+static void profile_rename_clicked(GtkButton *button, gpointer user_data) {
+    ProfileDialog *manager = user_data;
+    const char *old_name = g_object_get_data(G_OBJECT(button), "profile-name");
+    if (!old_name || g_str_equal(old_name, manager->browser->profile_name))
+        return;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Rename browser profile");
+    gtk_window_set_default_size(GTK_WINDOW(window), 360, 150);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(manager->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry), old_name);
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *status = gtk_label_new(
+        "Close this profile in other windows before renaming it.");
+    gtk_label_set_wrap(GTK_LABEL(status), TRUE);
+    gtk_box_append(GTK_BOX(root), status);
+    GtkWidget *rename_button = gtk_button_new_with_label("Rename");
+    gtk_widget_set_halign(rename_button, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(root), rename_button);
+    ProfileRenameDialog *context = g_new0(ProfileRenameDialog, 1);
+    context->manager = manager;
+    context->window = window;
+    context->entry = entry;
+    context->status = status;
+    context->old_name = g_strdup(old_name);
+    g_signal_connect(rename_button, "clicked",
+                     G_CALLBACK(profile_rename_finish), context);
+    g_object_set_data_full(G_OBJECT(window), "rename-context", context,
+        profile_rename_dialog_free);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+
+typedef struct {
+    ProfileDialog *manager;
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *status;
+    char *profile_name;
+} ProfileDeleteDialog;
+
+static gboolean profile_move_to_trash(const char *path, GError **error) {
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) return TRUE;
+    GFile *file = g_file_new_for_path(path);
+    gboolean ok = g_file_trash(file, NULL, error);
+    g_object_unref(file);
+    return ok;
+}
+
+static void profile_delete_confirm(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ProfileDeleteDialog *context = user_data;
+    const char *typed = gtk_editable_get_text(GTK_EDITABLE(context->entry));
+    if (g_strcmp0(typed, context->profile_name) != 0) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "The name does not match. Nothing has been deleted.");
+        return;
+    }
+    if (g_str_equal(context->profile_name, "default") ||
+        g_str_equal(context->profile_name,
+                    context->manager->browser->profile_name)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "The default and currently active profiles are protected.");
+        return;
+    }
+    char *data_path = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", context->profile_name, NULL);
+    char *cache_path = g_build_filename(g_get_user_cache_dir(),
+        "search-linux", "profiles", context->profile_name, NULL);
+    if (!g_file_test(data_path, G_FILE_TEST_IS_DIR)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            "Profile data directory was not found; nothing was removed.");
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    GError *error = NULL;
+    if (!profile_move_to_trash(cache_path, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message : "Could not move profile cache to Trash.");
+        g_clear_error(&error);
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    if (!profile_move_to_trash(data_path, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message :
+            "The cache was moved to Trash, but profile data could not be moved.");
+        g_clear_error(&error);
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    if (!passwords_delete_profile(context->profile_name, &error)) {
+        gtk_label_set_text(GTK_LABEL(context->status),
+            error ? error->message :
+            "Profile data was moved to Trash, but keyring cleanup failed.");
+        g_clear_error(&error);
+        g_free(data_path);
+        g_free(cache_path);
+        return;
+    }
+    gtk_label_set_text(GTK_LABEL(context->status),
+        "Profile data and cache moved to desktop Trash; profile credentials cleared.");
+    g_free(data_path);
+    g_free(cache_path);
+    gtk_widget_set_sensitive(context->entry, FALSE);
+}
+
+static void profile_delete_dialog_free(gpointer data) {
+    ProfileDeleteDialog *context = data;
+    if (!context) return;
+    g_free(context->profile_name);
+    g_free(context);
+}
+
+static void profile_delete_clicked(GtkButton *button, gpointer user_data) {
+    ProfileDialog *manager = user_data;
+    const char *profile = g_object_get_data(G_OBJECT(button), "profile-name");
+    if (!profile || g_str_equal(profile, "default") ||
+        g_str_equal(profile, manager->browser->profile_name))
+        return;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Delete browser profile");
+    gtk_window_set_default_size(GTK_WINDOW(window), 390, 210);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(manager->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
+    gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    char *warning = g_strdup_printf(
+        "Move profile ‘%s’ and its cache to desktop Trash? Type the exact profile name to confirm. Close all windows using it first.",
+        profile);
+    GtkWidget *label = gtk_label_new(warning);
+    g_free(warning);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(root), label);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Type profile name");
+    gtk_box_append(GTK_BOX(root), entry);
+    GtkWidget *status = gtk_label_new(
+        "The profile's saved keyring credentials will also be cleared.");
+    gtk_label_set_wrap(GTK_LABEL(status), TRUE);
+    gtk_box_append(GTK_BOX(root), status);
+    GtkWidget *remove = gtk_button_new_with_label("Move to Trash");
+    gtk_widget_set_halign(remove, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(root), remove);
+    ProfileDeleteDialog *context = g_new0(ProfileDeleteDialog, 1);
+    context->manager = manager;
+    context->window = window;
+    context->entry = entry;
+    context->status = status;
+    context->profile_name = g_strdup(profile);
+    g_signal_connect(remove, "clicked",
+        G_CALLBACK(profile_delete_confirm), context);
+    g_object_set_data_full(G_OBJECT(window), "delete-context", context,
+        profile_delete_dialog_free);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void show_profile_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Browser profiles");
+    gtk_window_set_default_size(GTK_WINDOW(window), 460, 360);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 16);
+    gtk_widget_set_margin_end(root, 16);
+    gtk_widget_set_margin_top(root, 16);
+    gtk_widget_set_margin_bottom(root, 16);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    char *current = g_strdup_printf("Current profile: %s",
+        browser->profile_name ? browser->profile_name : "default");
+    GtkWidget *current_label = gtk_label_new(current);
+    gtk_label_set_xalign(GTK_LABEL(current_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), current_label);
+    g_free(current);
+    GtkWidget *hint = gtk_label_new(
+        "Profiles run in separate browser instances with isolated browsing data.");
+    gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_box_append(GTK_BOX(root), hint);
+
+    ProfileDialog *context = g_new0(ProfileDialog, 1);
+    context->browser = browser;
+    context->window = window;
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_widget_set_vexpand(list, TRUE);
+    gtk_box_append(GTK_BOX(root), list);
+
+    const char *default_name = "default";
+    GtkWidget *default_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *default_label = gtk_label_new("Default");
+    gtk_widget_set_hexpand(default_label, TRUE);
+    gtk_widget_set_halign(default_label, GTK_ALIGN_START);
+    GtkWidget *default_open = gtk_button_new_with_label(
+        g_str_equal(browser->profile_name, "default") ? "Current" : "Open");
+    gtk_widget_set_sensitive(default_open,
+        !g_str_equal(browser->profile_name, "default"));
+    g_object_set_data_full(G_OBJECT(default_open), "profile-name",
+                           g_strdup(default_name), g_free);
+    g_signal_connect(default_open, "clicked",
+                     G_CALLBACK(profile_launch_clicked), context);
+    gtk_box_append(GTK_BOX(default_row), default_label);
+    gtk_box_append(GTK_BOX(default_row), default_open);
+    gtk_list_box_append(GTK_LIST_BOX(list), default_row);
+
+    char *profiles_path = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", NULL);
+    GDir *dir = g_dir_open(profiles_path, 0, NULL);
+    const char *entry;
+    while (dir && (entry = g_dir_read_name(dir))) {
+        if (!profile_name_is_valid(entry) || g_str_equal(entry, "default"))
+            continue;
+        char *path = g_build_filename(profiles_path, entry, NULL);
+        gboolean is_dir = g_file_test(path, G_FILE_TEST_IS_DIR);
+        g_free(path);
+        if (!is_dir) continue;
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        char *label_text = g_strdup(entry);
+        GtkWidget *label = gtk_label_new(label_text);
+        g_free(label_text);
+        gtk_widget_set_hexpand(label, TRUE);
+        gtk_widget_set_halign(label, GTK_ALIGN_START);
+        gboolean active = g_str_equal(browser->profile_name, entry);
+        GtkWidget *open = gtk_button_new_with_label(active ? "Current" : "Open");
+        gtk_widget_set_sensitive(open, !active);
+        g_object_set_data_full(G_OBJECT(open), "profile-name",
+                               g_strdup(entry), g_free);
+        g_signal_connect(open, "clicked",
+                         G_CALLBACK(profile_launch_clicked), context);
+        gtk_box_append(GTK_BOX(row), label);
+        if (!active) {
+            GtkWidget *rename = gtk_button_new_with_label("Rename");
+            g_object_set_data_full(G_OBJECT(rename), "profile-name",
+                                   g_strdup(entry), g_free);
+            g_signal_connect(rename, "clicked",
+                G_CALLBACK(profile_rename_clicked), context);
+            gtk_box_append(GTK_BOX(row), rename);
+            GtkWidget *remove = gtk_button_new_with_label("Delete");
+            g_object_set_data_full(G_OBJECT(remove), "profile-name",
+                                   g_strdup(entry), g_free);
+            g_signal_connect(remove, "clicked",
+                G_CALLBACK(profile_delete_clicked), context);
+            gtk_box_append(GTK_BOX(row), remove);
+        }
+        gtk_box_append(GTK_BOX(row), open);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    if (dir) g_dir_close(dir);
+    g_free(profiles_path);
+
+    GtkWidget *create_label = gtk_label_new("Create and open a profile");
+    gtk_label_set_xalign(GTK_LABEL(create_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), create_label);
+    context->entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(context->entry), "e.g. work");
+    gtk_box_append(GTK_BOX(root), context->entry);
+    GtkWidget *create = gtk_button_new_with_label("Create and open");
+    gtk_widget_set_halign(create, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(root), create);
+    context->status = gtk_label_new(
+        "Switching opens another window; it does not close this profile.");
+    gtk_label_set_wrap(GTK_LABEL(context->status), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(context->status), 0.0f);
+    gtk_box_append(GTK_BOX(root), context->status);
+    g_signal_connect(create, "clicked", G_CALLBACK(profile_create_clicked), context);
+    g_object_set_data_full(G_OBJECT(window), "profile-dialog", context, g_free);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void show_password_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    const char *uri = view ? webkit_web_view_get_uri(view) : NULL;
+    passwords_show(GTK_WINDOW(browser->window), uri, view, browser->profile_name);
+}
+
+
+
+static const char *privacy_script =
+"(function(){"
+"const rules=['doubleclick.net','googlesyndication.com','adservice.google.com','googletagmanager.com','google-analytics.com','connect.facebook.net','pixel.facebook.com'];"
+"const blocked=u=>{try{const h=new URL(u,location.href).hostname;return rules.some(r=>h===r||h.endsWith('.'+r));}catch(e){return false;}};"
+"const oldFetch=window.fetch;window.fetch=function(input,init){const u=typeof input==='string'?input:input.url;if(blocked(u))return Promise.resolve(new Response('',{status:204}));return oldFetch.apply(this,arguments);};"
+"const oldOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(blocked(u)){this.__searchBlocked=true;return oldOpen.call(this,m,'data:text/plain,');}return oldOpen.apply(this,arguments);};"
+"const css='[id*=ad-container],[id*=google_ads],[class*=ad-slot],[class*=advertisement],[aria-label*=advertisement i],.adsbygoogle,iframe[src*=doubleclick] {display:none!important;visibility:hidden!important}';"
+"const s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);"
+"})();";
+
+
+static char *download_state_group(const char *path) {
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path ? path : "", -1);
+    char *group = g_strdup_printf("download-%s", hash);
+    g_free(hash);
+    return group;
+}
+
+static void persist_download_item(DownloadItem *item) {
+    if (!item || !item->browser || !item->browser->state) return;
+    char *group = download_state_group(item->path);
+    g_key_file_set_string(item->browser->state, group, "filename",
+                          item->filename ? item->filename : "Download");
+    g_key_file_set_string(item->browser->state, group, "path",
+                          item->path ? item->path : "");
+    g_key_file_set_string(item->browser->state, group, "url",
+                          item->url ? item->url : "");
+    g_key_file_set_boolean(item->browser->state, group, "finished", item->finished);
+    g_key_file_set_boolean(item->browser->state, group, "failed", item->failed);
+    g_key_file_set_string(item->browser->state, group, "error",
+                          item->error ? item->error : "");
+    gsize length = 0;
+    char *data = g_key_file_to_data(item->browser->state, &length, NULL);
+    if (data) {
+        g_file_set_contents(item->browser->state_path, data, (gssize)length, NULL);
+        g_free(data);
+    }
+    g_free(group);
+}
+
+static void load_download_history(Browser *browser) {
+    gsize count = 0;
+    char **groups = g_key_file_get_groups(browser->state, &count);
+    for (gsize i = 0; groups && i < count; i++) {
+        if (!g_str_has_prefix(groups[i], "download-")) continue;
+        DownloadItem *item = g_new0(DownloadItem, 1);
+        item->browser = browser;
+        item->historical = TRUE;
+        item->filename = g_key_file_get_string(browser->state, groups[i], "filename", NULL);
+        item->path = g_key_file_get_string(browser->state, groups[i], "path", NULL);
+        item->url = g_key_file_get_string(browser->state, groups[i], "url", NULL);
+        item->finished = g_key_file_get_boolean(browser->state, groups[i], "finished", NULL);
+        item->failed = g_key_file_get_boolean(browser->state, groups[i], "failed", NULL);
+        item->error = g_key_file_get_string(browser->state, groups[i], "error", NULL);
+        if (!item->finished && !item->failed) {
+            item->failed = TRUE;
+            g_free(item->error);
+            item->error = g_strdup("Interrupted before completion");
+            persist_download_item(item);
+        }
+        g_ptr_array_add(browser->downloads, item);
+    }
+    g_strfreev(groups);
+}
+
+static void download_item_update(DownloadItem *item) {
+    if (!item) return;
+    if (item->status) {
+        char *text = NULL;
+        if (item->failed)
+            text = g_strdup_printf("Failed: %s", item->error ? item->error : "Download failed");
+        else if (item->finished)
+            text = g_strdup("Completed");
+        else if (item->historical)
+            text = g_strdup("Interrupted");
+        else
+            text = g_strdup_printf("Downloading · %.0f%%",
+                webkit_download_get_estimated_progress(item->download) * 100.0);
+        gtk_label_set_text(GTK_LABEL(item->status), text);
+        g_free(text);
+    }
+    if (item->progress) {
+        double fraction = item->finished ? 1.0 :
+            (item->failed || item->historical ? 0.0 :
+             webkit_download_get_estimated_progress(item->download));
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(item->progress),
+                                      CLAMP(fraction, 0.0, 1.0));
+        if (!item->finished && !item->failed)
+            {
+                char *progress_text = g_strdup_printf("%.0f%%", fraction * 100.0);
+                gtk_progress_bar_set_text(GTK_PROGRESS_BAR(item->progress),
+                                          progress_text);
+                g_free(progress_text);
+            }
+    }
+    if (item->cancel_button)
+        gtk_widget_set_sensitive(item->cancel_button,
+                                 !item->finished && !item->failed);
+    if (item->open_button)
+        gtk_widget_set_sensitive(item->open_button,
+                                 item->finished && item->path &&
+                                 g_file_test(item->path, G_FILE_TEST_EXISTS));
+}
+
+static void download_item_free(gpointer data) {
+    DownloadItem *item = data;
+    if (!item) return;
+    g_clear_object(&item->download);
+    g_free(item->path);
+    g_free(item->filename);
+    g_free(item->error);
+    g_free(item->url);
+    g_free(item);
+}
+
+static void download_received_data(WebKitDownload *download, guint64 data_length,
+                                   DownloadItem *item) {
+    (void)download;
+    (void)data_length;
+    download_item_update(item);
+}
+
+static void download_finished(WebKitDownload *download, DownloadItem *item) {
+    (void)download;
+    item->finished = TRUE;
+    persist_download_item(item);
+    download_item_update(item);
+    gtk_label_set_text(GTK_LABEL(item->browser->status), "Download completed");
+}
+
+static gboolean download_failed(WebKitDownload *download, GError *error,
+                                DownloadItem *item) {
+    (void)download;
+    item->failed = TRUE;
+    g_free(item->error);
+    item->error = g_strdup(error ? error->message : "Unknown error");
+    item->historical = TRUE;
+    persist_download_item(item);
+    download_item_update(item);
+    gtk_label_set_text(GTK_LABEL(item->browser->status),
+                       error ? error->message : "Download failed");
+    return FALSE;
+}
+
+static void cancel_download(GtkButton *button, gpointer user_data) {
+    (void)button;
+    DownloadItem *item = user_data;
+    if (item && !item->finished && !item->failed && !item->historical)
+        webkit_download_cancel(item->download);
+}
+
+static void open_download(GtkButton *button, gpointer user_data) {
+    (void)button;
+    DownloadItem *item = user_data;
+    if (!item || !item->path || !g_file_test(item->path, G_FILE_TEST_EXISTS)) return;
+    char *uri = g_filename_to_uri(item->path, NULL, NULL);
+    if (uri) {
+        GError *error = NULL;
+        if (!g_app_info_launch_default_for_uri(uri, NULL, &error)) {
+            gtk_label_set_text(GTK_LABEL(item->browser->status),
+                error ? error->message : "Could not open downloaded file");
+            g_clear_error(&error);
+        }
+        g_free(uri);
+    }
+}
+
+static GtkWidget *download_item_row_new(DownloadItem *item) {
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    GtkWidget *heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *name = gtk_label_new(item->filename ? item->filename : "Download");
+    gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_hexpand(name, TRUE);
+    item->status = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(item->status), 0.0f);
+    item->progress = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(item->progress), TRUE);
+    item->cancel_button = gtk_button_new_with_label("Cancel");
+    item->open_button = gtk_button_new_with_label("Open");
+    gtk_box_append(GTK_BOX(heading), name);
+    gtk_box_append(GTK_BOX(heading), item->cancel_button);
+    gtk_box_append(GTK_BOX(heading), item->open_button);
+    gtk_box_append(GTK_BOX(row), heading);
+    gtk_box_append(GTK_BOX(row), item->status);
+    gtk_box_append(GTK_BOX(row), item->progress);
+    g_signal_connect(item->cancel_button, "clicked",
+                     G_CALLBACK(cancel_download), item);
+    g_signal_connect(item->open_button, "clicked",
+                     G_CALLBACK(open_download), item);
+    item->row = row;
+    g_object_add_weak_pointer(G_OBJECT(row), (gpointer *)&item->row);
+    g_object_add_weak_pointer(G_OBJECT(item->status), (gpointer *)&item->status);
+    g_object_add_weak_pointer(G_OBJECT(item->progress), (gpointer *)&item->progress);
+    g_object_add_weak_pointer(G_OBJECT(item->cancel_button),
+                              (gpointer *)&item->cancel_button);
+    g_object_add_weak_pointer(G_OBJECT(item->open_button),
+                              (gpointer *)&item->open_button);
+    download_item_update(item);
+    return row;
+}
+
+static void show_downloads(GtkButton *button, Browser *browser) {
+    (void)button;
+    if (browser->downloads_window) {
+        gtk_window_present(GTK_WINDOW(browser->downloads_window));
+        return;
+    }
+    GtkWidget *window = gtk_window_new();
+    browser->downloads_window = window;
+    g_object_add_weak_pointer(G_OBJECT(window),
+                              (gpointer *)&browser->downloads_window);
+    gtk_window_set_title(GTK_WINDOW(window), "Downloads");
+    gtk_window_set_default_size(GTK_WINDOW(window), 620, 440);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    gtk_box_append(GTK_BOX(box), gtk_label_new(
+        "Downloads are saved in your Downloads folder."));
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(box), scroll);
+    browser->downloads_list = list;
+    g_object_add_weak_pointer(G_OBJECT(list),
+                              (gpointer *)&browser->downloads_list);
+    for (guint i = 0; browser->downloads && i < browser->downloads->len; i++) {
+        DownloadItem *item = g_ptr_array_index(browser->downloads, i);
+        GtkWidget *row = download_item_row_new(item);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static char *download_unique_path(const char *directory, const char *filename) {
+    char *candidate = g_build_filename(directory, filename, NULL);
+    if (!g_file_test(candidate, G_FILE_TEST_EXISTS)) return candidate;
+    char *base = g_path_get_basename(filename);
+    char *dot = strrchr(base, '.');
+    char *extension = NULL;
+    if (dot && dot != base) {
+        extension = g_strdup(dot);
+        *dot = '\0';
+    }
+    for (guint i = 1; i < 10000; i++) {
+        char *name = extension
+            ? g_strdup_printf("%s (%u)%s", base, i, extension)
+            : g_strdup_printf("%s (%u)", base, i);
+        char *path = g_build_filename(directory, name, NULL);
+        g_free(name);
+        if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
+            g_free(candidate);
+            g_free(base);
+            g_free(extension);
+            return path;
+        }
+        g_free(path);
+    }
+    g_free(base);
+    g_free(extension);
+    return candidate;
+}
+
+static void download_started(WebKitNetworkSession *session, WebKitDownload *download,
+                              Browser *browser) {
+    (void)session;
+    WebKitURIRequest *request = webkit_download_get_request(download);
+    const char *download_uri = request ? webkit_uri_request_get_uri(request) : NULL;
+    WebKitURIResponse *response = webkit_download_get_response(download);
+    const char *suggested = response
+        ? webkit_uri_response_get_suggested_filename(response) : NULL;
+    char *fallback = download_uri ? g_path_get_basename(download_uri)
+                                  : g_strdup("download");
+    char *raw_filename = g_strdup(suggested && *suggested ? suggested : fallback);
+    char *filename = g_path_get_basename(raw_filename);
+    g_free(raw_filename);
+    g_free(fallback);
+    if (!*filename || g_str_equal(filename, ".") || g_str_equal(filename, "/")) {
+        g_free(filename);
+        filename = g_strdup("download");
+    }
+    const char *downloads_dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    if (!downloads_dir) downloads_dir = g_get_home_dir();
+    g_mkdir_with_parents(downloads_dir, 0700);
+    char *path = download_unique_path(downloads_dir, filename);
+    char *uri = g_filename_to_uri(path, NULL, NULL);
+    if (!uri) {
+        g_free(path);
+        g_free(filename);
+        webkit_download_cancel(download);
+        return;
+    }
+    webkit_download_set_allow_overwrite(download, FALSE);
+    webkit_download_set_destination(download, uri);
+
+    DownloadItem *item = g_new0(DownloadItem, 1);
+    item->browser = browser;
+    item->download = g_object_ref(download);
+    item->path = path;
+    item->filename = filename;
+    if (!browser->downloads)
+        browser->downloads = g_ptr_array_new_with_free_func(download_item_free);
+    g_ptr_array_add(browser->downloads, item);
+    item->url = g_strdup(download_uri ? download_uri : "");
+    persist_download_item(item);
+    g_signal_connect(download, "received-data",
+                     G_CALLBACK(download_received_data), item);
+    g_signal_connect(download, "finished", G_CALLBACK(download_finished), item);
+    g_signal_connect(download, "failed", G_CALLBACK(download_failed), item);
+    if (browser->downloads_list) {
+        GtkWidget *row = download_item_row_new(item);
+        gtk_list_box_append(GTK_LIST_BOX(browser->downloads_list), row);
+    }
+    gtk_label_set_text(GTK_LABEL(browser->status), "Download started");
+    g_free(uri);
+}
+
+
+static void reader_finished(GObject *object, GAsyncResult *result,
+                            gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    char *content = value ? jsc_value_to_string(value) : NULL;
+
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Reader");
+    gtk_window_set_default_size(GTK_WINDOW(window), 780, 860);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_margin_start(header, 28);
+    gtk_widget_set_margin_end(header, 28);
+    gtk_widget_set_margin_top(header, 22);
+    gtk_widget_set_margin_bottom(header, 14);
+
+    WebKitWebView *source_view = WEBKIT_WEB_VIEW(object);
+    const char *page_title = webkit_web_view_get_title(source_view);
+    const char *page_uri = webkit_web_view_get_uri(source_view);
+    GtkWidget *title = gtk_label_new(page_title && *page_title
+        ? page_title : "Reader view");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(title), TRUE);
+    PangoAttrList *title_attrs = pango_attr_list_new();
+    pango_attr_list_insert(title_attrs, pango_attr_scale_new(1.55f));
+    pango_attr_list_insert(title_attrs, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+    gtk_label_set_attributes(GTK_LABEL(title), title_attrs);
+    pango_attr_list_unref(title_attrs);
+    gtk_box_append(GTK_BOX(header), title);
+
+    GtkWidget *source = gtk_label_new(page_uri ? page_uri : "");
+    gtk_label_set_xalign(GTK_LABEL(source), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(source), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_selectable(GTK_LABEL(source), TRUE);
+    gtk_widget_add_css_class(source, "dim-label");
+    gtk_box_append(GTK_BOX(header), source);
+    gtk_box_append(GTK_BOX(root), header);
+
+    GtkWidget *separator = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_box_append(GTK_BOX(root), separator);
+
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *text = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(text), FALSE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(text), 34);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(text), 34);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(text), 26);
+    gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(text), 34);
+    gtk_text_view_set_pixels_above_lines(GTK_TEXT_VIEW(text), 5);
+    gtk_text_view_set_pixels_below_lines(GTK_TEXT_VIEW(text), 7);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)),
+        content && *content ? content :
+        (error ? error->message : "No readable article text was found."), -1);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), text);
+    gtk_box_append(GTK_BOX(root), scroll);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    gtk_window_present(GTK_WINDOW(window));
+
+    if (value) g_object_unref(value);
+    g_free(content);
+    g_clear_error(&error);
+}
+
+static void open_reader(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    const char *script =
+        "(()=>{"
+        "const bad='nav,header,footer,aside,form,button,dialog,[role=navigation],"
+        "[role=banner],[role=contentinfo],[aria-hidden=true],. 광고,.ad,.ads,"
+        ".advert,.advertisement,.sidebar,.comments,.cookie,.newsletter,.social';"
+        "const candidates=[...document.querySelectorAll('article,main,[role=main]')];"
+        "let root=candidates.sort((a,b)=>"
+        "(b.querySelectorAll('p').length*180+b.innerText.length)-"
+        "(a.querySelectorAll('p').length*180+a.innerText.length))[0]||document.body;"
+        "root=root.cloneNode(true);"
+        "root.querySelectorAll('script,style,noscript,svg,canvas,iframe,video,audio,"
+        "nav,header,footer,aside,form,button,[role=navigation],[role=banner],"
+        "[role=contentinfo],[aria-hidden=true],.ad,.ads,.advert,.advertisement,"
+        ".sidebar,.comments,.cookie,.newsletter,.social').forEach(e=>e.remove());"
+        "const out=[];const seen=new Set();"
+        "const nodes=root.querySelectorAll('h1,h2,h3,p,blockquote,li,pre');"
+        "for(const e of nodes){"
+        "const t=(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim();"
+        "if(!t||t.length<2||seen.has(t))continue;seen.add(t);"
+        "if(e.matches('h1'))out.push('\\n'+t.toUpperCase()+'\\n');"
+        "else if(e.matches('h2,h3'))out.push('\\n'+t+'\\n');"
+        "else if(e.matches('li'))out.push('• '+t);"
+        "else if(e.matches('blockquote'))out.push('“'+t+'”');"
+        "else out.push(t);"
+        "if(out.join('\\n').length>55000)break;"
+        "}"
+        "let text=out.join('\\n\\n').replace(/\\n{3,}/g,'\\n\\n').trim();"
+        "if(!text)text=(root.innerText||'').trim();"
+        "return text.slice(0,60000);"
+        "})()";
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
+                                        reader_finished, browser);
+}
+
+static void apply_element_rule(GtkButton *button, gpointer user_data) {
+    (void)button;
+    gpointer *data = user_data;
+    Browser *browser = data[0];
+    GtkWidget *entry = data[1];
+    const char *selector = gtk_editable_get_text(GTK_EDITABLE(entry));
+    if (!selector || !*selector || strlen(selector) > 512) return;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    WebKitUserContentManager *manager =
+        g_object_get_data(G_OBJECT(view), "content-manager");
+    if (!manager) return;
+    char *css = g_strdup_printf("%s { display:none !important; visibility:hidden !important; }", selector);
+    WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new(
+        css, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+    webkit_user_content_manager_add_style_sheet(manager, sheet);
+    webkit_user_style_sheet_unref(sheet);
+    g_free(css);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Element hiding rule applied to this tab");
+}
+
+static void show_element_hider(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Hide page element");
+    gtk_window_set_default_size(GTK_WINDOW(window), 460, 120);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "CSS selector, e.g. .sidebar");
+    GtkWidget *apply = gtk_button_new_with_label("Hide");
+    gpointer *data = g_new(gpointer, 2);
+    data[0] = browser;
+    data[1] = entry;
+    g_object_set_data_full(G_OBJECT(apply), "rule-data", data, g_free);
+    g_signal_connect(apply, "clicked", G_CALLBACK(apply_element_rule), data);
+    gtk_box_append(GTK_BOX(box), entry);
+    gtk_box_append(GTK_BOX(box), apply);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void install_privacy_tools(WebKitUserContentManager *manager) {
+    WebKitUserScript *script = webkit_user_script_new(
+        privacy_script, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(manager, script);
+    webkit_user_script_unref(script);
+
+}
+
+static void navigate(Browser *browser, const char *text) {
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    char *uri = normalise_address(browser, text);
+    webkit_web_view_load_uri(view, uri);
+    g_free(uri);
+}
+
+static void address_activate(GtkEntry *entry, Browser *browser) {
+    navigate(browser, gtk_editable_get_text(GTK_EDITABLE(entry)));
+    WebKitWebView *view = current_view(browser);
+    if (view) gtk_widget_grab_focus(GTK_WIDGET(view));
+}
+
+static void go_back(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view && webkit_web_view_can_go_back(view)) webkit_web_view_go_back(view);
+}
+
+static void go_forward(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view && webkit_web_view_can_go_forward(view)) webkit_web_view_go_forward(view);
+}
+
+static void reload_page(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view) webkit_web_view_reload(view);
+}
+
+static void add_tab(Browser *browser, const char *uri);
+static void new_private_tab(GtkButton *button, Browser *browser);
+
+static guint pinned_tab_count(Browser *browser) {
+    guint count = 0;
+    int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < pages; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "pinned"))) count++;
+    }
+    return count;
+}
+
+static void set_tab_pinned(WebKitWebView *view, gboolean pinned) {
+    Browser *browser = g_object_get_data(G_OBJECT(view), "browser");
+    if (!browser) return;
+    g_object_set_data(G_OBJECT(view), "pinned", GINT_TO_POINTER(pinned));
+    GtkWidget *button = g_object_get_data(G_OBJECT(view), "pin-button");
+    if (button) {
+        gtk_button_set_icon_name(GTK_BUTTON(button),
+                                 pinned ? "view-pin-symbolic" : "pin-symbolic");
+        gtk_widget_set_tooltip_text(button, pinned ? "Unpin tab" : "Pin tab");
+    }
+    int page = gtk_notebook_page_num(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view));
+    if (page >= 0) {
+        guint pinned_count = pinned_tab_count(browser);
+        int target = pinned ? (int)pinned_count - 1 : (int)pinned_count;
+        gtk_notebook_reorder_child(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view), target);
+    }
+    save_session(browser);
+}
+
+static void toggle_pin_tab(GtkButton *button, gpointer user_data) {
+    (void)button;
+    WebKitWebView *view = WEBKIT_WEB_VIEW(user_data);
+    gboolean pinned = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "pinned"));
+    set_tab_pinned(view, !pinned);
+}
+
+static void close_tab(GtkButton *button, gpointer user_data) {
+    (void)button;
+    WebKitWebView *view = WEBKIT_WEB_VIEW(user_data);
+    Browser *browser = g_object_get_data(G_OBJECT(view), "browser");
+    if (!browser) return;
+    int page = gtk_notebook_page_num(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view));
+    if (page >= 0) gtk_notebook_remove_page(GTK_NOTEBOOK(browser->tabs), page);
+    if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs)) == 0)
+        add_tab(browser, browser->use_homepage_new_tabs && browser->homepage && *browser->homepage
+        ? browser->homepage : "about:blank");
+    save_session(browser);
+}
+
+
+static void login_form_check_finished(GObject *object, GAsyncResult *result,
+                                      gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    if (value && jsc_value_to_boolean(value) &&
+        WEBKIT_WEB_VIEW(object) == current_view(browser))
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            "Login form detected — use the key icon to retrieve a saved login");
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+}
+
+static void page_load_changed(WebKitWebView *view, WebKitLoadEvent event,
+                              Browser *browser) {
+    if (event != WEBKIT_LOAD_FINISHED) return;
+    const char *uri = webkit_web_view_get_uri(view);
+    if (!uri || (!g_str_has_prefix(uri, "https://") &&
+                 !g_str_has_prefix(uri, "http://"))) return;
+    const char *script =
+        "(()=>Array.from(document.querySelectorAll('input[type=password]'))"
+        ".some(e=>e.offsetWidth>0&&e.offsetHeight>0&&!e.disabled))()";
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
+        login_form_check_finished, browser);
+}
+
+static WebKitNetworkSession *get_private_session(Browser *browser) {
+    if (!browser->private_session) {
+        browser->private_session = webkit_network_session_new_ephemeral();
+        g_signal_connect(browser->private_session, "download-started",
+                         G_CALLBACK(download_started), browser);
+    }
+    return browser->private_session;
+}
+
+static gboolean view_is_private(WebKitWebView *view) {
+    return view && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "private-tab"));
+}
+
+static void add_tab(Browser *browser, const char *uri) {
+    add_tab_full(browser, uri, FALSE);
+}
+
+typedef struct {
+    Browser *browser;
+    WebKitPermissionRequest *request;
+    GtkWidget *window;
+    char *origin;
+    char *permission_key;
+    gboolean private_tab;
+} PermissionPromptContext;
+
+static char *permission_group_for_origin(const char *origin) {
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, origin, -1);
+    char *group = g_strdup_printf("site-permissions-%s", hash);
+    g_free(hash);
+    return group;
+}
+
+static char *permission_display_name(const char *type_name) {
+    if (g_strrstr(type_name, "Geolocation")) return g_strdup("Location");
+    if (g_strrstr(type_name, "Notification")) return g_strdup("Notifications");
+    if (g_strrstr(type_name, "UserMedia")) return g_strdup("Camera / microphone");
+    if (g_strrstr(type_name, "Clipboard")) return g_strdup("Clipboard access");
+    if (g_strrstr(type_name, "DeviceInfo")) return g_strdup("Device information");
+    if (g_strrstr(type_name, "PointerLock")) return g_strdup("Pointer lock");
+    return g_strdup("Browser feature");
+}
+
+static void permission_prompt_finish(GtkButton *button, gpointer user_data) {
+    PermissionPromptContext *context = user_data;
+    gboolean allow = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "allow"));
+    if (allow) webkit_permission_request_allow(context->request);
+    else webkit_permission_request_deny(context->request);
+
+    if (!context->private_tab) {
+        char *group = permission_group_for_origin(context->origin);
+        g_key_file_set_string(context->browser->state, group, "origin",
+                              context->origin);
+        g_key_file_set_boolean(context->browser->state, group,
+                               context->permission_key, allow);
+        save_session(context->browser);
+        g_free(group);
+    }
+    gtk_window_destroy(GTK_WINDOW(context->window));
+    g_object_unref(context->request);
+    g_free(context->origin);
+    g_free(context->permission_key);
+    g_free(context);
+}
+
+static gboolean permission_prompt_window_close(GtkWindow *window,
+                                               PermissionPromptContext *context) {
+    (void)window;
+    webkit_permission_request_deny(context->request);
+    g_object_unref(context->request);
+    g_free(context->origin);
+    g_free(context->permission_key);
+    g_free(context);
+    return FALSE;
+}
+
+static gboolean permission_request(WebKitWebView *view,
+                                   WebKitPermissionRequest *request,
+                                   Browser *browser) {
+    const char *uri = webkit_web_view_get_uri(view);
+    GError *error = NULL;
+    GUri *parsed = uri ? g_uri_parse(uri, G_URI_FLAGS_PARSE_RELAXED, &error) : NULL;
+    const char *scheme = parsed ? g_uri_get_scheme(parsed) : NULL;
+    const char *host = parsed ? g_uri_get_host(parsed) : NULL;
+    if (!scheme || !host || !*host) {
+        webkit_permission_request_deny(request);
+        if (parsed) g_uri_unref(parsed);
+        g_clear_error(&error);
+        return TRUE;
+    }
+    char *origin = g_strdup_printf("%s://%s%s%d",
+        scheme, host, g_uri_get_port(parsed) > 0 ? ":" : "",
+        g_uri_get_port(parsed) > 0 ? g_uri_get_port(parsed) : 0);
+    if (g_uri_get_port(parsed) <= 0) {
+        g_free(origin);
+        origin = g_strdup_printf("%s://%s", scheme, host);
+    }
+    g_uri_unref(parsed);
+    g_clear_error(&error);
+
+    const char *type_name = G_OBJECT_TYPE_NAME(request);
+    char *group = permission_group_for_origin(origin);
+    gboolean private_tab = view_is_private(view);
+    if (!private_tab && g_key_file_has_key(browser->state, group, type_name, NULL)) {
+        gboolean allowed = g_key_file_get_boolean(browser->state, group,
+                                                   type_name, NULL);
+        if (allowed) webkit_permission_request_allow(request);
+        else webkit_permission_request_deny(request);
+        g_free(group);
+        g_free(origin);
+        return TRUE;
+    }
+    g_free(group);
+
+    char *feature = permission_display_name(type_name);
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Site permission request");
+    gtk_window_set_default_size(GTK_WINDOW(window), 420, 190);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 16);
+    gtk_widget_set_margin_end(root, 16);
+    gtk_widget_set_margin_top(root, 16);
+    gtk_widget_set_margin_bottom(root, 16);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    char *message = g_strdup_printf("%s is requesting %s.", origin, feature);
+    GtkWidget *label = gtk_label_new(message);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(root), label);
+    GtkWidget *hint = gtk_label_new(private_tab
+        ? "This decision will not be saved in private browsing."
+        : "Your choice will be remembered for this site.");
+    gtk_box_append(GTK_BOX(root), hint);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *deny = gtk_button_new_with_label("Deny");
+    GtkWidget *allow = gtk_button_new_with_label("Allow");
+    gtk_box_append(GTK_BOX(actions), deny);
+    gtk_box_append(GTK_BOX(actions), allow);
+    gtk_box_append(GTK_BOX(root), actions);
+
+    PermissionPromptContext *context = g_new0(PermissionPromptContext, 1);
+    context->browser = browser;
+    context->request = g_object_ref(request);
+    context->window = window;
+    context->origin = origin;
+    context->permission_key = g_strdup(type_name);
+    context->private_tab = private_tab;
+    g_object_set_data(G_OBJECT(deny), "allow", GINT_TO_POINTER(FALSE));
+    g_object_set_data(G_OBJECT(allow), "allow", GINT_TO_POINTER(TRUE));
+    g_signal_connect(deny, "clicked", G_CALLBACK(permission_prompt_finish), context);
+    g_signal_connect(allow, "clicked", G_CALLBACK(permission_prompt_finish), context);
+    g_signal_connect(window, "close-request",
+                     G_CALLBACK(permission_prompt_window_close), context);
+    gtk_window_present(GTK_WINDOW(window));
+    g_free(message);
+    g_free(feature);
+    return TRUE;
+}
+
+static void popup_setting_toggled(GtkCheckButton *button, Browser *browser) {
+    browser->allow_popups = gtk_check_button_get_active(button);
+    g_key_file_set_boolean(browser->state, "settings", "allow-popups",
+                           browser->allow_popups);
+    save_session(browser);
+    gtk_label_set_text(GTK_LABEL(browser->status), browser->allow_popups
+        ? "Pop-ups are allowed in new tabs" : "Pop-ups are blocked");
+}
+
+typedef struct {
+    Browser *browser;
+    char *group;
+    GtkWidget *row;
+} SitePermissionRowContext;
+
+static void site_permission_row_context_free(gpointer data) {
+    SitePermissionRowContext *context = data;
+    if (!context) return;
+    g_free(context->group);
+    g_free(context);
+}
+
+static void forget_site_permissions(GtkButton *button, gpointer user_data) {
+    (void)button;
+    SitePermissionRowContext *context = user_data;
+    g_key_file_remove_group(context->browser->state, context->group, NULL);
+    save_session(context->browser);
+    gtk_label_set_text(GTK_LABEL(context->browser->status),
+                       "Saved permissions forgotten for this site");
+    GtkWidget *parent = gtk_widget_get_parent(context->row);
+    if (parent && GTK_IS_LIST_BOX(parent))
+        gtk_list_box_remove(GTK_LIST_BOX(parent), context->row);
+}
+
+static void clear_site_permissions(GtkButton *button, Browser *browser) {
+    (void)button;
+    gsize count = 0;
+    char **groups = g_key_file_get_groups(browser->state, &count);
+    for (gsize i = 0; groups && i < count; i++)
+        if (g_str_has_prefix(groups[i], "site-permissions-"))
+            g_key_file_remove_group(browser->state, groups[i], NULL);
+    g_strfreev(groups);
+    save_session(browser);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Saved site permissions cleared");
+}
+
+static void show_site_permissions(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Site permissions");
+    gtk_window_set_default_size(GTK_WINDOW(window), 560, 460);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    GtkWidget *popups = gtk_check_button_new_with_label(
+        "Allow websites to open pop-ups in new tabs");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(popups), browser->allow_popups);
+    g_signal_connect(popups, "toggled", G_CALLBACK(popup_setting_toggled), browser);
+    gtk_box_append(GTK_BOX(root), popups);
+    gtk_box_append(GTK_BOX(root), gtk_label_new(
+        "Stored site permissions (location, notifications, camera and microphone, and other WebKit requests):"));
+
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(root), scroll);
+
+    gsize count = 0;
+    char **groups = g_key_file_get_groups(browser->state, &count);
+    for (gsize i = 0; groups && i < count; i++) {
+        if (!g_str_has_prefix(groups[i], "site-permissions-")) continue;
+        char *origin = g_key_file_get_string(browser->state, groups[i], "origin", NULL);
+        if (!origin) continue;
+        gsize keys_count = 0;
+        char **keys = g_key_file_get_keys(browser->state, groups[i], &keys_count, NULL);
+        GString *summary = g_string_new(NULL);
+        for (gsize k = 0; keys && k < keys_count; k++) {
+            if (g_str_equal(keys[k], "origin")) continue;
+            gboolean allowed = g_key_file_get_boolean(browser->state,
+                groups[i], keys[k], NULL);
+            char *feature = permission_display_name(keys[k]);
+            if (summary->len) g_string_append(summary, " · ");
+            g_string_append_printf(summary, "%s: %s", feature,
+                                   allowed ? "Allowed" : "Denied");
+            g_free(feature);
+        }
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        GtkWidget *site = gtk_label_new(origin);
+        gtk_label_set_xalign(GTK_LABEL(site), 0.0f);
+        gtk_widget_add_css_class(site, "heading");
+        GtkWidget *details = gtk_label_new(summary->str);
+        gtk_label_set_xalign(GTK_LABEL(details), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(details), TRUE);
+        gtk_box_append(GTK_BOX(row), site);
+        gtk_box_append(GTK_BOX(row), details);
+        GtkWidget *row_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget *forget = gtk_button_new_with_label("Forget site");
+        gtk_widget_set_halign(row_actions, GTK_ALIGN_END);
+        gtk_box_append(GTK_BOX(row_actions), forget);
+        gtk_box_append(GTK_BOX(row), row_actions);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+        SitePermissionRowContext *row_context = g_new0(SitePermissionRowContext, 1);
+        row_context->browser = browser;
+        row_context->group = g_strdup(groups[i]);
+        row_context->row = row;
+        g_object_set_data_full(G_OBJECT(forget), "site-permission-context",
+                               row_context, site_permission_row_context_free);
+        g_signal_connect(forget, "clicked",
+                         G_CALLBACK(forget_site_permissions), row_context);
+        g_string_free(summary, TRUE);
+        g_strfreev(keys);
+        g_free(origin);
+    }
+    g_strfreev(groups);
+    GtkWidget *clear = gtk_button_new_with_label("Clear saved site permissions");
+    gtk_box_append(GTK_BOX(root), clear);
+    g_signal_connect(clear, "clicked", G_CALLBACK(clear_site_permissions), browser);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static WebKitWebView *create_popup(WebKitWebView *parent, WebKitNavigationAction *action,
+                                   Browser *browser) {
+    (void)action;
+    if (!browser->allow_popups) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Pop-up blocked");
+        return NULL;
+    }
+    gboolean private_tab = view_is_private(parent);
+    add_tab_full(browser, "about:blank", private_tab);
+    return current_view(browser);
+}
+
+static gboolean handle_pdf_response(WebKitWebView *view,
+                                      WebKitPolicyDecision *decision,
+                                      WebKitPolicyDecisionType type,
+                                      Browser *browser) {
+    if (type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return FALSE;
+    WebKitResponsePolicyDecision *response =
+        WEBKIT_RESPONSE_POLICY_DECISION(decision);
+    if (!webkit_response_policy_decision_is_main_frame_main_resource(response))
+        return FALSE;
+    WebKitURIResponse *uri_response =
+        webkit_response_policy_decision_get_response(response);
+    const char *mime = uri_response
+        ? webkit_uri_response_get_mime_type(uri_response) : NULL;
+    gboolean is_pdf = mime &&
+        (g_ascii_strcasecmp(mime, "application/pdf") == 0 ||
+         g_ascii_strcasecmp(mime, "application/x-pdf") == 0);
+    if (!is_pdf || webkit_response_policy_decision_is_mime_type_supported(response))
+        return FALSE;
+
+    webkit_policy_decision_download(decision);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+        "This WebKit build cannot display the PDF; downloading it instead");
+    (void)view;
+    return TRUE;
+}
+
+
+static char **extension_json_string_array(JsonObject *object, const char *key) {
+    if (!json_object_has_member(object, key)) return NULL;
+    JsonNode *node = json_object_get_member(object, key);
+    if (!JSON_NODE_HOLDS_ARRAY(node)) return NULL;
+    JsonArray *array = json_node_get_array(node);
+    guint count = json_array_get_length(array);
+    char **values = g_new0(char *, count + 1);
+    for (guint i = 0; i < count; i++) {
+        const char *value = json_array_get_string_element(array, i);
+        if (!value) {
+            g_strfreev(values);
+            return NULL;
+        }
+        values[i] = g_strdup(value);
+    }
+    return values;
+}
+
+static char *extension_load_resource(const char *root, const char *relative) {
+    if (!relative || !*relative || g_path_is_absolute(relative)) return NULL;
+    char **parts = g_strsplit(relative, "/", -1);
+    gboolean safe = TRUE;
+    for (guint i = 0; parts[i]; i++)
+        if (!*parts[i] || g_str_equal(parts[i], ".") ||
+            g_str_equal(parts[i], "..") || strchr(parts[i], '\\'))
+            safe = FALSE;
+    g_strfreev(parts);
+    if (!safe) return NULL;
+
+    char *path = g_build_filename(root, relative, NULL);
+    GFile *file = g_file_new_for_path(path);
+    gboolean regular = g_file_query_file_type(
+        file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) == G_FILE_TYPE_REGULAR;
+    g_object_unref(file);
+    char *contents = NULL;
+    gsize length = 0;
+    if (!regular || !g_file_get_contents(path, &contents, &length, NULL) ||
+        length > 2 * 1024 * 1024 || !g_utf8_validate(contents, (gssize)length, NULL)) {
+        g_free(contents);
+        contents = NULL;
+    }
+    g_free(path);
+    return contents;
+}
+
+static char *extension_json_string_literal(const char *value) {
+    JsonBuilder *builder = json_builder_new();
+    json_builder_begin_array(builder);
+    json_builder_add_string_value(builder, value ? value : "");
+    json_builder_end_array(builder);
+    JsonGenerator *generator = json_generator_new();
+    JsonNode *node = json_builder_get_root(builder);
+    json_generator_set_root(generator, node);
+    char *array_json = json_generator_to_data(generator, NULL);
+    char *literal = array_json && array_json[0] == '['
+        ? g_strndup(array_json + 1, strlen(array_json) - 2) : g_strdup("\"\"");
+    g_free(array_json);
+    json_node_free(node);
+    g_object_unref(generator);
+    g_object_unref(builder);
+    return literal;
+}
+
+static char *extension_runtime_bootstrap(const char *extension_id,
+                                         const char *manifest_json) {
+    char *id_literal = extension_json_string_literal(extension_id);
+    char *manifest_literal = g_strdup(manifest_json ? manifest_json : "{}");
+    char *bridge_name = g_strdup_printf("searchExtensionBridge_%s", extension_id);
+    char *bridge_literal = extension_json_string_literal(bridge_name);
+    char *script = g_strdup_printf(
+        "(()=>{const id=%s;const manifest=%s;const bridgeName=%s;"
+        "const bridge=()=>window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers[bridgeName];"
+        "const changed=[];const messageListeners=[];"
+        "const storageCall=(op,payload={})=>{const h=bridge();if(!h)return Promise.reject(new Error('Extension storage bridge unavailable'));"
+        "return h.postMessage(Object.assign({op},payload)).then(r=>{if(!r||!r.ok)throw new Error(r&&r.error||'Extension storage failed');"
+        "if(r.changes&&Object.keys(r.changes).length)changed.slice().forEach(fn=>{try{fn(r.changes,'local')}catch(e){}});return r.value||{};});};"
+        "const local=Object.freeze({get:keys=>storageCall('get',{keys:keys==null?null:typeof keys==='string'?keys:Array.isArray(keys)?keys:Object.keys(keys)}).then(v=>{if(keys&&typeof keys==='object'&&!Array.isArray(keys))for(const k of Object.keys(keys))if(!(k in v))v[k]=keys[k];return v;}),"
+        "set:items=>storageCall('set',{items}),remove:keys=>storageCall('remove',{keys}),clear:()=>storageCall('clear')});"
+        "const storage=Object.freeze({local,onChanged:Object.freeze({addListener:fn=>{if(typeof fn==='function')changed.push(fn)},removeListener:fn=>{const i=changed.indexOf(fn);if(i>=0)changed.splice(i,1)}})});"
+        "const nativeCall=(op,payload={})=>{const h=bridge();if(!h)return Promise.reject(new Error('Extension bridge unavailable'));"
+        "return h.postMessage(Object.assign({op},payload)).then(r=>{if(!r||!r.ok)throw new Error(r&&r.error||'Extension request failed');return r.value||{};});};"
+        "const onMessage={addListener:fn=>{if(typeof fn==='function'&&!messageListeners.includes(fn))messageListeners.push(fn)},removeListener:fn=>{const i=messageListeners.indexOf(fn);if(i>=0)messageListeners.splice(i,1)},hasListener:fn=>messageListeners.includes(fn),hasListeners:()=>messageListeners.length>0};"
+        "const dispatchMessage=(message,sender)=>{for(const fn of messageListeners.slice()){try{const result=fn(message,sender||{id},()=>{});if(result&&typeof result.then==='function')result.catch(()=>{});}catch(e){}}};"
+        "const runtime={id,getManifest:()=>JSON.parse(JSON.stringify(manifest)),onMessage,_dispatchMessage:dispatchMessage,"
+        "sendMessage:message=>nativeCall('runtime-sendMessage',{message}).then(()=>undefined)};"
+        "const api={runtime};if(Array.isArray(manifest.permissions)&&manifest.permissions.includes('storage'))api.storage=storage;"
+        "if(Array.isArray(manifest.permissions)&&manifest.permissions.includes('tabs'))api.tabs=Object.freeze({"
+        "query:queryInfo=>nativeCall('tabs-query',{queryInfo:queryInfo||{}}).then(v=>v.tabs||[]),"
+        "getCurrent:()=>nativeCall('tabs-getCurrent').then(v=>v.tab),"
+        "create:createProperties=>nativeCall('tabs-create',createProperties||{}).then(v=>v.tab),"
+        "update:(tabId,properties)=>nativeCall('tabs-update',{tabId,properties:properties||{}}).then(v=>v.tab),"
+        "remove:tabId=>nativeCall('tabs-remove',{tabId}),"
+        "sendMessage:(tabId,message)=>nativeCall('tabs-sendMessage',{tabId,message}).then(()=>undefined)});"
+        "if(!globalThis.chrome)Object.defineProperty(globalThis,'chrome',{value:api,configurable:false});"
+        "if(!globalThis.browser)Object.defineProperty(globalThis,'browser',{value:api,configurable:false});"
+        "})();", id_literal, manifest_literal, bridge_literal);
+    g_free(id_literal);
+    g_free(manifest_literal);
+    g_free(bridge_literal);
+    g_free(bridge_name);
+    return script;
+}
+
+
+typedef struct {
+    Browser *browser;
+    WebKitWebView *source_view;
+    char *extension_id;
+    gboolean storage_permission;
+    gboolean tabs_permission;
+} ExtensionBridgeContext;
+
+static void extension_bridge_context_free(gpointer data) {
+    ExtensionBridgeContext *context = data;
+    if (!context) return;
+    g_free(context->extension_id);
+    g_free(context);
+}
+
+static void extension_bridge_context_closure_free(gpointer data, GClosure *closure) {
+    (void)closure;
+    extension_bridge_context_free(data);
+}
+
+static JsonObject *extension_storage_load(Browser *browser, const char *extension_id) {
+    char *directory = g_build_filename(browser->data_dir, "extensions-storage", NULL);
+    char *path = g_strdup_printf("%s/%s.json", directory, extension_id);
+    JsonObject *object = json_object_new();
+    char *contents = NULL;
+    gsize length = 0;
+    if (g_file_get_contents(path, &contents, &length, NULL) &&
+        length <= 5 * 1024 * 1024) {
+        JsonParser *parser = json_parser_new();
+        if (json_parser_load_from_data(parser, contents, (gssize)length, NULL) &&
+            JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+            json_object_unref(object);
+            object = json_object_ref(json_node_get_object(json_parser_get_root(parser)));
+        }
+        g_object_unref(parser);
+    }
+    g_free(contents);
+    g_free(path);
+    g_free(directory);
+    return object;
+}
+
+static gboolean extension_storage_save(Browser *browser, const char *extension_id,
+                                       JsonObject *object) {
+    char *directory = g_build_filename(browser->data_dir, "extensions-storage", NULL);
+    char *path = g_strdup_printf("%s/%s.json", directory, extension_id);
+    gboolean ok = g_mkdir_with_parents(directory, 0700) == 0;
+    if (ok) g_chmod(directory, 0700);
+    JsonNode *root = json_node_new(JSON_NODE_OBJECT);
+    json_node_set_object(root, object);
+    JsonGenerator *generator = json_generator_new();
+    json_generator_set_root(generator, root);
+    char *contents = json_generator_to_data(generator, NULL);
+    if (ok && contents && strlen(contents) <= 5 * 1024 * 1024)
+        ok = g_file_set_contents(path, contents, -1, NULL);
+    else if (ok) ok = FALSE;
+    if (ok) ok = g_chmod(path, 0600) == 0;
+    g_free(contents);
+    g_object_unref(generator);
+    json_node_free(root);
+    g_free(path);
+    g_free(directory);
+    return ok;
+}
+
+static void extension_storage_reply(JSCValue *message, WebKitScriptMessageReply *reply,
+                                    const char *json) {
+    JSCContext *context = jsc_value_get_context(message);
+    JSCValue *result = jsc_value_new_from_json(context, json ? json : "{\"ok\":false}");
+    if (result) {
+        webkit_script_message_reply_return_value(reply, result);
+        g_object_unref(result);
+    } else {
+        webkit_script_message_reply_return_error_message(reply, "Invalid extension storage response");
+    }
+}
+
+static JsonObject *extension_tab_info(Browser *browser, WebKitWebView *view) {
+    JsonObject *tab = json_object_new();
+    json_object_set_int_member(tab, "id",
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "tab-id")));
+    const char *uri = webkit_web_view_get_uri(view);
+    const char *title = webkit_web_view_get_title(view);
+    json_object_set_string_member(tab, "url", uri ? uri : "");
+    json_object_set_string_member(tab, "title", title ? title : "");
+    json_object_set_boolean_member(tab, "active", view == current_view(browser));
+    json_object_set_int_member(tab, "index",
+        gtk_notebook_page_num(GTK_NOTEBOOK(browser->tabs), GTK_WIDGET(view)));
+    return tab;
+}
+
+
+static void register_extension_bridge(Browser *browser,
+                                      WebKitUserContentManager *manager,
+                                      const char *extension_id,
+                                      gboolean storage_permission,
+                                      gboolean tabs_permission);
+
+typedef struct {
+    gint refs;
+    Browser *browser;
+    char *extension_id;
+    GPtrArray *scripts;
+    guint next_script;
+    char *bootstrap;
+    gboolean started;
+} ExtensionBackground;
+
+static ExtensionBackground *extension_background_ref(ExtensionBackground *background) {
+    g_atomic_int_inc(&background->refs);
+    return background;
+}
+
+static void extension_background_unref(gpointer data) {
+    ExtensionBackground *background = data;
+    if (!background || !g_atomic_int_dec_and_test(&background->refs)) return;
+    g_free(background->extension_id);
+    g_free(background->bootstrap);
+    g_ptr_array_unref(background->scripts);
+    g_free(background);
+}
+
+static void extension_background_evaluate_next(ExtensionBackground *background);
+
+static void extension_background_script_finished(GObject *object,
+                                                   GAsyncResult *result,
+                                                   gpointer user_data) {
+    ExtensionBackground *background = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    if (!value && error)
+        g_warning("Extension %s background script failed: %s",
+                  background->extension_id, error->message);
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+    background->next_script++;
+    extension_background_evaluate_next(background);
+    extension_background_unref(background);
+}
+
+static void extension_background_evaluate_next(ExtensionBackground *background) {
+    if (background->next_script >= background->scripts->len) return;
+    const char *source = g_ptr_array_index(background->scripts,
+                                            background->next_script);
+    WebKitWebView *view = g_hash_table_lookup(background->browser->extension_backgrounds,
+                                               background->extension_id);
+    if (!view) return;
+    webkit_web_view_evaluate_javascript(view, source, -1,
+        background->extension_id, NULL, NULL,
+        extension_background_script_finished,
+        extension_background_ref(background));
+}
+
+static void extension_background_bootstrap_finished(GObject *object,
+                                                      GAsyncResult *result,
+                                                      gpointer user_data) {
+    ExtensionBackground *background = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    if (!value && error)
+        g_warning("Extension %s background runtime failed: %s",
+                  background->extension_id, error->message);
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+    extension_background_evaluate_next(background);
+    extension_background_unref(background);
+}
+
+static void extension_background_load_changed(WebKitWebView *view,
+                                               WebKitLoadEvent event,
+                                               gpointer user_data) {
+    (void)view;
+    ExtensionBackground *background = user_data;
+    if (event != WEBKIT_LOAD_FINISHED || background->started) return;
+    background->started = TRUE;
+    WebKitWebView *background_view = g_hash_table_lookup(
+        background->browser->extension_backgrounds, background->extension_id);
+    if (!background_view) return;
+    webkit_web_view_evaluate_javascript(background_view, background->bootstrap, -1,
+        background->extension_id, NULL, NULL,
+        extension_background_bootstrap_finished,
+        extension_background_ref(background));
+}
+
+static void ensure_extension_background(Browser *browser,
+                                        WebKitWebView *view,
+                                        const char *extension_id,
+                                        JsonObject *manifest,
+                                        const char *manifest_json,
+                                        const char *extension_root,
+                                        gboolean storage_permission,
+                                        gboolean tabs_permission) {
+    (void)view;
+    if (!browser->extension_backgrounds ||
+        g_hash_table_contains(browser->extension_backgrounds, extension_id) ||
+        !json_object_has_member(manifest, "background")) return;
+    JsonNode *background_node = json_object_get_member(manifest, "background");
+    if (!JSON_NODE_HOLDS_OBJECT(background_node)) return;
+    JsonObject *background_manifest = json_node_get_object(background_node);
+    JsonNode *scripts_node = json_object_get_member(background_manifest, "scripts");
+    if (!scripts_node || !JSON_NODE_HOLDS_ARRAY(scripts_node)) return;
+
+    ExtensionBackground *background = g_new0(ExtensionBackground, 1);
+    background->refs = 1;
+    background->browser = browser;
+    background->extension_id = g_strdup(extension_id);
+    background->scripts = g_ptr_array_new_with_free_func(g_free);
+    background->bootstrap = extension_runtime_bootstrap(extension_id, manifest_json);
+    JsonArray *script_array = json_node_get_array(scripts_node);
+    for (guint i = 0; i < json_array_get_length(script_array); i++) {
+        JsonNode *script_node = json_array_get_element(script_array, i);
+        if (!JSON_NODE_HOLDS_VALUE(script_node) ||
+            json_node_get_value_type(script_node) != G_TYPE_STRING) continue;
+        const char *relative_path = json_node_get_string(script_node);
+        char *source = extension_load_resource(extension_root, relative_path);
+        if (source) g_ptr_array_add(background->scripts, source);
+    }
+    if (background->scripts->len == 0) {
+        extension_background_unref(background);
+        return;
+    }
+
+    WebKitUserContentManager *manager = webkit_user_content_manager_new();
+    WebKitWebView *background_view = WEBKIT_WEB_VIEW(g_object_new(
+        WEBKIT_TYPE_WEB_VIEW,
+        "user-content-manager", manager,
+        "network-session", browser->network_session,
+        NULL));
+    g_object_ref_sink(background_view);
+    g_object_set_data(G_OBJECT(manager), "browser-view", background_view);
+    register_extension_bridge(browser, manager, extension_id,
+                              storage_permission, tabs_permission);
+    g_object_unref(manager);
+    g_hash_table_insert(browser->extension_backgrounds,
+                        g_strdup(extension_id), background_view);
+    g_signal_connect(background_view, "load-changed",
+        G_CALLBACK(extension_background_load_changed), background);
+    g_object_set_data_full(G_OBJECT(background_view), "extension-background",
+                           background, extension_background_unref);
+    webkit_web_view_load_uri(background_view, "about:blank");
+}
+
+static gboolean extension_storage_message(WebKitUserContentManager *manager,
+                                          JSCValue *message,
+                                          WebKitScriptMessageReply *reply,
+                                          gpointer user_data) {
+    (void)manager;
+    ExtensionBridgeContext *context = user_data;
+    char *payload = jsc_value_to_json(message, 0);
+    JsonParser *parser = json_parser_new();
+    if (!payload || strlen(payload) > 5 * 1024 * 1024 ||
+        !json_parser_load_from_data(parser, payload, -1, NULL) ||
+        !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+        extension_storage_reply(message, reply, "{\"ok\":false,\"error\":\"invalid-message\"}");
+        g_free(payload);
+        g_object_unref(parser);
+        return TRUE;
+    }
+    JsonObject *request = json_node_get_object(json_parser_get_root(parser));
+    const char *operation = json_object_has_member(request, "op")
+        ? json_object_get_string_member(request, "op") : "";
+    JsonObject *store = extension_storage_load(context->browser, context->extension_id);
+    JsonObject *changes = json_object_new();
+    JsonObject *values = json_object_new();
+    gboolean changed = FALSE;
+    gboolean ok = TRUE;
+
+    gboolean storage_operation = g_str_equal(operation, "get") ||
+        g_str_equal(operation, "set") || g_str_equal(operation, "remove") ||
+        g_str_equal(operation, "clear");
+    gboolean tabs_operation = g_str_has_prefix(operation, "tabs-");
+    if ((storage_operation && !context->storage_permission) ||
+        (tabs_operation && !context->tabs_permission)) {
+        extension_storage_reply(message, reply,
+            "{\"ok\":false,\"error\":\"permission-not-granted\"}");
+        json_object_unref(store);
+        json_object_unref(changes);
+        json_object_unref(values);
+        g_object_unref(parser);
+        g_free(payload);
+        return TRUE;
+    }
+
+    if (g_str_equal(operation, "tabs-create")) {
+        int previous_page = gtk_notebook_get_current_page(
+            GTK_NOTEBOOK(context->browser->tabs));
+        const char *uri = "about:blank";
+        JsonNode *url_node = json_object_get_member(request, "url");
+        if (url_node && JSON_NODE_HOLDS_VALUE(url_node) &&
+            json_node_get_value_type(url_node) == G_TYPE_STRING)
+            uri = json_node_get_string(url_node);
+        gboolean make_active = !json_object_has_member(request, "active") ||
+            json_object_get_boolean_member(request, "active");
+        char *normalised = normalise_address(context->browser, uri);
+        add_tab_full(context->browser, normalised, FALSE);
+        g_free(normalised);
+        if (!make_active && previous_page >= 0)
+            gtk_notebook_set_current_page(GTK_NOTEBOOK(context->browser->tabs),
+                                          previous_page);
+        WebKitWebView *created = current_view(context->browser);
+        if (created) json_object_set_object_member(values, "tab",
+            extension_tab_info(context->browser, created));
+        save_session(context->browser);
+    } else if (g_str_equal(operation, "tabs-update")) {
+        int tab_id = json_object_get_int_member(request, "tabId");
+        WebKitWebView *target = NULL;
+        for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+            WebKitWebView *candidate = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                GTK_NOTEBOOK(context->browser->tabs), i));
+            if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(candidate), "tab-id")) == tab_id) {
+                target = candidate;
+                break;
+            }
+        }
+        JsonNode *properties_node = json_object_get_member(request, "properties");
+        if (target && properties_node && JSON_NODE_HOLDS_OBJECT(properties_node)) {
+            JsonObject *properties = json_node_get_object(properties_node);
+            if (json_object_has_member(properties, "url")) {
+                const char *uri = json_object_get_string_member(properties, "url");
+                char *normalised = normalise_address(context->browser, uri);
+                webkit_web_view_load_uri(target, normalised);
+                g_free(normalised);
+            }
+            if (json_object_has_member(properties, "active") &&
+                json_object_get_boolean_member(properties, "active")) {
+                int page = gtk_notebook_page_num(GTK_NOTEBOOK(context->browser->tabs),
+                                                  GTK_WIDGET(target));
+                if (page >= 0) gtk_notebook_set_current_page(
+                    GTK_NOTEBOOK(context->browser->tabs), page);
+            }
+            json_object_set_object_member(values, "tab",
+                extension_tab_info(context->browser, target));
+            save_session(context->browser);
+        } else ok = FALSE;
+    } else if (g_str_equal(operation, "tabs-remove")) {
+        int tab_id = json_object_get_int_member(request, "tabId");
+        WebKitWebView *target = NULL;
+        for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+            WebKitWebView *candidate = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                GTK_NOTEBOOK(context->browser->tabs), i));
+            if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(candidate), "tab-id")) == tab_id) {
+                target = candidate;
+                break;
+            }
+        }
+        if (target && !view_is_private(target)) {
+            int page = gtk_notebook_page_num(GTK_NOTEBOOK(context->browser->tabs),
+                                              GTK_WIDGET(target));
+            if (page >= 0) gtk_notebook_remove_page(
+                GTK_NOTEBOOK(context->browser->tabs), page);
+            if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)) == 0)
+                add_tab(context->browser, "about:blank");
+            save_session(context->browser);
+        } else ok = FALSE;
+    } else if (g_str_equal(operation, "tabs-query")) {
+        JsonArray *tabs = json_array_new();
+        JsonObject *query = json_object_has_member(request, "queryInfo")
+            ? json_object_get_object_member(request, "queryInfo") : NULL;
+        gboolean has_active_filter = query && json_object_has_member(query, "active");
+        gboolean active_filter = has_active_filter &&
+            json_object_get_boolean_member(query, "active");
+        for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+            WebKitWebView *view = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                GTK_NOTEBOOK(context->browser->tabs), i));
+            if (!view || view_is_private(view)) continue;
+            gboolean active = view == current_view(context->browser);
+            if (has_active_filter && active != active_filter) continue;
+            json_array_add_object_element(tabs,
+                extension_tab_info(context->browser, view));
+        }
+        json_object_set_array_member(values, "tabs", tabs);
+    } else if (g_str_equal(operation, "tabs-getCurrent")) {
+        WebKitWebView *view = context->source_view;
+        if (view && !view_is_private(view) &&
+            gtk_notebook_page_num(GTK_NOTEBOOK(context->browser->tabs),
+                                  GTK_WIDGET(view)) >= 0) {
+            JsonObject *tab = json_object_new();
+            json_object_set_int_member(tab, "id",
+                GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "tab-id")));
+            const char *uri = webkit_web_view_get_uri(view);
+            const char *title = webkit_web_view_get_title(view);
+            json_object_set_string_member(tab, "url", uri ? uri : "");
+            json_object_set_string_member(tab, "title", title ? title : "");
+            json_object_set_boolean_member(tab, "active",
+                view == current_view(context->browser));
+            json_object_set_object_member(values, "tab", tab);
+        }
+    } else if (g_str_equal(operation, "tabs-sendMessage") ||
+               g_str_equal(operation, "runtime-sendMessage")) {
+        JsonNode *message_node = json_object_get_member(request, "message");
+        if (message_node) {
+            JsonGenerator *message_generator = json_generator_new();
+            json_generator_set_root(message_generator, message_node);
+            char *message_json = json_generator_to_data(message_generator, NULL);
+            int target_id = json_object_has_member(request, "tabId")
+                ? json_object_get_int_member(request, "tabId") : -1;
+            WebKitWebView *background_target = g_hash_table_lookup(
+                context->browser->extension_backgrounds, context->extension_id);
+            gboolean runtime_from_background =
+                g_str_equal(operation, "runtime-sendMessage") &&
+                background_target == context->source_view;
+            int sender_id = context->source_view
+                ? GPOINTER_TO_INT(g_object_get_data(G_OBJECT(context->source_view), "tab-id")) : -1;
+            JsonObject *sender = json_object_new();
+            json_object_set_int_member(sender, "id", sender_id);
+            JsonNode *sender_node = json_node_new(JSON_NODE_OBJECT);
+            json_node_take_object(sender_node, sender);
+            JsonGenerator *sender_generator = json_generator_new();
+            json_generator_set_root(sender_generator, sender_node);
+            char *sender_json = json_generator_to_data(sender_generator, NULL);
+            for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(context->browser->tabs)); i++) {
+                WebKitWebView *target = WEBKIT_WEB_VIEW(gtk_notebook_get_nth_page(
+                    GTK_NOTEBOOK(context->browser->tabs), i));
+                if (!target || view_is_private(target)) continue;
+                if (g_str_equal(operation, "runtime-sendMessage") &&
+                    !runtime_from_background) continue;
+                int id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(target), "tab-id"));
+                if (g_str_equal(operation, "tabs-sendMessage") && id != target_id) continue;
+                char *script = g_strdup_printf(
+                    "(()=>{const r=globalThis.chrome&&globalThis.chrome.runtime;"
+                    "if(r&&typeof r._dispatchMessage==='function')r._dispatchMessage(%s,{tab:%s});})();",
+                    message_json ? message_json : "null", sender_json ? sender_json : "{}");
+                webkit_web_view_evaluate_javascript(target, script, -1,
+                    context->extension_id, NULL, NULL, NULL, NULL);
+                g_free(script);
+            }
+            if (g_str_equal(operation, "runtime-sendMessage")) {
+                WebKitWebView *background_view = g_hash_table_lookup(
+                    context->browser->extension_backgrounds, context->extension_id);
+                if (background_view && background_view != context->source_view) {
+                    char *script = g_strdup_printf(
+                        "(()=>{const r=globalThis.chrome&&globalThis.chrome.runtime;"
+                        "if(r&&typeof r._dispatchMessage==='function')r._dispatchMessage(%s,{tab:%s});})();",
+                        message_json ? message_json : "null",
+                        sender_json ? sender_json : "{}");
+                    webkit_web_view_evaluate_javascript(background_view, script, -1,
+                        context->extension_id, NULL, NULL, NULL, NULL);
+                    g_free(script);
+                }
+            }
+            g_free(sender_json);
+            g_object_unref(sender_generator);
+            json_node_free(sender_node);
+            g_free(message_json);
+            g_object_unref(message_generator);
+        } else {
+            ok = FALSE;
+        }
+    } else if (g_str_equal(operation, "get")) {
+        JsonNode *keys = json_object_get_member(request, "keys");
+        if (!keys || JSON_NODE_HOLDS_NULL(keys)) {
+            GList *members = json_object_get_members(store);
+            for (GList *item = members; item; item = item->next) {
+                const char *key = item->data;
+                json_object_set_member(values, key,
+                    json_node_copy(json_object_get_member(store, key)));
+            }
+            g_list_free(members);
+        } else if (JSON_NODE_HOLDS_VALUE(keys) &&
+                   json_node_get_value_type(keys) == G_TYPE_STRING) {
+            const char *key = json_node_get_string(keys);
+            JsonNode *value = json_object_get_member(store, key);
+            if (value) json_object_set_member(values, key, json_node_copy(value));
+        } else if (JSON_NODE_HOLDS_ARRAY(keys)) {
+            JsonArray *array = json_node_get_array(keys);
+            for (guint i = 0; i < json_array_get_length(array); i++) {
+                JsonNode *item = json_array_get_element(array, i);
+                if (!JSON_NODE_HOLDS_VALUE(item) ||
+                    json_node_get_value_type(item) != G_TYPE_STRING) continue;
+                const char *key = json_node_get_string(item);
+                JsonNode *value = json_object_get_member(store, key);
+                if (value) json_object_set_member(values, key, json_node_copy(value));
+            }
+        } else {
+            ok = FALSE;
+        }
+    } else if (g_str_equal(operation, "set")) {
+        JsonNode *items_node = json_object_get_member(request, "items");
+        if (!items_node || !JSON_NODE_HOLDS_OBJECT(items_node)) {
+            ok = FALSE;
+        } else {
+            JsonObject *items = json_node_get_object(items_node);
+            GList *members = json_object_get_members(items);
+            for (GList *item = members; item; item = item->next) {
+                const char *key = item->data;
+                JsonNode *next = json_object_get_member(items, key);
+                JsonNode *previous = json_object_get_member(store, key);
+                JsonObject *change = json_object_new();
+                if (previous) json_object_set_member(change, "oldValue", json_node_copy(previous));
+                json_object_set_member(change, "newValue", json_node_copy(next));
+                json_object_set_object_member(changes, key, change);
+                json_object_set_member(store, key, json_node_copy(next));
+                changed = TRUE;
+            }
+            g_list_free(members);
+        }
+    } else if (g_str_equal(operation, "remove")) {
+        JsonNode *keys = json_object_get_member(request, "keys");
+        if (!keys) ok = FALSE;
+        else {
+            GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+            if (JSON_NODE_HOLDS_VALUE(keys) &&
+                json_node_get_value_type(keys) == G_TYPE_STRING) {
+                g_ptr_array_add(names, g_strdup(json_node_get_string(keys)));
+            } else if (JSON_NODE_HOLDS_ARRAY(keys)) {
+                JsonArray *array = json_node_get_array(keys);
+                for (guint i = 0; i < json_array_get_length(array); i++) {
+                    JsonNode *item = json_array_get_element(array, i);
+                    if (JSON_NODE_HOLDS_VALUE(item) &&
+                        json_node_get_value_type(item) == G_TYPE_STRING)
+                        g_ptr_array_add(names, g_strdup(json_node_get_string(item)));
+                }
+            } else ok = FALSE;
+            for (guint i = 0; ok && i < names->len; i++) {
+                const char *key = g_ptr_array_index(names, i);
+                JsonNode *previous = json_object_get_member(store, key);
+                if (previous) {
+                    JsonObject *change = json_object_new();
+                    json_object_set_member(change, "oldValue", json_node_copy(previous));
+                    json_object_set_object_member(changes, key, change);
+                    json_object_remove_member(store, key);
+                    changed = TRUE;
+                }
+            }
+            g_ptr_array_unref(names);
+        }
+    } else if (g_str_equal(operation, "clear")) {
+        GList *members = json_object_get_members(store);
+        for (GList *item = members; item; item = item->next) {
+            const char *key = item->data;
+            JsonObject *change = json_object_new();
+            json_object_set_member(change, "oldValue",
+                                   json_node_copy(json_object_get_member(store, key)));
+            json_object_set_object_member(changes, key, change);
+        }
+        changed = members != NULL;
+        for (GList *item = members; item; item = item->next)
+            json_object_remove_member(store, (const char *)item->data);
+        g_list_free(members);
+    } else {
+        ok = FALSE;
+    }
+
+    if (ok && changed) ok = extension_storage_save(context->browser,
+                                                    context->extension_id, store);
+    JsonObject *response = json_object_new();
+    json_object_set_boolean_member(response, "ok", ok);
+    json_object_set_object_member(response, "value",
+        g_str_equal(operation, "get") ? values : json_object_new());
+    if (!g_str_equal(operation, "get")) json_object_unref(values);
+    json_object_set_object_member(response, "changes", changes);
+    JsonNode *response_root = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(response_root, response);
+    JsonGenerator *generator = json_generator_new();
+    json_generator_set_root(generator, response_root);
+    char *response_json = json_generator_to_data(generator, NULL);
+    extension_storage_reply(message, reply, response_json);
+    g_free(response_json);
+    g_object_unref(generator);
+    json_node_free(response_root);
+    json_object_unref(store);
+    g_object_unref(parser);
+    g_free(payload);
+    return TRUE;
+}
+
+static void register_extension_bridge(Browser *browser,
+                                      WebKitUserContentManager *manager,
+                                      const char *extension_id,
+                                      gboolean storage_permission,
+                                      gboolean tabs_permission) {
+    char *world_key = g_strdup_printf("extension-bridge-%s", extension_id);
+    if (g_object_get_data(G_OBJECT(manager), world_key)) {
+        g_free(world_key);
+        return;
+    }
+    ExtensionBridgeContext *context = g_new0(ExtensionBridgeContext, 1);
+    context->browser = browser;
+    context->source_view = g_object_get_data(G_OBJECT(manager), "browser-view");
+    context->extension_id = g_strdup(extension_id);
+    context->storage_permission = storage_permission;
+    context->tabs_permission = tabs_permission;
+    char *handler_name = g_strdup_printf("searchExtensionBridge_%s", extension_id);
+    char *signal_name = g_strdup_printf(
+        "script-message-with-reply-received::%s", handler_name);
+    gulong handler_id = g_signal_connect_data(manager, signal_name,
+        G_CALLBACK(extension_storage_message), context,
+        extension_bridge_context_closure_free, 0);
+    if (webkit_user_content_manager_register_script_message_handler_with_reply(
+            manager, handler_name, extension_id)) {
+        g_object_set_data(G_OBJECT(manager), world_key, GINT_TO_POINTER(1));
+    } else {
+        g_warning("Could not register extension bridge for %s", extension_id);
+        g_signal_handler_disconnect(manager, handler_id);
+    }
+    g_free(signal_name);
+    g_free(handler_name);
+    g_free(world_key);
+}
+
+static void apply_browser_extensions(Browser *browser,
+                                     WebKitUserContentManager *manager,
+                                     gboolean private_tab) {
+    if (private_tab || !browser->extensions_path) return;
+    GDir *directory = g_dir_open(browser->extensions_path, 0, NULL);
+    if (!directory) return;
+    const char *extension_id;
+    while ((extension_id = g_dir_read_name(directory))) {
+        if (strlen(extension_id) != 32) continue;
+        gboolean enabled = g_key_file_has_key(browser->state, "extensions",
+            extension_id, NULL) &&
+            g_key_file_get_boolean(browser->state, "extensions", extension_id, NULL);
+        if (!enabled) continue;
+
+        char *manifest_path = g_build_filename(browser->extensions_path,
+            extension_id, "manifest.json", NULL);
+        JsonParser *parser = json_parser_new();
+        GError *error = NULL;
+        gboolean loaded = json_parser_load_from_file(parser, manifest_path, &error);
+        g_clear_error(&error);
+        g_free(manifest_path);
+        if (!loaded) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonNode *root_node = json_parser_get_root(parser);
+        if (!JSON_NODE_HOLDS_OBJECT(root_node)) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonObject *root = json_node_get_object(root_node);
+        gboolean storage_permission = FALSE;
+        gboolean tabs_permission = FALSE;
+        if (json_object_has_member(root, "permissions")) {
+            JsonNode *permissions_node = json_object_get_member(root, "permissions");
+            if (JSON_NODE_HOLDS_ARRAY(permissions_node)) {
+                JsonArray *permissions = json_node_get_array(permissions_node);
+                for (guint p = 0; p < json_array_get_length(permissions); p++) {
+                    JsonNode *permission = json_array_get_element(permissions, p);
+                    if (JSON_NODE_HOLDS_VALUE(permission) &&
+                        json_node_get_value_type(permission) == G_TYPE_STRING) {
+                        const char *permission_name = json_node_get_string(permission);
+                        if (g_strcmp0(permission_name, "storage") == 0)
+                            storage_permission = TRUE;
+                        else if (g_strcmp0(permission_name, "tabs") == 0)
+                            tabs_permission = TRUE;
+                    }
+                    if (storage_permission && tabs_permission) break;
+                }
+            }
+        }
+        register_extension_bridge(browser, manager, extension_id,
+                                  storage_permission, tabs_permission);
+        if (!json_object_has_member(root, "content_scripts")) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonNode *scripts_node = json_object_get_member(root, "content_scripts");
+        if (!JSON_NODE_HOLDS_ARRAY(scripts_node)) {
+            g_object_unref(parser);
+            continue;
+        }
+        JsonArray *scripts = json_node_get_array(scripts_node);
+        char *extension_root = g_build_filename(browser->extensions_path,
+            extension_id, NULL);
+        JsonGenerator *background_generator = json_generator_new();
+        json_generator_set_root(background_generator, root_node);
+        char *background_manifest_json = json_generator_to_data(background_generator, NULL);
+        ensure_extension_background(browser,
+            g_object_get_data(G_OBJECT(manager), "browser-view"),
+            extension_id, root, background_manifest_json, extension_root,
+            storage_permission, tabs_permission);
+        g_free(background_manifest_json);
+        g_object_unref(background_generator);
+        for (guint i = 0; i < json_array_get_length(scripts); i++) {
+            JsonNode *entry_node = json_array_get_element(scripts, i);
+            if (!JSON_NODE_HOLDS_OBJECT(entry_node)) continue;
+            JsonObject *entry = json_node_get_object(entry_node);
+            char **matches = extension_json_string_array(entry, "matches");
+            char **excludes = extension_json_string_array(entry, "exclude_matches");
+            if (!matches) {
+                g_strfreev(excludes);
+                continue;
+            }
+            const char *run_at = json_object_has_member(entry, "run_at")
+                ? json_object_get_string_member(entry, "run_at") : "document_idle";
+            if (g_strcmp0(run_at, "document_start") != 0 &&
+                g_strcmp0(run_at, "document_end") != 0 &&
+                g_strcmp0(run_at, "document_idle") != 0) {
+                g_strfreev(matches);
+                g_strfreev(excludes);
+                continue;
+            }
+            gboolean all_frames = FALSE;
+            if (json_object_has_member(entry, "all_frames")) {
+                JsonNode *all_frames_node = json_object_get_member(entry, "all_frames");
+                if (!JSON_NODE_HOLDS_VALUE(all_frames_node) ||
+                    json_node_get_value_type(all_frames_node) != G_TYPE_BOOLEAN) {
+                    g_strfreev(matches);
+                    g_strfreev(excludes);
+                    continue;
+                }
+                all_frames = json_node_get_boolean(all_frames_node);
+            }
+            WebKitUserContentInjectedFrames frames = all_frames
+                ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES
+                : WEBKIT_USER_CONTENT_INJECT_TOP_FRAME;
+            WebKitUserScriptInjectionTime timing =
+                g_strcmp0(run_at, "document_start") == 0
+                ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
+                : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
+
+            JsonGenerator *manifest_generator = json_generator_new();
+            json_generator_set_root(manifest_generator, root_node);
+            char *manifest_json = json_generator_to_data(manifest_generator, NULL);
+            char *bootstrap = extension_runtime_bootstrap(extension_id, manifest_json);
+            WebKitUserScript *runtime_script = webkit_user_script_new_for_world(
+                bootstrap, frames, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                extension_id, (const char * const *)matches,
+                (const char * const *)excludes);
+            webkit_user_content_manager_add_script(manager, runtime_script);
+            webkit_user_script_unref(runtime_script);
+            g_free(bootstrap);
+            g_free(manifest_json);
+            g_object_unref(manifest_generator);
+
+            char **js_files = extension_json_string_array(entry, "js");
+            for (guint j = 0; js_files && js_files[j]; j++) {
+                char *source = extension_load_resource(extension_root, js_files[j]);
+                if (source) {
+                    WebKitUserScript *script = webkit_user_script_new_for_world(
+                        source, frames, timing,
+                        extension_id, (const char * const *)matches,
+                        (const char * const *)excludes);
+                    webkit_user_content_manager_add_script(manager, script);
+                    webkit_user_script_unref(script);
+                    g_free(source);
+                }
+            }
+            char **css_files = extension_json_string_array(entry, "css");
+            for (guint j = 0; css_files && css_files[j]; j++) {
+                char *source = extension_load_resource(extension_root, css_files[j]);
+                if (source) {
+                    WebKitUserStyleSheet *style = webkit_user_style_sheet_new_for_world(
+                        source, frames,
+                        WEBKIT_USER_STYLE_LEVEL_AUTHOR, extension_id,
+                        (const char * const *)matches, (const char * const *)excludes);
+                    webkit_user_content_manager_add_style_sheet(manager, style);
+                    webkit_user_style_sheet_unref(style);
+                    g_free(source);
+                }
+            }
+            g_strfreev(matches);
+            g_strfreev(excludes);
+            g_strfreev(js_files);
+            g_strfreev(css_files);
+        }
+        g_free(extension_root);
+        g_object_unref(parser);
+    }
+    g_dir_close(directory);
+}
+
+static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab) {
+    WebKitWebView *view = WEBKIT_WEB_VIEW(private_tab
+        ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
+                       get_private_session(browser), NULL)
+        : g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
+                       browser->network_session, NULL));
+    g_object_set_data(G_OBJECT(view), "private-tab", GINT_TO_POINTER(private_tab));
+    if (browser->next_tab_id <= 0) browser->next_tab_id = 1;
+    g_object_set_data(G_OBJECT(view), "tab-id",
+                      GINT_TO_POINTER(browser->next_tab_id++));
+    WebKitUserContentManager *manager =
+        webkit_web_view_get_user_content_manager(view);
+    g_object_set_data(G_OBJECT(manager), "browser-view", view);
+    install_privacy_tools(manager);
+    g_object_set_data_full(G_OBJECT(view), "content-manager",
+                           g_object_ref(manager), g_object_unref);
+    if (browser->content_filter)
+        webkit_user_content_manager_add_filter(manager, browser->content_filter);
+    apply_custom_filters(browser, manager);
+    apply_user_scripts(browser, manager, private_tab);
+    apply_browser_extensions(browser, manager, private_tab);
+    g_object_unref(manager);
+    gtk_widget_set_hexpand(GTK_WIDGET(view), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(view), TRUE);
+    g_object_set_data(G_OBJECT(view), "browser", browser);
+
+    GtkWidget *tab_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    GtkWidget *title = gtk_label_new("Loading…");
+    gtk_widget_set_size_request(title, 90, -1);
+    gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+    GtkWidget *pin = gtk_button_new_from_icon_name("pin-symbolic");
+    gtk_widget_add_css_class(pin, "flat");
+    gtk_widget_set_focusable(pin, FALSE);
+    gtk_widget_set_tooltip_text(pin, "Pin tab");
+    GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_add_css_class(close, "flat");
+    gtk_widget_set_focusable(close, FALSE);
+    gtk_widget_set_tooltip_text(close, "Close tab");
+    gtk_box_append(GTK_BOX(tab_box), title);
+    gtk_box_append(GTK_BOX(tab_box), pin);
+    gtk_box_append(GTK_BOX(tab_box), close);
+
+    int page = gtk_notebook_append_page(GTK_NOTEBOOK(browser->tabs),
+                                        GTK_WIDGET(view), tab_box);
+    gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(browser->tabs),
+                                     GTK_WIDGET(view), TRUE);
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(browser->tabs), page);
+    g_object_set_data(G_OBJECT(view), "tab-title", title);
+    g_object_set_data(G_OBJECT(view), "pin-button", pin);
+
+    g_signal_connect(close, "clicked", G_CALLBACK(close_tab), view);
+    g_signal_connect(pin, "clicked", G_CALLBACK(toggle_pin_tab), view);
+    g_signal_connect(view, "notify::uri", G_CALLBACK(update_address), browser);
+    g_signal_connect(view, "notify::title", G_CALLBACK(update_title), browser);
+    g_signal_connect(view, "load-changed", G_CALLBACK(page_load_changed), browser);
+    g_signal_connect(view, "decide-policy", G_CALLBACK(handle_pdf_response), browser);
+    g_signal_connect(view, "permission-request",
+                     G_CALLBACK(permission_request), browser);
+    g_signal_connect(view, "create", G_CALLBACK(create_popup), browser);
+    webkit_web_view_load_uri(view, uri ? uri : "about:blank");
+    save_session(browser);
+}
+
+static void go_home(GtkButton *button, Browser *browser) {
+    (void)button;
+    if (browser->homepage && *browser->homepage)
+        navigate(browser, browser->homepage);
+    else
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Set a homepage in Browser settings first");
+}
+
+static void new_tab(GtkButton *button, Browser *browser) {
+    (void)button;
+    const char *uri = browser->use_homepage_new_tabs &&
+        browser->homepage && *browser->homepage
+        ? browser->homepage : "about:blank";
+    add_tab(browser, uri);
+}
+
+static void new_private_tab(GtkButton *button, Browser *browser) {
+    (void)button;
+    add_tab_full(browser, "about:blank", TRUE);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+                       "Private tab — history and session data are not saved");
+}
+
+static void switch_tab(GtkNotebook *notebook, GtkWidget *page,
+                       guint page_num, Browser *browser) {
+    (void)notebook; (void)page; (void)page_num;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    const char *uri = webkit_web_view_get_uri(view);
+    gtk_editable_set_text(GTK_EDITABLE(browser->address), uri ? uri : "");
+    const char *title = webkit_web_view_get_title(view);
+    gtk_window_set_title(GTK_WINDOW(browser->window),
+                         title && *title ? title : "Search");
+    save_session(browser);
+}
+
+
+static void find_update(GtkEditable *editable, Browser *browser) {
+    (void)editable;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    const char *query = gtk_editable_get_text(GTK_EDITABLE(browser->find_entry));
+    WebKitFindController *controller = webkit_web_view_get_find_controller(view);
+    if (query && *query)
+        webkit_find_controller_search(controller, query,
+            WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND,
+            G_MAXUINT);
+    else
+        webkit_find_controller_search_finish(controller);
+}
+
+static void find_next_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view) webkit_find_controller_search_next(
+        webkit_web_view_get_find_controller(view));
+}
+
+static void find_previous_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view) webkit_find_controller_search_previous(
+        webkit_web_view_get_find_controller(view));
+}
+
+static void find_close_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (view) webkit_find_controller_search_finish(
+        webkit_web_view_get_find_controller(view));
+    gtk_widget_set_visible(browser->find_bar, FALSE);
+    gtk_widget_grab_focus(GTK_WIDGET(current_view(browser)));
+}
+
+
+static gboolean shortcut_matches(Browser *browser, guint keyval,
+                                 GdkModifierType state, guint index,
+                                 const char *fallback) {
+    const char *accelerator = browser->shortcuts[index]
+        ? browser->shortcuts[index] : fallback;
+    guint configured_key = 0;
+    GdkModifierType configured_mods = 0;
+    gtk_accelerator_parse(accelerator, &configured_key, &configured_mods);
+    GdkModifierType actual_mods = state & gtk_accelerator_get_default_mod_mask();
+    return configured_key != 0 && keyval == configured_key &&
+           actual_mods == configured_mods;
+}
+
+static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval,
+                            guint keycode, GdkModifierType state, Browser *browser) {
+    (void)controller; (void)keycode;
+    gboolean ctrl = (state & GDK_CONTROL_MASK) != 0;
+    if (shortcut_matches(browser, keyval, state, 4, "<Control>f")) {
+        gtk_widget_set_visible(browser->find_bar, TRUE);
+        gtk_widget_grab_focus(browser->find_entry);
+        gtk_editable_select_region(GTK_EDITABLE(browser->find_entry), 0, -1);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Escape && gtk_widget_get_visible(browser->find_bar)) {
+        find_close_clicked(NULL, browser);
+        return TRUE;
+    }
+    if (shortcut_matches(browser, keyval, state, 0, "<Control>l")) {
+        gtk_widget_grab_focus(browser->address);
+        gtk_editable_select_region(GTK_EDITABLE(browser->address), 0, -1);
+        return TRUE;
+    }
+    if (ctrl && (state & GDK_SHIFT_MASK) &&
+        (keyval == GDK_KEY_n || keyval == GDK_KEY_N)) {
+        add_tab_full(browser, "about:blank", TRUE);
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Private tab — history and session data are not saved");
+        return TRUE;
+    }
+    if (shortcut_matches(browser, keyval, state, 1, "<Control>t")) {
+        add_tab(browser, "about:blank");
+        return TRUE;
+    }
+    if (shortcut_matches(browser, keyval, state, 2, "<Control>w")) {
+        WebKitWebView *view = current_view(browser);
+        if (view) close_tab(NULL, view);
+        return TRUE;
+    }
+    if (shortcut_matches(browser, keyval, state, 3, "<Control>r")) {
+        WebKitWebView *view = current_view(browser);
+        if (view) webkit_web_view_reload(view);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_F5) {
+        WebKitWebView *view = current_view(browser);
+        if (view) webkit_web_view_reload(view);
+        return TRUE;
+    }
+    if (ctrl && (keyval == GDK_KEY_plus || keyval == GDK_KEY_equal ||
+                 keyval == GDK_KEY_KP_Add)) {
+        WebKitWebView *view = current_view(browser);
+        if (view) {
+            webkit_web_view_set_zoom_level(view,
+                MIN(webkit_web_view_get_zoom_level(view) + 0.1, 3.0));
+            save_site_zoom(browser, view);
+        }
+        return TRUE;
+    }
+    if (ctrl && (keyval == GDK_KEY_minus || keyval == GDK_KEY_KP_Subtract)) {
+        WebKitWebView *view = current_view(browser);
+        if (view) {
+            webkit_web_view_set_zoom_level(view,
+                MAX(webkit_web_view_get_zoom_level(view) - 0.1, 0.3));
+            save_site_zoom(browser, view);
+        }
+        return TRUE;
+    }
+    if (ctrl && (keyval == GDK_KEY_0 || keyval == GDK_KEY_KP_0)) {
+        WebKitWebView *view = current_view(browser);
+        if (view) {
+            webkit_web_view_set_zoom_level(view, 1.0);
+            save_site_zoom(browser, view);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean window_close(GtkWindow *window, Browser *browser) {
+    (void)window;
+    save_session(browser);
+    return FALSE;
+}
+
+static void restore_session(Browser *browser) {
+    if (g_strcmp0(browser->startup_mode, "homepage") == 0) {
+        add_tab(browser, browser->homepage && *browser->homepage
+            ? browser->homepage : "about:blank");
+        return;
+    }
+    if (g_strcmp0(browser->startup_mode, "blank") == 0) {
+        add_tab(browser, "about:blank");
+        return;
+    }
+    GError *error = NULL;
+    gsize count = 0;
+    char **uris = g_key_file_get_string_list(browser->state, "session", "tabs",
+                                              &count, &error);
+    g_clear_error(&error);
+    if (!uris || count == 0) {
+        g_strfreev(uris);
+        add_tab(browser, "https://duckduckgo.com");
+        return;
+    }
+    browser->restoring = TRUE;
+    for (gsize i = 0; i < count; i++)
+        add_tab(browser, uris[i]);
+    gsize group_count = 0;
+    char **groups = g_key_file_get_string_list(browser->state, "session", "groups",
+                                                &group_count, NULL);
+    for (gsize i = 0; groups && i < count && i < group_count; i++) {
+        if (groups[i] && *groups[i]) {
+            GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), (int)i);
+            if (page) {
+                g_object_set_data_full(G_OBJECT(page), "tab-group",
+                                       g_strdup(groups[i]), g_free);
+                update_title(WEBKIT_WEB_VIEW(page), NULL, browser);
+            }
+        }
+    }
+    g_strfreev(groups);
+    gsize pinned_count = 0;
+    char **pinned = g_key_file_get_string_list(browser->state, "session", "pinned",
+                                                &pinned_count, NULL);
+    for (gsize i = count; i > 0; i--) {
+        gsize index = i - 1;
+        if (pinned && index < pinned_count && g_strcmp0(pinned[index], "true") == 0) {
+            GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), (int)index);
+            if (page) set_tab_pinned(WEBKIT_WEB_VIEW(page), TRUE);
+        }
+    }
+    g_strfreev(pinned);
+    browser->restoring = FALSE;
+    int active = g_key_file_get_integer(browser->state, "session", "active", NULL);
+    if (active >= 0 && active < (int)count)
+        gtk_notebook_set_current_page(GTK_NOTEBOOK(browser->tabs), active);
+    g_strfreev(uris);
+}
+
+static void split_toggle(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *root = browser->split_enabled
+        ? gtk_widget_get_parent(browser->split_paned)
+        : gtk_widget_get_parent(browser->tabs);
+    if (!root) return;
+    if (!browser->split_enabled) {
+        browser->split_paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_widget_set_vexpand(browser->split_paned, TRUE);
+        gtk_paned_set_wide_handle(GTK_PANED(browser->split_paned), TRUE);
+        g_object_ref(browser->tabs);
+        gtk_box_remove(GTK_BOX(root), browser->tabs);
+        gtk_paned_set_start_child(GTK_PANED(browser->split_paned), browser->tabs);
+        g_object_unref(browser->tabs);
+        WebKitWebView *active_for_split = current_view(browser);
+        WebKitNetworkSession *split_session = view_is_private(active_for_split)
+            ? get_private_session(browser) : browser->network_session;
+        browser->split_view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
+            "network-session", split_session, NULL);
+        g_object_set_data(G_OBJECT(browser->split_view), "private-tab",
+                          GINT_TO_POINTER(view_is_private(active_for_split)));
+        g_object_set_data(G_OBJECT(browser->split_view), "browser", browser);
+        g_signal_connect(browser->split_view, "decide-policy",
+                     G_CALLBACK(handle_pdf_response), browser);
+    g_signal_connect(browser->split_view, "permission-request",
+                         G_CALLBACK(permission_request), browser);
+        g_signal_connect(browser->split_view, "create",
+                         G_CALLBACK(create_popup), browser);
+        WebKitUserContentManager *manager =
+            webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
+        install_privacy_tools(manager);
+        if (browser->content_filter)
+            webkit_user_content_manager_add_filter(manager, browser->content_filter);
+        apply_custom_filters(browser, manager);
+        apply_user_scripts(browser, manager, view_is_private(active_for_split));
+        gtk_widget_set_hexpand(browser->split_view, TRUE);
+        gtk_widget_set_vexpand(browser->split_view, TRUE);
+        gtk_paned_set_end_child(GTK_PANED(browser->split_paned), browser->split_view);
+        gtk_paned_set_resize_start_child(GTK_PANED(browser->split_paned), TRUE);
+        gtk_paned_set_resize_end_child(GTK_PANED(browser->split_paned), TRUE);
+        gtk_box_append(GTK_BOX(root), browser->split_paned);
+        WebKitWebView *active = current_view(browser);
+        const char *uri = active ? webkit_web_view_get_uri(active) : "about:blank";
+        if (uri) webkit_web_view_load_uri(WEBKIT_WEB_VIEW(browser->split_view), uri);
+        browser->split_enabled = TRUE;
+    } else {
+        GtkWidget *paned = browser->split_paned;
+        g_object_ref(paned);
+        g_object_ref(browser->tabs);
+        gtk_box_remove(GTK_BOX(root), paned);
+        gtk_paned_set_start_child(GTK_PANED(paned), NULL);
+        gtk_paned_set_end_child(GTK_PANED(paned), NULL);
+        gtk_box_append(GTK_BOX(root), browser->tabs);
+        g_object_unref(browser->tabs);
+        g_object_unref(paned);
+        browser->split_view = NULL;
+        browser->split_paned = NULL;
+        browser->split_enabled = FALSE;
+    }
+}
+
+static void pip_finished(GObject *object, GAsyncResult *result, gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &error);
+    gboolean ok = value && jsc_value_to_boolean(value);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+        ok ? "Picture-in-picture requested" :
+        (error ? error->message : "Picture-in-picture is unavailable for this video"));
+    if (value) g_object_unref(value);
+    g_clear_error(&error);
+}
+
+static void request_pip(GtkButton *button, Browser *browser) {
+    (void)button;
+    WebKitWebView *view = current_view(browser);
+    if (!view) return;
+    const char *script =
+        "(()=>{const v=document.pictureInPictureElement||document.querySelector('video');"
+        "if(!v||!v.requestPictureInPicture)return false;"
+        "v.requestPictureInPicture().catch(()=>{});return true;})()";
+    webkit_web_view_evaluate_javascript(view, script, -1, NULL, NULL, NULL,
+                                        pip_finished, browser);
+}
+
+
+static const char *builtin_filter_json =
+"[{\"trigger\":{\"url-filter\":\"doubleclick\\\\.net\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"googlesyndication\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"google-analytics\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"googletagmanager\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"adservice\\\\.google\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"connect\\\\.facebook\\\\.net\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"amazon-adsystem\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"taboola\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"outbrain\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"scorecardresearch\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\"hotjar\\\\.com\",\"load-type\":[\"third-party\"]},\"action\":{\"type\":\"block\"}},"
+"{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\",\"selector\":\".adsbygoogle, [id*=google_ads], [class*=ad-slot], [class*=advertisement]\"}}]";
+
+static void filter_saved(GObject *source, GAsyncResult *result, gpointer user_data) {
+    (void)source;
+    Browser *browser = user_data;
+    GError *error = NULL;
+    WebKitUserContentFilter *filter =
+        webkit_user_content_filter_store_save_finish(browser->filter_store, result, &error);
+    if (!filter) {
+        g_warning("Could not compile built-in content filters: %s",
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        return;
+    }
+    if (browser->content_filter) g_object_unref(browser->content_filter);
+    browser->content_filter = filter;
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager =
+            g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager) apply_custom_filters(browser, manager);
+    }
+    gtk_label_set_text(GTK_LABEL(browser->status), "Tracking protection enabled");
+}
+
+
+typedef struct {
+    Browser *browser;
+    char *name;
+    char *path;
+    char *filter_id;
+    guint accepted;
+    guint skipped;
+} ImportedFilterContext;
+
+static void imported_filter_free(gpointer data) {
+    ImportedFilter *entry = data;
+    if (!entry) return;
+    g_free(entry->name);
+    g_free(entry->path);
+    g_free(entry->filter_id);
+    if (entry->filter) g_object_unref(entry->filter);
+    if (entry->row) g_object_unref(entry->row);
+    g_free(entry);
+}
+
+static void apply_custom_filters(Browser *browser, WebKitUserContentManager *manager) {
+    if (!manager) return;
+    for (guint i = 0; browser->filter_entries && i < browser->filter_entries->len; i++) {
+        ImportedFilter *entry = g_ptr_array_index(browser->filter_entries, i);
+        if (entry->enabled && entry->filter)
+            webkit_user_content_manager_add_filter(manager, entry->filter);
+    }
+}
+
+static void imported_filter_saved(GObject *source, GAsyncResult *result,
+                                  gpointer user_data) {
+    (void)source;
+    ImportedFilterContext *context = user_data;
+    Browser *browser = context->browser;
+    GError *error = NULL;
+    WebKitUserContentFilter *filter =
+        webkit_user_content_filter_store_save_finish(browser->filter_store,
+                                                       result, &error);
+    if (!filter) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not compile imported filter list");
+        g_clear_error(&error);
+        g_free(context->name);
+        g_free(context->path);
+        g_free(context->filter_id);
+        g_free(context);
+        return;
+    }
+    for (guint i = 0; i < browser->filter_entries->len; i++) {
+        ImportedFilter *previous = g_ptr_array_index(browser->filter_entries, i);
+        if (g_strcmp0(previous->filter_id, context->filter_id) != 0) continue;
+        int pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+        for (int page = 0; page < pages; page++) {
+            GtkWidget *tab = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), page);
+            WebKitUserContentManager *manager =
+                g_object_get_data(G_OBJECT(tab), "content-manager");
+            if (manager && previous->filter)
+                webkit_user_content_manager_remove_filter(manager, previous->filter);
+        }
+        if (browser->split_view && previous->filter)
+            webkit_user_content_manager_remove_filter(
+                webkit_web_view_get_user_content_manager(
+                    WEBKIT_WEB_VIEW(browser->split_view)), previous->filter);
+        g_ptr_array_remove(browser->custom_filters, previous->filter);
+        if (previous->row) {
+            GtkWidget *parent = gtk_widget_get_parent(previous->row);
+            if (parent && GTK_IS_LIST_BOX(parent))
+                gtk_list_box_remove(GTK_LIST_BOX(parent), previous->row);
+        }
+        g_ptr_array_remove_index(browser->filter_entries, i);
+        break;
+    }
+    ImportedFilter *entry = g_new0(ImportedFilter, 1);
+    entry->name = g_strdup(context->name);
+    entry->path = g_strdup(context->path);
+    entry->filter_id = g_strdup(context->filter_id);
+    entry->filter = filter;
+    entry->enabled = g_key_file_get_boolean(browser->state, "filter-lists",
+                                              entry->filter_id, NULL) ||
+                     !g_key_file_has_key(browser->state, "filter-lists",
+                                         entry->filter_id, NULL);
+    entry->accepted = context->accepted;
+    entry->skipped = context->skipped;
+    g_ptr_array_add(browser->filter_entries, entry);
+    g_ptr_array_add(browser->custom_filters, g_object_ref(filter));
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager =
+            g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager) apply_custom_filters(browser, manager);
+    }
+    if (browser->split_view) {
+        WebKitUserContentManager *manager =
+            webkit_web_view_get_user_content_manager(
+                WEBKIT_WEB_VIEW(browser->split_view));
+        apply_custom_filters(browser, manager);
+    }
+    char *message = g_strdup_printf(
+        "Imported %s: %u supported rules; %u lines skipped",
+        context->name, context->accepted, context->skipped);
+    gtk_label_set_text(GTK_LABEL(browser->status), message);
+    g_free(message);
+    g_free(context->name);
+    g_free(context->path);
+    g_free(context->filter_id);
+    g_free(context);
+}
+
+static void compile_filter_file(Browser *browser, const char *path,
+                                const char *name) {
+    char *contents = NULL;
+    GError *error = NULL;
+    if (!g_file_get_contents(path, &contents, NULL, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not read filter list");
+        g_clear_error(&error);
+        return;
+    }
+    FilterParseStats stats;
+    char *json = filters_convert_abp(contents, &stats);
+    g_free(contents);
+    if (stats.accepted == 0) {
+        char *message = g_strdup_printf(
+            "%s: no supported rules found (%u lines skipped)",
+            name, stats.skipped);
+        gtk_label_set_text(GTK_LABEL(browser->status), message);
+        g_free(message);
+        g_free(json);
+        return;
+    }
+    char *id = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+    char *filter_id = g_strdup_printf("abp-%s", id);
+    ImportedFilterContext *context = g_new0(ImportedFilterContext, 1);
+    context->browser = browser;
+    context->name = g_strdup(name);
+    context->path = g_strdup(path);
+    context->filter_id = g_strdup(filter_id);
+    context->accepted = stats.accepted;
+    context->skipped = stats.skipped;
+    GBytes *bytes = g_bytes_new_take(json, strlen(json));
+    webkit_user_content_filter_store_save(browser->filter_store, filter_id,
+        bytes, NULL, imported_filter_saved, context);
+    g_bytes_unref(bytes);
+    g_free(filter_id);
+    g_free(id);
+}
+
+typedef struct {
+    Browser *browser;
+    SoupMessage *message;
+    char *url;
+    char *name;
+    char *path;
+    char *filter_id;
+} RemoteFilterContext;
+
+static void remote_filter_context_free(RemoteFilterContext *context) {
+    if (!context) return;
+    g_clear_object(&context->message);
+    g_free(context->url);
+    g_free(context->name);
+    g_free(context->path);
+    g_free(context->filter_id);
+    g_free(context);
+}
+
+static void remote_filter_downloaded(GObject *source, GAsyncResult *result,
+                                     gpointer user_data) {
+    RemoteFilterContext *context = user_data;
+    Browser *browser = context->browser;
+    GError *error = NULL;
+    GBytes *bytes = soup_session_send_and_read_finish(
+        SOUP_SESSION(source), result, &error);
+    guint status = soup_message_get_status(context->message);
+    if (!bytes || !SOUP_STATUS_IS_SUCCESSFUL(status)) {
+        char *message = g_strdup_printf("Could not update %s (HTTP %u): %s",
+            context->name, status, error ? error->message : "request failed");
+        gtk_label_set_text(GTK_LABEL(browser->status), message);
+        g_free(message);
+        g_clear_error(&error);
+        if (bytes) g_bytes_unref(bytes);
+        if (g_file_test(context->path, G_FILE_TEST_IS_REGULAR))
+            compile_filter_file(browser, context->path, context->name);
+        remote_filter_context_free(context);
+        return;
+    }
+    gsize length = 0;
+    gconstpointer data = g_bytes_get_data(bytes, &length);
+    if (!g_file_set_contents(context->path, data, (gssize)length, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not save remote filter list");
+        g_clear_error(&error);
+    } else {
+        g_key_file_set_string(browser->state, "filter-sources",
+                              context->filter_id, context->url);
+        save_session(browser);
+        compile_filter_file(browser, context->path, context->name);
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Remote filter list downloaded and compiled");
+    }
+    g_bytes_unref(bytes);
+    remote_filter_context_free(context);
+}
+
+static void fetch_remote_filter_list(Browser *browser, const char *url) {
+    GError *error = NULL;
+    GUri *parsed = g_uri_parse(url, G_URI_FLAGS_NONE, &error);
+    const char *scheme = parsed ? g_uri_get_scheme(parsed) : NULL;
+    const char *host = parsed ? g_uri_get_host(parsed) : NULL;
+    if (!parsed || !host ||
+        !(g_strcmp0(scheme, "https") == 0 || g_strcmp0(scheme, "http") == 0) ||
+        g_uri_get_userinfo(parsed)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Enter a valid HTTP or HTTPS filter-list URL");
+        g_clear_error(&error);
+        if (parsed) g_uri_unref(parsed);
+        return;
+    }
+    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, url, -1);
+    char *filename = g_strdup_printf("remote-%.20s.txt", hash);
+    char *path = g_build_filename(browser->filter_lists_path, filename, NULL);
+    char *path_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+    char *filter_id = g_strdup_printf("abp-%s", path_hash);
+    RemoteFilterContext *context = g_new0(RemoteFilterContext, 1);
+    context->browser = browser;
+    context->url = g_strdup(url);
+    context->name = g_strdup_printf("%s (remote)", host);
+    context->path = path;
+    context->filter_id = filter_id;
+    context->message = soup_message_new("GET", url);
+    g_free(path_hash);
+    g_free(filename);
+    g_free(hash);
+    g_uri_unref(parsed);
+    if (!context->message) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Could not create HTTP request");
+        remote_filter_context_free(context);
+        return;
+    }
+    soup_session_send_and_read_async(browser->http_session, context->message,
+        G_PRIORITY_DEFAULT, NULL, remote_filter_downloaded, context);
+}
+
+static void add_remote_filter_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkWidget *entry = GTK_WIDGET(user_data);
+    Browser *browser = g_object_get_data(G_OBJECT(entry), "browser");
+    const char *url = gtk_editable_get_text(GTK_EDITABLE(entry));
+    if (browser && url && *url) fetch_remote_filter_list(browser, url);
+}
+
+static void import_filter_opened(GObject *source, GAsyncResult *result,
+                                 gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    GFile *source_file = gtk_file_dialog_open_finish(
+        GTK_FILE_DIALOG(source), result, &error);
+    if (!source_file) {
+        if (error && !g_error_matches(error, G_IO_ERROR,
+                                      G_IO_ERROR_CANCELLED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error);
+        g_object_unref(source);
+        return;
+    }
+    char *name = g_file_get_basename(source_file);
+    if (name && g_str_has_suffix(name, ".txt")) {
+        char *destination = g_build_filename(browser->filter_lists_path,
+                                              name, NULL);
+        GFile *destination_file = g_file_new_for_path(destination);
+        if (g_file_copy(source_file, destination_file, G_FILE_COPY_OVERWRITE,
+                        NULL, NULL, NULL, &error)) {
+            compile_filter_file(browser, destination, name);
+        } else {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                error ? error->message : "Could not import filter list");
+            g_clear_error(&error);
+        }
+        g_object_unref(destination_file);
+        g_free(destination);
+    } else {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Choose a .txt filter-list file");
+    }
+    g_free(name);
+    g_object_unref(source_file);
+    g_object_unref(source);
+}
+
+static void import_filter_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Import ABP-style filter list");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(browser->window), NULL,
+                         import_filter_opened, browser);
+}
+
+static void filter_toggle_changed(GtkCheckButton *button, gpointer user_data) {
+    ImportedFilter *entry = user_data;
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    if (!browser) return;
+    entry->enabled = gtk_check_button_get_active(button);
+    g_key_file_set_boolean(browser->state, "filter-lists", entry->filter_id, entry->enabled);
+    save_session(browser);
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager && entry->filter) {
+            webkit_user_content_manager_remove_filter(manager, entry->filter);
+            if (entry->enabled) webkit_user_content_manager_add_filter(manager, entry->filter);
+        }
+    }
+    if (browser->split_view && entry->filter) {
+        WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(
+            WEBKIT_WEB_VIEW(browser->split_view));
+        webkit_user_content_manager_remove_filter(manager, entry->filter);
+        if (entry->enabled) webkit_user_content_manager_add_filter(manager, entry->filter);
+    }
+}
+
+typedef struct { Browser *browser; ImportedFilter *entry; GtkWidget *button; } FilterRemoveContext;
+
+static void filter_removed(GObject *source, GAsyncResult *result, gpointer user_data) {
+    FilterRemoveContext *context = user_data;
+    Browser *browser = context->browser;
+    GError *error = NULL;
+    gboolean ok = webkit_user_content_filter_store_remove_finish(
+        WEBKIT_USER_CONTENT_FILTER_STORE(source), result, &error);
+    if (!ok) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            error ? error->message : "Could not remove compiled filter");
+        g_clear_error(&error);
+        if (context->button) gtk_widget_set_sensitive(context->button, TRUE);
+        g_clear_object(&context->button);
+        g_free(context);
+        return;
+    }
+    ImportedFilter *entry = context->entry;
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager && entry->filter) webkit_user_content_manager_remove_filter(manager, entry->filter);
+    }
+    if (browser->split_view && entry->filter)
+        webkit_user_content_manager_remove_filter(
+            webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view)),
+            entry->filter);
+    g_remove(entry->path);
+    g_key_file_remove_key(browser->state, "filter-lists", entry->filter_id, NULL);
+    g_key_file_remove_key(browser->state, "filter-sources", entry->filter_id, NULL);
+    if (entry->row) {
+        GtkWidget *parent = gtk_widget_get_parent(entry->row);
+        if (parent && GTK_IS_LIST_BOX(parent))
+            gtk_list_box_remove(GTK_LIST_BOX(parent), entry->row);
+        g_object_unref(entry->row);
+        entry->row = NULL;
+    }
+    g_ptr_array_remove(browser->custom_filters, entry->filter);
+    g_ptr_array_remove(browser->filter_entries, entry);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Filter list removed");
+    g_clear_object(&context->button);
+    g_free(context);
+}
+
+static void remove_filter_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    Browser *browser = g_object_get_data(G_OBJECT(button), "browser");
+    ImportedFilter *entry = g_object_get_data(G_OBJECT(button), "filter-entry");
+    if (!browser || !entry) return;
+    FilterRemoveContext *context = g_new0(FilterRemoveContext, 1);
+    context->browser = browser;
+    context->entry = entry;
+    context->button = GTK_WIDGET(g_object_ref(button));
+    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
+    webkit_user_content_filter_store_remove(browser->filter_store,
+        entry->filter_id, NULL, filter_removed, context);
+}
+
+
+static void apply_user_scripts(Browser *browser, WebKitUserContentManager *manager,
+                               gboolean private_tab) {
+    if (private_tab || !browser->userscripts_path) return;
+    GDir *dir = g_dir_open(browser->userscripts_path, 0, NULL);
+    if (!dir) return;
+    const char *name;
+    while ((name = g_dir_read_name(dir))) {
+        if (!g_str_has_suffix(name, ".js")) continue;
+        char *path = g_build_filename(browser->userscripts_path, name, NULL);
+        char *source = NULL;
+        gsize source_length = 0;
+        gboolean enabled = !g_key_file_has_key(browser->state, "userscripts", name, NULL) ||
+            g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
+        if (enabled && g_file_get_contents(path, &source, &source_length, NULL) &&
+            userscript_source_is_valid(source, source_length)) {
+            char **allow = userscript_allow_list(source);
+            char **block = userscript_block_list(source);
+            if (allow) {
+                WebKitUserScriptInjectionTime injection_time =
+                    userscript_run_at(source) == USERSCRIPT_RUN_AT_DOCUMENT_START
+                    ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
+                    : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
+                WebKitUserScript *script = webkit_user_script_new(source,
+                    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                    injection_time,
+                    (const char * const *)allow,
+                    (const char * const *)block);
+                webkit_user_content_manager_add_script(manager, script);
+                webkit_user_script_unref(script);
+                g_strfreev(allow);
+            }
+            g_strfreev(block);
+            g_free(source);
+        }
+        g_free(path);
+    }
+    g_dir_close(dir);
+}
+
+static void userscript_imported(GObject *source, GAsyncResult *result,
+                                gpointer user_data) {
+    Browser *browser = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (!file) {
+        if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        g_clear_error(&error); g_object_unref(source); return;
+    }
+    char *name = g_file_get_basename(file);
+    char *file_path = g_file_get_path(file);
+    char *contents = NULL;
+    gsize contents_length = 0;
+    char *destination = name ? g_build_filename(browser->userscripts_path, name, NULL) : NULL;
+    if (!name || !g_str_has_suffix(name, ".js") || !file_path ||
+        !g_file_get_contents(file_path, &contents, &contents_length, &error)) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "Choose a readable .js userscript");
+    } else if (!userscript_source_is_valid(contents, contents_length)) {
+        gtk_label_set_text(GTK_LABEL(browser->status),
+            "Userscript must be valid UTF-8 text no larger than 2 MiB");
+    } else {
+        char **patterns = userscript_allow_list(contents);
+        if (!patterns) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                "Userscript needs a valid HTTP(S) // @match pattern");
+        } else if (g_file_test(destination, G_FILE_TEST_EXISTS)) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                "A userscript with that filename is already installed");
+        } else if (!g_file_set_contents(destination, contents, -1, &error)) {
+            gtk_label_set_text(GTK_LABEL(browser->status), error->message);
+        } else {
+            g_key_file_set_boolean(browser->state, "userscripts", name, TRUE);
+            int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+            for (int i = 0; i < count; i++) {
+                GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+                WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+                if (manager) {
+                    webkit_user_content_manager_remove_all_scripts(manager);
+                    apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(page)));
+                }
+            }
+            if (browser->split_view) {
+                WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(browser->split_view));
+                webkit_user_content_manager_remove_all_scripts(manager);
+                apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(browser->split_view)));
+            }
+            gtk_label_set_text(GTK_LABEL(browser->status), "Userscript imported; reload matching pages to apply it");
+        }
+        g_strfreev(patterns);
+    }
+    g_clear_error(&error); g_free(contents); g_free(destination); g_free(file_path);
+    g_free(name); g_object_unref(file); g_object_unref(source);
+}
+
+
+typedef struct { Browser *browser; char *filename; } UserScriptAction;
+
+static void user_script_action_free(gpointer data, GClosure *closure) {
+    (void)closure;
+    UserScriptAction *action = data;
+    if (!action) return;
+    g_free(action->filename);
+    g_free(action);
+}
+
+static void refresh_user_scripts(Browser *browser) {
+    int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+    for (int i = 0; i < count; i++) {
+        GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(browser->tabs), i);
+        WebKitUserContentManager *manager = g_object_get_data(G_OBJECT(page), "content-manager");
+        if (manager) {
+            webkit_user_content_manager_remove_all_scripts(manager);
+            apply_user_scripts(browser, manager, view_is_private(WEBKIT_WEB_VIEW(page)));
+        }
+    }
+    if (browser->split_view) {
+        WebKitWebView *view = WEBKIT_WEB_VIEW(browser->split_view);
+        WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
+        webkit_user_content_manager_remove_all_scripts(manager);
+        apply_user_scripts(browser, manager, view_is_private(view));
+    }
+}
+
+static void user_script_toggle(GtkCheckButton *button, gpointer user_data) {
+    UserScriptAction *action = user_data;
+    g_key_file_set_boolean(action->browser->state, "userscripts", action->filename,
+                           gtk_check_button_get_active(button));
+    save_session(action->browser);
+    refresh_user_scripts(action->browser);
+}
+
+static void user_script_remove(GtkButton *button, gpointer user_data) {
+    UserScriptAction *action = user_data;
+    char *path = g_build_filename(action->browser->userscripts_path, action->filename, NULL);
+    if (g_remove(path) == 0) {
+        g_key_file_remove_key(action->browser->state, "userscripts", action->filename, NULL);
+        save_session(action->browser);
+        GtkWidget *row = g_object_get_data(G_OBJECT(button), "script-row");
+        GtkWidget *parent = row ? gtk_widget_get_parent(row) : NULL;
+        if (parent && GTK_IS_LIST_BOX(parent)) gtk_list_box_remove(GTK_LIST_BOX(parent), row);
+        refresh_user_scripts(action->browser);
+        gtk_label_set_text(GTK_LABEL(action->browser->status), "Userscript removed");
+    } else {
+        gtk_label_set_text(GTK_LABEL(action->browser->status), "Could not remove userscript file");
+    }
+    g_free(path);
+}
+
+static void userscript_exported(GObject *source, GAsyncResult *result,
+                                gpointer user_data) {
+    UserScriptAction *action = user_data;
+    GError *error = NULL;
+    GFile *destination = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source),
+                                                      result, &error);
+    if (destination) {
+        char *source_path = g_build_filename(action->browser->userscripts_path,
+                                               action->filename, NULL);
+        GFile *source_file = g_file_new_for_path(source_path);
+        if (!g_file_copy(source_file, destination, G_FILE_COPY_OVERWRITE,
+                         NULL, NULL, NULL, &error)) {
+            gtk_label_set_text(GTK_LABEL(action->browser->status),
+                error ? error->message : "Could not export userscript");
+        } else {
+            gtk_label_set_text(GTK_LABEL(action->browser->status),
+                               "Userscript exported");
+        }
+        g_object_unref(source_file);
+        g_object_unref(destination);
+        g_free(source_path);
+    } else if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        gtk_label_set_text(GTK_LABEL(action->browser->status), error->message);
+    }
+    g_clear_error(&error);
+    user_script_action_free(action, NULL);
+    g_object_unref(source);
+}
+
+static void user_script_export(GtkButton *button, gpointer user_data) {
+    (void)button;
+    UserScriptAction *action = user_data;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Export userscript");
+    gtk_file_dialog_set_initial_name(dialog, action->filename);
+    UserScriptAction *context = g_new0(UserScriptAction, 1);
+    context->browser = action->browser;
+    context->filename = g_strdup(action->filename);
+    gtk_file_dialog_save(dialog, GTK_WINDOW(action->browser->window), NULL,
+                         userscript_exported, context);
+    g_object_unref(dialog);
+}
+
+static void show_userscript_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Userscripts");
+    gtk_window_set_default_size(GTK_WINDOW(window), 620, 440);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    GtkWidget *description = gtk_label_new(
+        "Enable or disable imported scripts. Scripts run on declared @match sites at their "
+        "configured document start/end timing, and never in private tabs. Reload pages after changes.");
+    gtk_label_set_wrap(GTK_LABEL(description), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
+    gtk_box_append(GTK_BOX(box), description);
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(box), scroll);
+    GDir *dir = g_dir_open(browser->userscripts_path, 0, NULL);
+    const char *name;
+    while (dir && (name = g_dir_read_name(dir))) {
+        if (!g_str_has_suffix(name, ".js")) continue;
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        char *script_path = g_build_filename(browser->userscripts_path, name, NULL);
+        char *script_source = NULL;
+        char *script_title = NULL;
+        char *script_version = NULL;
+        char *script_description = NULL;
+        char *compatibility_warning = NULL;
+        char *match_label = g_strdup("No valid site matches");
+        char *match_tooltip = NULL;
+        if (g_file_get_contents(script_path, &script_source, NULL, NULL)) {
+            script_title = userscript_metadata_value(script_source, "name");
+            script_version = userscript_metadata_value(script_source, "version");
+            script_description = userscript_metadata_value(script_source, "description");
+            char **grants = userscript_metadata_values(script_source, "grant");
+            GPtrArray *unsupported = g_ptr_array_new_with_free_func(g_free);
+            for (gsize grant_index = 0; grants && grants[grant_index]; grant_index++) {
+                if (!g_str_equal(grants[grant_index], "none")) {
+                    g_ptr_array_add(unsupported, g_strdup(grants[grant_index]));
+                }
+            }
+            char *required_script = userscript_metadata_value(script_source, "require");
+            if (required_script)
+                g_ptr_array_add(unsupported, g_strdup("@require"));
+            if (unsupported->len) {
+                g_ptr_array_add(unsupported, NULL);
+                char *joined = g_strjoinv(", ", (char **)unsupported->pdata);
+                compatibility_warning = g_strdup_printf("Unsupported metadata: %s", joined);
+                g_free(joined);
+            }
+            g_ptr_array_unref(unsupported);
+            g_strfreev(grants);
+            g_free(required_script);
+            char **patterns = userscript_allow_list(script_source);
+            if (patterns) {
+                guint pattern_count = g_strv_length(patterns);
+                g_free(match_label);
+                match_label = g_strdup_printf("%u URL patterns", pattern_count);
+                match_tooltip = g_strjoinv("\n", patterns);
+                g_strfreev(patterns);
+            }
+        }
+        char *display_label = script_title
+            ? (script_version ? g_strdup_printf("%s (%s)", script_title, script_version)
+                              : g_strdup(script_title))
+            : g_strdup(name);
+        GtkWidget *toggle = gtk_check_button_new_with_label(display_label);
+        if (script_description)
+            gtk_widget_set_tooltip_text(toggle, script_description);
+        gboolean enabled = !g_key_file_has_key(browser->state, "userscripts", name, NULL) ||
+            g_key_file_get_boolean(browser->state, "userscripts", name, NULL);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), enabled);
+        GtkWidget *export = gtk_button_new_with_label("Export");
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        char *timing_label = NULL;
+        if (script_source) {
+            timing_label = g_strdup(userscript_run_at(script_source) ==
+                USERSCRIPT_RUN_AT_DOCUMENT_START ? "Document start" : "Document end");
+        } else {
+            timing_label = g_strdup("Unavailable");
+        }
+        GtkWidget *scope = gtk_label_new(match_label);
+        if (match_tooltip)
+            gtk_widget_set_tooltip_text(scope, match_tooltip);
+        gtk_widget_set_valign(scope, GTK_ALIGN_CENTER);
+        GtkWidget *timing = gtk_label_new(timing_label);
+        gtk_widget_set_tooltip_text(timing,
+            "WebKitGTK injection timing from userscript @run-at metadata");
+        gtk_widget_set_valign(timing, GTK_ALIGN_CENTER);
+        GtkWidget *compatibility = gtk_label_new(
+            compatibility_warning ? compatibility_warning : "Supported metadata");
+        gtk_widget_set_valign(compatibility, GTK_ALIGN_CENTER);
+        if (compatibility_warning) {
+            gtk_widget_add_css_class(compatibility, "warning");
+            gtk_widget_set_tooltip_text(compatibility,
+                "This lightweight runner does not implement GM_* APIs or remote @require loading. The script may not work as intended.");
+        }
+        g_free(script_path);
+        g_free(script_source);
+        g_free(script_title);
+        g_free(script_version);
+        g_free(script_description);
+        g_free(compatibility_warning);
+        g_free(display_label);
+        g_free(match_label);
+        g_free(match_tooltip);
+        g_free(timing_label);
+        UserScriptAction *toggle_action = g_new0(UserScriptAction, 1);
+        toggle_action->browser = browser;
+        toggle_action->filename = g_strdup(name);
+        g_signal_connect_data(toggle, "toggled", G_CALLBACK(user_script_toggle),
+                              toggle_action, user_script_action_free, 0);
+        UserScriptAction *export_action = g_new0(UserScriptAction, 1);
+        export_action->browser = browser;
+        export_action->filename = g_strdup(name);
+        g_signal_connect_data(export, "clicked", G_CALLBACK(user_script_export),
+                              export_action, user_script_action_free, 0);
+        UserScriptAction *remove_action = g_new0(UserScriptAction, 1);
+        remove_action->browser = browser;
+        remove_action->filename = g_strdup(name);
+        g_signal_connect_data(remove, "clicked", G_CALLBACK(user_script_remove),
+                              remove_action, user_script_action_free, 0);
+        g_object_set_data(G_OBJECT(remove), "script-row", row);
+        gtk_widget_set_hexpand(toggle, TRUE);
+        gtk_box_append(GTK_BOX(row), toggle);
+        gtk_box_append(GTK_BOX(row), scope);
+        gtk_box_append(GTK_BOX(row), timing);
+        gtk_box_append(GTK_BOX(row), compatibility);
+        gtk_box_append(GTK_BOX(row), export);
+        gtk_box_append(GTK_BOX(row), remove);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    if (dir) g_dir_close(dir);
+    GtkWidget *import = gtk_button_new_with_label("Import userscript…");
+    g_signal_connect(import, "clicked", G_CALLBACK(import_userscript_clicked), browser);
+    gtk_box_append(GTK_BOX(box), import);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void import_userscript_clicked(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Import JavaScript userscript");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(browser->window), NULL, userscript_imported, browser);
+}
+
+static void show_filter_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Content filters");
+    gtk_window_set_default_size(GTK_WINDOW(window), 560, 420);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(box, 16);
+    gtk_widget_set_margin_end(box, 16);
+    gtk_widget_set_margin_top(box, 16);
+    gtk_widget_set_margin_bottom(box, 16);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    GtkWidget *description = gtk_label_new(
+        "Import local ABP-style .txt lists. Supported rules: ||domain^ and "
+        "||domain^$third-party. Exceptions, cosmetic rules, and other options "
+        "are skipped. Imported lists are saved and reloaded at startup.");
+    gtk_label_set_wrap(GTK_LABEL(description), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
+    gtk_box_append(GTK_BOX(box), description);
+    GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_widget_set_vexpand(list, TRUE);
+    gtk_box_append(GTK_BOX(box), list);
+    for (guint i = 0; browser->filter_entries && i < browser->filter_entries->len; i++) {
+        ImportedFilter *entry = g_ptr_array_index(browser->filter_entries, i);
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        if (entry->row) g_object_unref(entry->row);
+        entry->row = g_object_ref(row);
+        GtkWidget *toggle = gtk_check_button_new_with_label(entry->name);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), entry->enabled);
+        g_object_set_data(G_OBJECT(toggle), "browser", browser);
+        g_signal_connect(toggle, "toggled", G_CALLBACK(filter_toggle_changed), entry);
+        GtkWidget *detail = gtk_label_new(NULL);
+        char *summary = g_strdup_printf("%u rules · %u skipped", entry->accepted, entry->skipped);
+        gtk_label_set_text(GTK_LABEL(detail), summary);
+        g_free(summary);
+        gtk_widget_set_hexpand(detail, TRUE);
+        gtk_widget_set_halign(detail, GTK_ALIGN_END);
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        g_object_set_data(G_OBJECT(remove), "browser", browser);
+        g_object_set_data(G_OBJECT(remove), "filter-entry", entry);
+        g_signal_connect(remove, "clicked", G_CALLBACK(remove_filter_clicked), NULL);
+        gtk_box_append(GTK_BOX(row), toggle);
+        gtk_box_append(GTK_BOX(row), detail);
+        gtk_box_append(GTK_BOX(row), remove);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+    }
+    GtkWidget *import = gtk_button_new_with_label("Import local .txt list");
+    gtk_box_append(GTK_BOX(box), import);
+    GtkWidget *remote_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *remote_url = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(remote_url), "https://example.org/filters.txt");
+    gtk_widget_set_hexpand(remote_url, TRUE);
+    g_object_set_data(G_OBJECT(remote_url), "browser", browser);
+    GtkWidget *remote_add = gtk_button_new_with_label("Add URL");
+    gtk_box_append(GTK_BOX(remote_row), remote_url);
+    gtk_box_append(GTK_BOX(remote_row), remote_add);
+    gtk_box_append(GTK_BOX(box), remote_row);
+    g_signal_connect(remote_add, "clicked",
+                     G_CALLBACK(add_remote_filter_clicked), remote_url);
+    g_signal_connect(import, "clicked",
+                     G_CALLBACK(import_filter_clicked), browser);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void load_imported_filter_lists(Browser *browser) {
+    GDir *directory = g_dir_open(browser->filter_lists_path, 0, NULL);
+    if (!directory) return;
+    const char *entry;
+    while ((entry = g_dir_read_name(directory)) != NULL) {
+        if (!g_str_has_suffix(entry, ".txt")) continue;
+        char *path = g_build_filename(browser->filter_lists_path, entry, NULL);
+        char *path_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+        char *filter_id = g_strdup_printf("abp-%s", path_hash);
+        char *url = g_key_file_get_string(browser->state, "filter-sources",
+                                          filter_id, NULL);
+        if (url) {
+            fetch_remote_filter_list(browser, url);
+            g_free(url);
+        } else {
+            compile_filter_file(browser, path, entry);
+        }
+        g_free(filter_id);
+        g_free(path_hash);
+        g_free(path);
+    }
+    g_dir_close(directory);
+}
+
+static void initialize_filter_engine(Browser *browser) {
+    char *path = g_build_filename(browser->data_dir,
+                                  "compiled-filters", NULL);
+    browser->filter_store = webkit_user_content_filter_store_new(path);
+    GBytes *bytes = g_bytes_new_static(builtin_filter_json,
+                                       strlen(builtin_filter_json));
+    webkit_user_content_filter_store_save(browser->filter_store,
+        "builtin-tracking-protection", bytes, NULL, filter_saved, browser);
+    g_bytes_unref(bytes);
+    g_free(path);
+    load_imported_filter_lists(browser);
+}
+
+static void browser_settings_save(GtkButton *button, gpointer user_data) {
+    (void)button;
+    gpointer *data = user_data;
+    Browser *browser = data[0];
+    GtkWidget *engine = data[1];
+    GtkWidget *homepage = data[2];
+    GtkWidget *new_tabs = data[3];
+    GtkWidget *startup = data[4];
+    const char *shortcut_keys[] = {"focus-address", "new-tab", "close-tab", "reload", "find"};
+    for (guint i = 0; i < 5; i++) {
+        const char *value = gtk_editable_get_text(GTK_EDITABLE(data[5 + i]));
+        guint key = 0;
+        GdkModifierType mods = 0;
+        gtk_accelerator_parse(value, &key, &mods);
+        if (!key || !*value) {
+            gtk_label_set_text(GTK_LABEL(browser->status),
+                               "Invalid shortcut. Use an accelerator such as <Control>l.");
+            return;
+        }
+        g_free(browser->shortcuts[i]);
+        browser->shortcuts[i] = g_strdup(value);
+        g_key_file_set_string(browser->state, "shortcuts", shortcut_keys[i], value);
+    }
+    const char *engines[] = {"DuckDuckGo", "Google", "Brave"};
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(engine));
+    g_free(browser->search_engine);
+    browser->search_engine = g_strdup(engines[selected < 3 ? selected : 0]);
+    g_free(browser->homepage);
+    browser->homepage = g_strdup(gtk_editable_get_text(GTK_EDITABLE(homepage)));
+    g_strstrip(browser->homepage);
+    browser->use_homepage_new_tabs =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(new_tabs));
+    const char *startup_modes[] = {"restore", "homepage", "blank"};
+    guint startup_selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(startup));
+    g_free(browser->startup_mode);
+    browser->startup_mode = g_strdup(startup_modes[startup_selected < 3
+        ? startup_selected : 0]);
+    g_key_file_set_string(browser->state, "settings", "search-engine",
+                          browser->search_engine);
+    g_key_file_set_string(browser->state, "settings", "homepage",
+                          browser->homepage);
+    g_key_file_set_boolean(browser->state, "settings", "homepage-new-tabs",
+                           browser->use_homepage_new_tabs);
+    g_key_file_set_string(browser->state, "settings", "startup-mode",
+                          browser->startup_mode);
+    save_session(browser);
+    gtk_label_set_text(GTK_LABEL(browser->status), "Browser settings saved");
+    GtkWindow *window = g_object_get_data(G_OBJECT(button), "settings-window");
+    if (window) gtk_window_destroy(window);
+}
+
+static void show_browser_settings(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Browser settings");
+    gtk_window_set_default_size(GTK_WINDOW(window), 560, 620);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_start(root, 18);
+    gtk_widget_set_margin_end(root, 18);
+    gtk_widget_set_margin_top(root, 18);
+    gtk_widget_set_margin_bottom(root, 18);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    GtkWidget *engine_label = gtk_label_new("Default search engine");
+    gtk_label_set_xalign(GTK_LABEL(engine_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), engine_label);
+    const char *engines[] = {"DuckDuckGo", "Google", "Brave", NULL};
+    GtkStringList *engine_model = gtk_string_list_new(engines);
+    GtkWidget *engine = gtk_drop_down_new(G_LIST_MODEL(engine_model), NULL);
+    guint selected = g_str_equal(browser->search_engine, "Google") ? 1
+        : g_str_equal(browser->search_engine, "Brave") ? 2 : 0;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(engine), selected);
+    gtk_box_append(GTK_BOX(root), engine);
+
+    GtkWidget *home_label = gtk_label_new("Homepage URL");
+    gtk_label_set_xalign(GTK_LABEL(home_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), home_label);
+    GtkWidget *homepage = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(homepage), "https://example.com");
+    gtk_editable_set_text(GTK_EDITABLE(homepage),
+                          browser->homepage ? browser->homepage : "");
+    gtk_box_append(GTK_BOX(root), homepage);
+
+    GtkWidget *new_tabs = gtk_check_button_new_with_label(
+        "Open the homepage when creating a new tab");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(new_tabs),
+                                browser->use_homepage_new_tabs);
+    gtk_box_append(GTK_BOX(root), new_tabs);
+    GtkWidget *startup_label = gtk_label_new("When the browser starts");
+    gtk_label_set_xalign(GTK_LABEL(startup_label), 0.0f);
+    gtk_box_append(GTK_BOX(root), startup_label);
+    const char *startup_options[] = {
+        "Restore previous session", "Open homepage", "Open a blank page", NULL
+    };
+    GtkStringList *startup_model = gtk_string_list_new(startup_options);
+    GtkWidget *startup = gtk_drop_down_new(G_LIST_MODEL(startup_model), NULL);
+    guint startup_selected = g_strcmp0(browser->startup_mode, "homepage") == 0 ? 1
+        : g_strcmp0(browser->startup_mode, "blank") == 0 ? 2 : 0;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(startup), startup_selected);
+    gtk_box_append(GTK_BOX(root), startup);
+
+    const char *shortcut_labels[] = {"Focus address bar", "New tab", "Close tab", "Reload", "Find in page"};
+    const char *shortcut_defaults[] = {"<Control>l", "<Control>t", "<Control>w", "<Control>r", "<Control>f"};
+    GtkWidget *shortcut_entries[5];
+    GtkWidget *shortcut_heading = gtk_label_new("Keyboard shortcuts (GTK accelerator format)");
+    gtk_label_set_xalign(GTK_LABEL(shortcut_heading), 0.0f);
+    gtk_box_append(GTK_BOX(root), shortcut_heading);
+    for (guint i = 0; i < 5; i++) {
+        GtkWidget *label = gtk_label_new(shortcut_labels[i]);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_box_append(GTK_BOX(root), label);
+        shortcut_entries[i] = gtk_entry_new();
+        gtk_editable_set_text(GTK_EDITABLE(shortcut_entries[i]),
+            browser->shortcuts[i] ? browser->shortcuts[i] : shortcut_defaults[i]);
+        gtk_box_append(GTK_BOX(root), shortcut_entries[i]);
+    }
+
+    GtkWidget *note = gtk_label_new(
+        "Search engine changes apply to searches entered in the address bar. "
+        "Leave the homepage empty to use a blank new tab.");
+    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+    gtk_widget_add_css_class(note, "dim-label");
+    gtk_box_append(GTK_BOX(root), note);
+
+    GtkWidget *save = gtk_button_new_with_label("Save settings");
+    gpointer *data = g_new0(gpointer, 10);
+    data[0] = browser; data[1] = engine; data[2] = homepage;
+    data[3] = new_tabs; data[4] = startup;
+    for (guint i = 0; i < 5; i++) data[5 + i] = shortcut_entries[i];
+    g_object_set_data_full(G_OBJECT(window), "settings-data", data, g_free);
+    g_object_set_data(G_OBJECT(save), "settings-window", window);
+    g_signal_connect(save, "clicked", G_CALLBACK(browser_settings_save), data);
+    gtk_box_append(GTK_BOX(root), save);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+
+typedef struct {
+    Browser *browser;
+    GtkWidget *window;
+    GtkWidget *list;
+} ExtensionManager;
+
+typedef struct {
+    ExtensionManager *manager;
+    char *extension_id;
+} ExtensionRow;
+
+static void extension_manager_refresh(ExtensionManager *manager);
+
+static void extension_row_free(gpointer data) {
+    ExtensionRow *row = data;
+    if (!row) return;
+    g_free(row->extension_id);
+    g_free(row);
+}
+
+static void extension_enabled_toggled(GtkCheckButton *button, gpointer user_data) {
+    ExtensionRow *row = user_data;
+    Browser *browser = row->manager->browser;
+    g_key_file_set_boolean(browser->state, "extensions", row->extension_id,
+                           gtk_check_button_get_active(button));
+    g_key_file_save_to_file(browser->state, browser->state_path, NULL);
+    if (!gtk_check_button_get_active(button) && browser->extension_backgrounds)
+        g_hash_table_remove(browser->extension_backgrounds, row->extension_id);
+    gtk_label_set_text(GTK_LABEL(browser->status),
+        gtk_check_button_get_active(button)
+            ? "Extension enabled. Reload matching pages to apply its content scripts."
+            : "Extension disabled. Reload pages to remove its content scripts.");
+}
+
+
+static void extension_show_error(GtkWindow *parent, const char *message) {
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Extension error");
+    gtk_window_set_transient_for(GTK_WINDOW(window), parent);
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(box, 16);
+    gtk_widget_set_margin_bottom(box, 16);
+    gtk_widget_set_margin_start(box, 16);
+    gtk_widget_set_margin_end(box, 16);
+    GtkWidget *label = gtk_label_new(message);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_append(GTK_BOX(box), label);
+    GtkWidget *close = gtk_button_new_with_label("Close");
+    gtk_box_append(GTK_BOX(box), close);
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(gtk_window_destroy), window);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+
+static char *extension_popup_path(Browser *browser, const char *extension_id) {
+    char *path = g_build_filename(browser->extensions_path, extension_id,
+                                  "manifest.json", NULL);
+    JsonParser *parser = json_parser_new();
+    char *popup = NULL;
+    if (json_parser_load_from_file(parser, path, NULL) &&
+        JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+        JsonObject *manifest = json_node_get_object(json_parser_get_root(parser));
+        const char *sections[] = {"action", "browser_action"};
+        for (guint i = 0; i < G_N_ELEMENTS(sections) && !popup; i++) {
+            JsonNode *section_node = json_object_get_member(manifest, sections[i]);
+            if (!section_node || !JSON_NODE_HOLDS_OBJECT(section_node)) continue;
+            JsonObject *section = json_node_get_object(section_node);
+            JsonNode *popup_node = json_object_get_member(section, "default_popup");
+            if (popup_node && JSON_NODE_HOLDS_VALUE(popup_node) &&
+                json_node_get_value_type(popup_node) == G_TYPE_STRING)
+                popup = g_strdup(json_node_get_string(popup_node));
+        }
+    }
+    g_object_unref(parser);
+    g_free(path);
+    return popup;
+}
+
+static gboolean extension_manifest_has_permission(JsonObject *manifest,
+                                                    const char *wanted) {
+    JsonNode *permissions_node = json_object_get_member(manifest, "permissions");
+    if (!permissions_node || !JSON_NODE_HOLDS_ARRAY(permissions_node)) return FALSE;
+    JsonArray *permissions = json_node_get_array(permissions_node);
+    for (guint i = 0; i < json_array_get_length(permissions); i++) {
+        JsonNode *item = json_array_get_element(permissions, i);
+        if (JSON_NODE_HOLDS_VALUE(item) &&
+            json_node_get_value_type(item) == G_TYPE_STRING &&
+            g_strcmp0(json_node_get_string(item), wanted) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static void extension_popup_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionRow *row = user_data;
+    Browser *browser = row->manager->browser;
+    gboolean enabled = !g_key_file_has_key(browser->state, "extensions",
+        row->extension_id, NULL) ||
+        g_key_file_get_boolean(browser->state, "extensions",
+                               row->extension_id, NULL);
+    if (!enabled) {
+        extension_show_error(GTK_WINDOW(row->manager->window),
+                             "Enable this extension before opening its popup.");
+        return;
+    }
+    char *popup_path = extension_popup_path(browser, row->extension_id);
+    if (!popup_path || !*popup_path) {
+        g_free(popup_path);
+        return;
+    }
+    char *extension_root = g_build_filename(browser->extensions_path,
+                                             row->extension_id, NULL);
+    char *html = extension_load_resource(extension_root, popup_path);
+    char *popup_file = g_build_filename(extension_root, popup_path, NULL);
+    char *base_uri = g_filename_to_uri(popup_file, NULL, NULL);
+    if (!html || !base_uri) {
+        extension_show_error(GTK_WINDOW(row->manager->window),
+                             "The extension popup could not be loaded. Check its path and file size.");
+        g_free(html);
+        g_free(base_uri);
+        g_free(popup_file);
+        g_free(extension_root);
+        g_free(popup_path);
+        return;
+    }
+
+    char *manifest_path = g_build_filename(extension_root, "manifest.json", NULL);
+    JsonParser *parser = json_parser_new();
+    if (!json_parser_load_from_file(parser, manifest_path, NULL) ||
+        !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+        extension_show_error(GTK_WINDOW(row->manager->window),
+                             "The extension manifest could not be read.");
+        g_object_unref(parser);
+        g_free(manifest_path);
+        g_free(html);
+        g_free(base_uri);
+        g_free(popup_file);
+        g_free(extension_root);
+        g_free(popup_path);
+        return;
+    }
+    JsonObject *manifest = json_node_get_object(json_parser_get_root(parser));
+    gboolean storage_permission = extension_manifest_has_permission(manifest, "storage");
+    gboolean tabs_permission = extension_manifest_has_permission(manifest, "tabs");
+    JsonGenerator *generator = json_generator_new();
+    json_generator_set_root(generator, json_parser_get_root(parser));
+    char *manifest_json = json_generator_to_data(generator, NULL);
+    char *bootstrap = extension_runtime_bootstrap(row->extension_id, manifest_json);
+
+    WebKitUserContentManager *content_manager = webkit_user_content_manager_new();
+    WebKitWebView *view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+        "user-content-manager", content_manager,
+        "network-session", browser->network_session, NULL));
+    g_object_set_data(G_OBJECT(content_manager), "browser-view", view);
+    register_extension_bridge(browser, content_manager, row->extension_id,
+                              storage_permission, tabs_permission);
+    const char *file_matches[] = {"file:///*", NULL};
+    WebKitUserScript *runtime_script = webkit_user_script_new_for_world(
+        bootstrap, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, row->extension_id,
+        file_matches, NULL);
+    webkit_user_content_manager_add_script(content_manager, runtime_script);
+    webkit_user_script_unref(runtime_script);
+    g_object_unref(content_manager);
+
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Extension popup");
+    gtk_window_set_default_size(GTK_WINDOW(window), 420, 600);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(row->manager->window));
+    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(view));
+    gtk_window_present(GTK_WINDOW(window));
+    webkit_web_view_load_html(view, html, base_uri);
+
+    g_free(bootstrap);
+    g_free(manifest_json);
+    g_object_unref(generator);
+    g_object_unref(parser);
+    g_free(manifest_path);
+    g_free(html);
+    g_free(base_uri);
+    g_free(popup_file);
+    g_free(extension_root);
+    g_free(popup_path);
+}
+
+static void extension_remove_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionRow *row = user_data;
+    GError *error = NULL;
+    if (!browser_extension_uninstall(row->manager->browser->extensions_path,
+                                     row->extension_id, &error)) {
+        char *message = g_strdup_printf("Could not remove extension: %s",
+            error ? error->message : "Unknown error");
+        extension_show_error(GTK_WINDOW(row->manager->window), message);
+        g_free(message);
+        g_clear_error(&error);
+        return;
+    }
+    if (row->manager->browser->extension_backgrounds)
+        g_hash_table_remove(row->manager->browser->extension_backgrounds,
+                            row->extension_id);
+    g_key_file_remove_key(row->manager->browser->state, "extensions",
+                          row->extension_id, NULL);
+    g_key_file_save_to_file(row->manager->browser->state,
+                            row->manager->browser->state_path, NULL);
+    extension_manager_refresh(row->manager);
+    gtk_label_set_text(GTK_LABEL(row->manager->browser->status),
+                       "Extension removed");
+}
+
+static void extension_install_response(GObject *source, GAsyncResult *result,
+                                       gpointer user_data) {
+    ExtensionManager *manager = user_data;
+    GError *error = NULL;
+    GFile *folder = gtk_file_dialog_select_folder_finish(
+        GTK_FILE_DIALOG(source), result, &error);
+    if (folder) {
+        char *path = g_file_get_path(folder);
+        char *id = path ? browser_extension_install_directory(
+            path, manager->browser->extensions_path, &error) : NULL;
+        if (id) {
+            g_key_file_set_boolean(manager->browser->state, "extensions", id, FALSE);
+            g_key_file_save_to_file(manager->browser->state,
+                                    manager->browser->state_path, NULL);
+            gtk_label_set_text(GTK_LABEL(manager->browser->status),
+                "Extension installed disabled. Review its requested permissions before enabling it.");
+            g_free(id);
+            extension_manager_refresh(manager);
+        }
+        g_free(path);
+        g_object_unref(folder);
+    }
+    if (error) {
+        char *message = g_strdup_printf("Could not install extension: %s", error->message);
+        extension_show_error(GTK_WINDOW(manager->window), message);
+        g_free(message);
+        g_clear_error(&error);
+    }
+}
+
+
+static void extension_zip_install_response(GObject *source, GAsyncResult *result,
+                                           gpointer user_data) {
+    ExtensionManager *manager = user_data;
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (file) {
+        char *path = g_file_get_path(file);
+        if (!path || !g_str_has_suffix(path, ".zip")) {
+            extension_show_error(GTK_WINDOW(manager->window),
+                "Only ZIP archives are accepted. CRX files require signature verification and are not accepted yet.");
+        } else {
+            char *id = browser_extension_install_zip(path,
+                manager->browser->extensions_path, &error);
+            if (id) {
+                g_key_file_set_boolean(manager->browser->state, "extensions", id, FALSE);
+                g_key_file_save_to_file(manager->browser->state,
+                                        manager->browser->state_path, NULL);
+                gtk_label_set_text(GTK_LABEL(manager->browser->status),
+                    "ZIP extension installed disabled. Review its requested permissions before enabling it.");
+                g_free(id);
+                extension_manager_refresh(manager);
+            }
+        }
+        g_free(path);
+        g_object_unref(file);
+    }
+    if (error) {
+        char *message = g_strdup_printf("Could not install ZIP extension: %s",
+                                         error->message);
+        extension_show_error(GTK_WINDOW(manager->window), message);
+        g_free(message);
+        g_clear_error(&error);
+    }
+}
+
+static void extension_install_zip_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionManager *manager = user_data;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Choose an extension ZIP archive");
+    gtk_file_dialog_open(dialog, GTK_WINDOW(manager->window), NULL,
+                         extension_zip_install_response, manager);
+}
+
+static void extension_install_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    ExtensionManager *manager = user_data;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Choose an unpacked extension folder");
+    gtk_file_dialog_select_folder(dialog, GTK_WINDOW(manager->window), NULL,
+                                  extension_install_response, manager);
+}
+
+static void extension_manager_refresh(ExtensionManager *manager) {
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(manager->list)))
+        gtk_box_remove(GTK_BOX(manager->list), child);
+
+    GDir *directory = g_dir_open(manager->browser->extensions_path, 0, NULL);
+    const char *name;
+    guint count = 0;
+    while (directory && (name = g_dir_read_name(directory))) {
+        if (strlen(name) != 32) continue;
+        char *manifest_path = g_build_filename(manager->browser->extensions_path,
+                                               name, "manifest.json", NULL);
+        char *contents = NULL;
+        gsize length = 0;
+        if (!g_file_get_contents(manifest_path, &contents, &length, NULL)) {
+            g_free(manifest_path);
+            continue;
+        }
+        BrowserExtensionManifest *manifest =
+            browser_extension_manifest_parse(contents, (gssize)length, NULL);
+        g_free(contents);
+        g_free(manifest_path);
+        if (!manifest) continue;
+
+        GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *enabled = gtk_check_button_new_with_label(manifest->name);
+        gboolean active = !g_key_file_has_key(manager->browser->state,
+            "extensions", name, NULL) ||
+            g_key_file_get_boolean(manager->browser->state, "extensions", name, NULL);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(enabled), active);
+        gtk_widget_set_hexpand(enabled, TRUE);
+
+        ExtensionRow *row = g_new0(ExtensionRow, 1);
+        row->manager = manager;
+        row->extension_id = g_strdup(name);
+        g_object_set_data_full(G_OBJECT(enabled), "extension-row", row,
+                               extension_row_free);
+        g_signal_connect(enabled, "toggled",
+                         G_CALLBACK(extension_enabled_toggled), row);
+
+        char *permission_text = g_strjoinv(", ", manifest->permissions);
+        char *host_text = g_strjoinv(", ", manifest->host_permissions);
+        char *details_text = g_strdup_printf("v%s · permissions: %s · sites: %s",
+            manifest->version ? manifest->version : "?",
+            permission_text && *permission_text ? permission_text : "none",
+            host_text && *host_text ? host_text : "none");
+        GtkWidget *details = gtk_label_new(details_text);
+        gtk_label_set_ellipsize(GTK_LABEL(details), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_size_request(details, 180, -1);
+        g_free(details_text);
+        g_free(permission_text);
+        g_free(host_text);
+        gtk_widget_add_css_class(details, "dim-label");
+        char *popup_path = extension_popup_path(manager->browser, name);
+        if (popup_path && *popup_path) {
+            GtkWidget *open_popup = gtk_button_new_with_label("Open popup");
+            ExtensionRow *popup_row = g_new0(ExtensionRow, 1);
+            popup_row->manager = manager;
+            popup_row->extension_id = g_strdup(name);
+            g_object_set_data_full(G_OBJECT(open_popup), "extension-row",
+                                   popup_row, extension_row_free);
+            g_signal_connect(open_popup, "clicked",
+                             G_CALLBACK(extension_popup_clicked), popup_row);
+            gtk_widget_set_sensitive(open_popup, active);
+            gtk_box_append(GTK_BOX(row_box), open_popup);
+        }
+        g_free(popup_path);
+        GtkWidget *remove = gtk_button_new_with_label("Remove");
+        ExtensionRow *remove_row = g_new0(ExtensionRow, 1);
+        remove_row->manager = manager;
+        remove_row->extension_id = g_strdup(name);
+        g_object_set_data_full(G_OBJECT(remove), "extension-row", remove_row,
+                               extension_row_free);
+        g_signal_connect(remove, "clicked",
+                         G_CALLBACK(extension_remove_clicked), remove_row);
+
+        gtk_box_append(GTK_BOX(row_box), enabled);
+        gtk_box_append(GTK_BOX(row_box), details);
+        gtk_box_append(GTK_BOX(row_box), remove);
+        gtk_box_append(GTK_BOX(manager->list), row_box);
+        browser_extension_manifest_free(manifest);
+        count++;
+    }
+    if (directory) g_dir_close(directory);
+    if (count == 0) {
+        GtkWidget *empty = gtk_label_new(
+            "No extensions installed. Install an unpacked extension folder to begin.");
+        gtk_label_set_wrap(GTK_LABEL(empty), TRUE);
+        gtk_box_append(GTK_BOX(manager->list), empty);
+    }
+}
+
+static void show_extension_manager(GtkButton *button, Browser *browser) {
+    (void)button;
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Extensions");
+    gtk_window_set_default_size(GTK_WINDOW(window), 520, 440);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(browser->window));
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+
+    GtkWidget *note = gtk_label_new(
+        "Unpacked extensions only. Enabled content scripts, supported background scripts and popup pages run in isolated extension contexts. Review permissions before enabling. MV3 service workers and store installation are not supported yet.");
+    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+    gtk_box_append(GTK_BOX(root), note);
+
+    GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_append(GTK_BOX(root), list);
+    ExtensionManager *manager = g_new0(ExtensionManager, 1);
+    manager->browser = browser;
+    manager->window = window;
+    manager->list = list;
+    g_object_set_data_full(G_OBJECT(window), "extension-manager", manager, g_free);
+    extension_manager_refresh(manager);
+
+    GtkWidget *install = gtk_button_new_with_label("Install unpacked extension…");
+    gtk_box_append(GTK_BOX(root), install);
+    g_signal_connect(install, "clicked",
+                     G_CALLBACK(extension_install_clicked), manager);
+    GtkWidget *install_zip = gtk_button_new_with_label("Install extension ZIP…");
+    gtk_box_append(GTK_BOX(root), install_zip);
+    g_signal_connect(install_zip, "clicked",
+                     G_CALLBACK(extension_install_zip_clicked), manager);
+    gtk_window_present(GTK_WINDOW(window));
+}
+
+static void activate(GtkApplication *app, gpointer user_data) {
+    Browser *browser = user_data;
+    if (browser->window) {
+        gtk_window_present(GTK_WINDOW(browser->window));
+        return;
+    }
+
+    browser->window = gtk_application_window_new(app);
+    gtk_window_set_default_size(GTK_WINDOW(browser->window), 1280, 820);
+    gtk_window_set_title(GTK_WINDOW(browser->window), "Search");
+    g_signal_connect(browser->window, "close-request", G_CALLBACK(window_close), browser);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_window_set_child(GTK_WINDOW(browser->window), root);
+    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_top(header, 8);
+    gtk_widget_set_margin_bottom(header, 8);
+    gtk_widget_set_margin_start(header, 10);
+    gtk_widget_set_margin_end(header, 10);
+    gtk_box_append(GTK_BOX(root), header);
+
+    browser->find_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_start(browser->find_bar, 10);
+    gtk_widget_set_margin_end(browser->find_bar, 10);
+    gtk_widget_set_margin_bottom(browser->find_bar, 6);
+    browser->find_entry = gtk_search_entry_new();
+    gtk_widget_set_hexpand(browser->find_entry, TRUE);
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(browser->find_entry),
+                                           "Find in page");
+    GtkWidget *find_previous = gtk_button_new_with_label("Previous");
+    GtkWidget *find_next = gtk_button_new_with_label("Next");
+    GtkWidget *find_close = gtk_button_new_with_label("Close");
+    gtk_box_append(GTK_BOX(browser->find_bar), browser->find_entry);
+    gtk_box_append(GTK_BOX(browser->find_bar), find_previous);
+    gtk_box_append(GTK_BOX(browser->find_bar), find_next);
+    gtk_box_append(GTK_BOX(browser->find_bar), find_close);
+    gtk_box_append(GTK_BOX(root), browser->find_bar);
+    gtk_widget_set_visible(browser->find_bar, FALSE);
+    g_signal_connect(browser->find_entry, "search-changed",
+                     G_CALLBACK(find_update), browser);
+    g_signal_connect(find_previous, "clicked",
+                     G_CALLBACK(find_previous_clicked), browser);
+    g_signal_connect(find_next, "clicked",
+                     G_CALLBACK(find_next_clicked), browser);
+    g_signal_connect(find_close, "clicked",
+                     G_CALLBACK(find_close_clicked), browser);
+
+    GtkWidget *back = gtk_button_new_from_icon_name("go-previous-symbolic");
+    GtkWidget *home = gtk_button_new_from_icon_name("go-home-symbolic");
+    GtkWidget *forward = gtk_button_new_from_icon_name("go-next-symbolic");
+    GtkWidget *reload = gtk_button_new_from_icon_name("view-refresh-symbolic");
+    GtkWidget *add = gtk_button_new_from_icon_name("tab-new-symbolic");
+    GtkWidget *bookmark = gtk_button_new_from_icon_name("starred-symbolic");
+    GtkWidget *tab_group = gtk_button_new_from_icon_name("view-grid-symbolic");
+    GtkWidget *bookmarks = gtk_button_new_from_icon_name("user-bookmarks-symbolic");
+    GtkWidget *history = gtk_button_new_from_icon_name("document-open-recent-symbolic");
+    GtkWidget *downloads = gtk_button_new_from_icon_name("folder-download-symbolic");
+    GtkWidget *reader = gtk_button_new_from_icon_name("view-readermode-symbolic");
+    GtkWidget *hide_element = gtk_button_new_from_icon_name("view-reveal-symbolic");
+    GtkWidget *split = gtk_button_new_from_icon_name("view-dual-symbolic");
+    GtkWidget *pip = gtk_button_new_from_icon_name("media-playback-start-symbolic");
+    GtkWidget *passwords = gtk_button_new_from_icon_name("changes-prevent-symbolic");
+    GtkWidget *filters = gtk_button_new_from_icon_name("security-high-symbolic");
+    GtkWidget *userscripts = gtk_button_new_from_icon_name("application-x-javascript-symbolic");
+    GtkWidget *extensions = gtk_button_new_from_icon_name("application-x-addon-symbolic");
+    gtk_widget_set_tooltip_text(extensions, "Manage browser extensions");
+    gtk_widget_set_tooltip_text(userscripts, "Manage JavaScript userscripts");
+    GtkWidget *site_permissions = gtk_button_new_from_icon_name("security-medium-symbolic");
+    GtkWidget *private_tab = gtk_button_new_from_icon_name("view-private-symbolic");
+    GtkWidget *settings = gtk_button_new_from_icon_name("emblem-system-symbolic");
+    GtkWidget *profiles = gtk_button_new_from_icon_name("system-users-symbolic");
+    gtk_widget_set_tooltip_text(home, "Open homepage");
+    gtk_widget_set_tooltip_text(bookmark, "Bookmark this page");
+    gtk_widget_set_tooltip_text(tab_group, "Assign current tab to a group");
+    gtk_widget_set_tooltip_text(bookmarks, "Show bookmarks");
+    gtk_widget_set_tooltip_text(history, "Show history");
+    gtk_widget_set_tooltip_text(downloads, "Downloads");
+    gtk_widget_set_tooltip_text(reader, "Reader mode");
+    gtk_widget_set_tooltip_text(hide_element, "Hide an element");
+    gtk_widget_set_tooltip_text(split, "Toggle split view");
+    gtk_widget_set_tooltip_text(pip, "Picture-in-picture");
+    gtk_widget_set_tooltip_text(passwords, "Password manager (system keyring)");
+    gtk_widget_set_tooltip_text(filters, "Content filter lists");
+    gtk_widget_set_tooltip_text(site_permissions, "Site permissions and pop-up controls");
+    gtk_widget_set_tooltip_text(private_tab, "New private tab (Ctrl+Shift+N)");
+    gtk_widget_set_tooltip_text(settings, "Browser settings");
+    gtk_widget_set_tooltip_text(profiles, "Manage browser profiles");
+    gtk_box_append(GTK_BOX(header), back);
+    gtk_box_append(GTK_BOX(header), forward);
+    gtk_box_append(GTK_BOX(header), reload);
+    gtk_box_append(GTK_BOX(header), home);
+
+    browser->address = gtk_entry_new();
+    gtk_widget_set_hexpand(browser->address, TRUE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(browser->address), "Search or enter address");
+    gtk_box_append(GTK_BOX(header), browser->address);
+    gtk_box_append(GTK_BOX(header), bookmark);
+    gtk_box_append(GTK_BOX(header), tab_group);
+    gtk_box_append(GTK_BOX(header), bookmarks);
+    gtk_box_append(GTK_BOX(header), history);
+    gtk_box_append(GTK_BOX(header), downloads);
+    gtk_box_append(GTK_BOX(header), reader);
+    gtk_box_append(GTK_BOX(header), hide_element);
+    gtk_box_append(GTK_BOX(header), split);
+    gtk_box_append(GTK_BOX(header), pip);
+    gtk_box_append(GTK_BOX(header), passwords);
+    gtk_box_append(GTK_BOX(header), filters);
+    gtk_box_append(GTK_BOX(header), userscripts);
+    gtk_box_append(GTK_BOX(header), extensions);
+    gtk_box_append(GTK_BOX(header), site_permissions);
+    gtk_box_append(GTK_BOX(header), private_tab);
+    gtk_box_append(GTK_BOX(header), profiles);
+    gtk_box_append(GTK_BOX(header), settings);
+    gtk_box_append(GTK_BOX(header), add);
+
+    browser->tabs = gtk_notebook_new();
+    gtk_notebook_set_scrollable(GTK_NOTEBOOK(browser->tabs), TRUE);
+    gtk_notebook_set_show_border(GTK_NOTEBOOK(browser->tabs), FALSE);
+    gtk_widget_set_vexpand(browser->tabs, TRUE);
+    gtk_box_append(GTK_BOX(root), browser->tabs);
+
+    browser->status = gtk_label_new("Ready");
+    gtk_widget_set_halign(browser->status, GTK_ALIGN_START);
+    gtk_widget_set_margin_start(browser->status, 10);
+    gtk_widget_set_margin_top(browser->status, 4);
+    gtk_widget_set_margin_bottom(browser->status, 4);
+    gtk_box_append(GTK_BOX(root), browser->status);
+
+    g_signal_connect(back, "clicked", G_CALLBACK(go_back), browser);
+    g_signal_connect(forward, "clicked", G_CALLBACK(go_forward), browser);
+    g_signal_connect(reload, "clicked", G_CALLBACK(reload_page), browser);
+    g_signal_connect(home, "clicked", G_CALLBACK(go_home), browser);
+    g_signal_connect(add, "clicked", G_CALLBACK(new_tab), browser);
+    g_signal_connect(bookmark, "clicked", G_CALLBACK(add_bookmark), browser);
+    g_signal_connect(tab_group, "clicked",
+                     G_CALLBACK(show_tab_group_dialog), browser);
+    g_signal_connect(bookmarks, "clicked", G_CALLBACK(show_bookmarks), browser);
+    g_signal_connect(history, "clicked", G_CALLBACK(show_history), browser);
+    g_signal_connect(downloads, "clicked", G_CALLBACK(show_downloads), browser);
+    g_signal_connect(reader, "clicked", G_CALLBACK(open_reader), browser);
+    g_signal_connect(hide_element, "clicked", G_CALLBACK(show_element_hider), browser);
+    g_signal_connect(split, "clicked", G_CALLBACK(split_toggle), browser);
+    g_signal_connect(pip, "clicked", G_CALLBACK(request_pip), browser);
+    g_signal_connect(passwords, "clicked", G_CALLBACK(show_password_manager), browser);
+    g_signal_connect(filters, "clicked", G_CALLBACK(show_filter_manager), browser);
+    g_signal_connect(userscripts, "clicked", G_CALLBACK(show_userscript_manager), browser);
+    g_signal_connect(extensions, "clicked", G_CALLBACK(show_extension_manager), browser);
+    g_signal_connect(site_permissions, "clicked",
+                     G_CALLBACK(show_site_permissions), browser);
+    g_signal_connect(private_tab, "clicked", G_CALLBACK(new_private_tab), browser);
+    g_signal_connect(settings, "clicked", G_CALLBACK(show_browser_settings), browser);
+    g_signal_connect(profiles, "clicked", G_CALLBACK(show_profile_manager), browser);
+    g_signal_connect(browser->address, "activate", G_CALLBACK(address_activate), browser);
+    g_signal_connect(browser->tabs, "switch-page", G_CALLBACK(switch_tab), browser);
+
+    GtkEventController *keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(key_pressed), browser);
+    gtk_widget_add_controller(browser->window, keys);
+
+    g_signal_connect(browser->network_session, "download-started",
+                     G_CALLBACK(download_started), browser);
+    initialize_filter_engine(browser);
+    restore_session(browser);
+    gtk_window_present(GTK_WINDOW(browser->window));
+}
+
+static char *profile_slug_from_environment(void) {
+    const char *requested = g_getenv("SEARCH_LINUX_PROFILE");
+    if (!requested || !*requested) return g_strdup("default");
+    if (strlen(requested) > 32 || !g_ascii_isalpha(requested[0])) {
+        g_warning("Ignoring invalid SEARCH_LINUX_PROFILE; use 1-32 letters, digits or hyphens");
+        return g_strdup("default");
+    }
+    char *slug = g_ascii_strdown(requested, -1);
+    for (char *p = slug; *p; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '-') {
+            g_warning("Ignoring invalid SEARCH_LINUX_PROFILE; use 1-32 letters, digits or hyphens");
+            g_free(slug);
+            return g_strdup("default");
+        }
+    }
+    return slug;
+}
+
+static gboolean web_process_extension_message(WebKitWebContext *context,
+                                                WebKitUserMessage *message,
+                                                gpointer user_data) {
+    (void)context;
+    Browser *browser = user_data;
+    const char *name = webkit_user_message_get_name(message);
+    if (!name || !g_str_equal(name, "search-linux-native-extension-ready"))
+        return FALSE;
+
+    if (browser->status)
+        gtk_label_set_text(GTK_LABEL(browser->status),
+                           "Native WebKit extension loaded");
+    return TRUE;
+}
+
+static void initialize_web_process_extensions(WebKitWebContext *context,
+                                                gpointer user_data) {
+    (void)user_data;
+    const char *directory = g_getenv("SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR");
+    if (!directory || !*directory)
+        directory = SEARCH_LINUX_WEB_PROCESS_EXTENSION_DIR;
+
+    if (!g_file_test(directory, G_FILE_TEST_IS_DIR)) {
+        g_warning("Native WebKit extension directory is unavailable: %s", directory);
+        return;
+    }
+
+    /*
+     * WebKit loads native modules in its isolated web process. This is not
+     * the Chrome/Firefox WebExtensions API or a sandbox for untrusted modules.
+     */
+    webkit_web_context_set_web_process_extensions_directory(context, directory);
+    webkit_web_context_set_web_process_extensions_initialization_user_data(
+        context, g_variant_new_string("com.mrrex.SearchLinux"));
+}
+
+int main(int argc, char **argv) {
+    Browser browser = {0};
+    browser.profile_name = profile_slug_from_environment();
+    browser.custom_filters = g_ptr_array_new_with_free_func(g_object_unref);
+    browser.filter_entries = g_ptr_array_new_with_free_func(imported_filter_free);
+    browser.downloads = g_ptr_array_new_with_free_func(download_item_free);
+    browser.extension_backgrounds = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_object_unref);
+    browser.http_session = soup_session_new();
+
+    char *profiles_root = g_build_filename(g_get_user_data_dir(),
+        "search-linux", "profiles", NULL);
+    char *cache_root = g_build_filename(g_get_user_cache_dir(),
+        "search-linux", "profiles", NULL);
+    if (g_str_equal(browser.profile_name, "default")) {
+        /* Keep the original data paths so existing default-profile data survives. */
+        browser.data_dir = g_build_filename(g_get_user_data_dir(),
+            "search-linux", NULL);
+        browser.network_session = g_object_ref(webkit_network_session_get_default());
+    } else {
+        browser.data_dir = g_build_filename(profiles_root,
+            browser.profile_name, NULL);
+        char *profile_cache = g_build_filename(cache_root,
+            browser.profile_name, NULL);
+        char *webkit_data = g_build_filename(browser.data_dir, "webkit", NULL);
+        char *webkit_cache = g_build_filename(profile_cache, "webkit", NULL);
+        g_mkdir_with_parents(webkit_data, 0700);
+        g_mkdir_with_parents(webkit_cache, 0700);
+        browser.network_session = webkit_network_session_new(webkit_data, webkit_cache);
+        g_free(profile_cache);
+        g_free(webkit_data);
+        g_free(webkit_cache);
+    }
+    g_mkdir_with_parents(browser.data_dir, 0700);
+    g_free(profiles_root);
+    g_free(cache_root);
+
+    browser.filter_lists_path = g_build_filename(browser.data_dir,
+        "filter-lists", NULL);
+    g_mkdir_with_parents(browser.filter_lists_path, 0700);
+    browser.userscripts_path = g_build_filename(browser.data_dir,
+        "userscripts", NULL);
+    g_mkdir_with_parents(browser.userscripts_path, 0700);
+    browser.extensions_path = g_build_filename(browser.data_dir, "extensions", NULL);
+    g_mkdir_with_parents(browser.extensions_path, 0700);
+    browser.state = g_key_file_new();
+    browser.state_path = g_build_filename(browser.data_dir, "state.ini", NULL);
+    g_key_file_load_from_file(browser.state, browser.state_path, G_KEY_FILE_KEEP_COMMENTS, NULL);
+    load_download_history(&browser);
+    browser.allow_popups = g_key_file_get_boolean(browser.state,
+        "settings", "allow-popups", NULL);
+    browser.search_engine = g_key_file_get_string(browser.state,
+        "settings", "search-engine", NULL);
+    if (!browser.search_engine) browser.search_engine = g_strdup("DuckDuckGo");
+    browser.homepage = g_key_file_get_string(browser.state,
+        "settings", "homepage", NULL);
+    if (!browser.homepage) browser.homepage = g_strdup("");
+    browser.use_homepage_new_tabs = g_key_file_get_boolean(browser.state,
+        "settings", "homepage-new-tabs", NULL);
+    browser.startup_mode = g_key_file_get_string(browser.state,
+        "settings", "startup-mode", NULL);
+    if (!browser.startup_mode) browser.startup_mode = g_strdup("restore");
+    const char *shortcut_keys[] = {"focus-address", "new-tab", "close-tab", "reload", "find"};
+    for (guint i = 0; i < 5; i++)
+        browser.shortcuts[i] = g_key_file_get_string(browser.state, "shortcuts",
+                                                       shortcut_keys[i], NULL);
+
+    char *application_id = g_str_equal(browser.profile_name, "default")
+        ? g_strdup(APP_ID)
+        : g_strdup_printf(APP_ID ".Profile.%s", browser.profile_name);
+    browser.app = gtk_application_new(application_id, G_APPLICATION_DEFAULT_FLAGS);
+    g_free(application_id);
+
+    /* Configure extensions before the first WebKit web process is created. */
+    WebKitWebContext *web_context = webkit_web_context_get_default();
+    g_signal_connect(web_context, "initialize-web-process-extensions",
+                     G_CALLBACK(initialize_web_process_extensions), NULL);
+    g_signal_connect(web_context, "user-message-received",
+                     G_CALLBACK(web_process_extension_message), &browser);
+    g_signal_connect(browser.app, "activate", G_CALLBACK(activate), &browser);
+    int status = g_application_run(G_APPLICATION(browser.app), argc, argv);
+    save_session(&browser);
+    g_object_unref(browser.app);
+    if (browser.content_filter) g_object_unref(browser.content_filter);
+    if (browser.private_session) g_object_unref(browser.private_session);
+    if (browser.network_session) g_object_unref(browser.network_session);
+    if (browser.http_session) g_object_unref(browser.http_session);
+    if (browser.filter_store) g_object_unref(browser.filter_store);
+    if (browser.custom_filters) g_ptr_array_unref(browser.custom_filters);
+    if (browser.filter_entries) g_ptr_array_unref(browser.filter_entries);
+    if (browser.downloads) g_ptr_array_unref(browser.downloads);
+    if (browser.extension_backgrounds) g_hash_table_unref(browser.extension_backgrounds);
+    g_free(browser.filter_lists_path);
+    g_free(browser.data_dir);
+    g_free(browser.profile_name);
+    g_free(browser.search_engine);
+    g_free(browser.homepage);
+    g_free(browser.startup_mode);
+    for (guint i = 0; i < 5; i++) g_free(browser.shortcuts[i]);
+    g_free(browser.userscripts_path);
+    g_free(browser.extensions_path);
+    g_key_file_unref(browser.state);
+    g_free(browser.state_path);
+    return status;
+}

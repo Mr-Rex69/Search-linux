@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Search
+Comment=A quiet, native WebKit browser for Linux
+Exec=search-linux %U
+Icon=web-browser
+Terminal=false
+Categories=Network;WebBrowser;
+StartupNotify=true
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;

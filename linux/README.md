@@ -1,0 +1,89 @@
+# Search for Linux
+
+A Linux-native rewrite of Search, targeting Arch Linux distributions first (CachyOS included) and Wayland compositors such as Hyprland.
+
+This is a separate implementation, not a compatibility layer around the macOS SwiftUI/AppKit application. The macOS sources remain untouched. The Linux application uses GTK 4 and WebKitGTK 6.
+
+## Current status
+
+**Early foundation / not feature complete. Estimated feature coverage: 56%.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, private tabs backed by an ephemeral WebKit network session (Ctrl+Shift+N; private URLs are excluded from saved sessions and history), keyboard shortcuts (Ctrl+F in-page search; Ctrl++/Ctrl+-/Ctrl+0 zoom controls with persisted per-site zoom levels), local session restoration, and persistent bookmarks/history with search, individual removal, and clear-all controls; bookmark folders can be created, renamed, and deleted (deletion moves their bookmarks into the default folder); individual bookmark URLs and display titles can be edited, imported/exported titles are preserved, and bookmarks can be moved between folders and manually reordered with Up/Down controls (which restore Manual order); folders can also be selected when saving a page and imported/exported in Netscape HTML format with duplicate URL checks; named tab groups can be assigned to tabs and are restored with the session. It also has an early built-in WebKit content filter, local and remote ABP-style list subscriptions with per-list enable/disable and removal; remote lists refresh at startup and cached rules remain available offline, cosmetic hiding, a per-tab CSS selector hider, a downloads manager with progress, cancellation, completion state, open-file actions and persistent metadata history (in-progress items are marked interrupted after restart), and an improved reader window with article-focused extraction, boilerplate removal, readable headings and paragraphs, and source-page context. PDF responses use WebKit's built-in viewer when the installed engine reports support; unsupported PDF responses are sent to the downloads manager. Site permission prompts support per-origin remembered decisions, a review/clear screen, and non-persistent private-session decisions. Pop-ups are blocked by default and can be allowed in new tabs from the site-permissions screen. Browser settings allow choosing DuckDuckGo, Google or Brave for address-bar searches, configuring a homepage URL, and optionally opening that homepage in new tabs, and a toolbar home button. The settings window also supports customizing the Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+R and Ctrl+F accelerators using GTK accelerator syntax. Zoom levels are saved per website host (and port when specified); private tabs do not read or write saved site zoom. Startup behavior is configurable: restore the previous session, open the configured homepage, or start with a blank page. A manual password manager stores, retrieves and deletes credentials through the Linux Secret Service keyring; credentials are scoped to the active browser profile (with legacy default-profile entries retained); visible login-form detection and user-triggered autofill are implemented; automatic credential capture and automatic submission are not implemented. A toolbar PiP request uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
+
+## Browser profiles
+
+The default profile keeps the existing `$XDG_DATA_HOME/search-linux` settings and browsing records. Additional isolated profiles can be launched with `SEARCH_LINUX_PROFILE=<name> search-linux`, for example:
+
+```sh
+SEARCH_LINUX_PROFILE=work search-linux
+SEARCH_LINUX_PROFILE=testing search-linux
+```
+
+Profile names are case-insensitive and limited to 1–32 ASCII letters, digits and hyphens, beginning with a letter. Each named profile has separate WebKit cookies, website storage, cache, session, history, bookmarks, settings, download records, content-filter lists and userscripts. Its application identity is separate, so it can run alongside the default profile and other named profiles. The default profile retains the pre-profile data location and default WebKit session to avoid silently abandoning existing browsing data.
+
+The graphical **Profiles** control lists the default and existing named profiles, creates new profiles, opens another browser instance for the selected profile, and can rename or delete an inactive named profile. Renaming moves its browsing-data directory and WebKit cache together and migrates the profile's Secret Service credentials to the new profile attribute. If credential migration fails, the data/cache move is rolled back and the original credentials are retained. The default profile and its legacy keyring entries are never migrated by this operation. Deletion requires typing the exact profile name, moves the WebKit cache and profile data to the desktop Trash, and clears that profile's Secret Service credentials. The default and currently active profiles cannot be renamed or deleted. Close the profile in every other browser window before renaming or deleting it. Switching does not close the current profile. Named profiles use separate Secret Service attributes, so their saved passwords are isolated; the default profile continues using the legacy keyring schema so existing default-profile credentials remain available. If the desktop does not provide a working Trash implementation, deletion reports the error and leaves the profile data intact.
+
+## Dependencies (Arch Linux / CachyOS)
+
+```sh
+sudo pacman -S --needed base-devel meson ninja pkgconf gtk4 webkitgtk-6.0 libsecret libsoup3
+```
+
+## Build and run
+
+From the repository root:
+
+```sh
+meson setup build-linux linux
+meson compile -C build-linux
+meson test -C build-linux --print-errorlogs
+./build-linux/search-linux
+```
+
+## Hyprland / Wayland
+
+The app uses GTK's native Wayland backend when available. Run it normally in a Hyprland session. For diagnostics:
+
+```sh
+GDK_BACKEND=wayland ./build-linux/search-linux
+```
+
+Use XWayland only as a troubleshooting fallback:
+
+```sh
+GDK_BACKEND=x11 ./build-linux/search-linux
+```
+
+File chooser, clipboard, and other desktop integration will use GTK/GIO and XDG desktop portals where supported.
+
+## Planned milestones
+
+1. Native GTK4 + WebKitGTK browser shell (implemented foundation).
+2. Persistent tabs, pinned tabs, session restore, bookmarks and history (search, per-entry removal, clear-all management, bookmark folders with rename/delete safeguards, bookmark URL/title editing, cross-folder moves and manual Up/Down reordering with title preservation, bookmark-preserving deletion, Netscape HTML bookmark import/export, and persistent named tab groups are implemented).
+3. Built-in WebKit content-extension filters are compiled and applied. A local-list manager supports import, enable/disable, removal, and startup reload. A restricted ABP parser supports simple domain-block rules (`||domain^` and `||domain^$third-party`). Exceptions, cosmetic rules, other options, and complex ABP syntax are intentionally skipped; full ABP/uBlock compatibility is not claimed. Imported lists can be enabled, disabled, and removed. Remote HTTP(S) lists refresh at startup and cached rules are used if the network is unavailable.
+4. Reader view extracts article headings, paragraphs, lists and quotations while removing common page chrome. Browser settings include search-engine, homepage, new-tab and startup-behavior preferences. PDF viewing is delegated to WebKitGTK when supported, with a downloads-manager fallback for unsupported PDF MIME responses. Downloads manager, split view, pinned tabs, ephemeral private tabs, site permission prompts and popup controls are implemented. PiP depends on WebKitGTK and site support and still needs runtime validation.
+5. Secret Service password storage is implemented for manual save/retrieve/delete. Automatic credential capture, automatic submission and password import/export remain future work.
+6. A preliminary WebExtensions manager can install and remove unpacked extension directories, persist enable/disable selections, display requested API and host permissions, and validate Manifest V2/V3 metadata. Enabled content scripts and styles are injected into matching pages in a named isolated JavaScript world; `matches`, `exclude_matches`, `js`, `css`, and `run_at` are supported, with document-idle currently approximated by document-end. Extensions are installed disabled and are not injected into private tabs. The isolated content-script world exposes `runtime.id`, `runtime.getManifest()`, `runtime.onMessage`/`sendMessage`, and a permission-gated `tabs` subset (`query`, `getCurrent`, `create`, `update`, `remove`, `sendMessage`). Native messaging can dispatch one-way messages to another matching tab in the same extension's isolated world. The tabs subset currently reports normal tabs only and supports a limited query filter; tab IDs are stable for the current browser process only. `storage.local` get/set/remove/clear uses profile-scoped native persistence and `storage.onChanged` notifications within the requesting page. Storage is kept separately per extension under the active profile, with restrictive directory/file permissions and a 5 MiB limit. Native bridge operations enforce declared `storage` and `tabs` permissions. Private tabs do not receive extension scripts or bridge access. This remains a compatibility subset: cross-tab messaging is one-way (no response routing), Manifest V2 `background.scripts` now run in a hidden persistent WebKit context, and content-script `runtime.sendMessage()` is delivered to that background context. This is not an event page and does not implement background HTML pages, MV3 service workers, service-worker lifecycle/suspension, or message response routing. MV2 `browser_action.default_popup` and MV3 `action.default_popup` pages can be opened from the Extensions manager using an "Open popup" control. This is not yet a toolbar action button or a complete action API. Store/CRX installation and complete permission/host-access enforcement remain unimplemented.
+7. Arch packaging, Flatpak packaging, accessibility and automated tests.
+
+Some macOS-specific services do not have direct Linux equivalents. iCloud sync, Handoff, Apple passkeys/keychain integration and Apple's WebKit extension engine will not be copied; Linux-native alternatives will be evaluated separately.
+
+## Privacy
+
+The Linux implementation should keep browsing data local by default. No analytics, telemetry, or remote account service is planned.
+
+
+
+### Native WebKit extensions
+
+The Linux build compiles and installs a small native WebKit web-process extension module under the application's library directory. This trusted module is distinct from user-installed WebExtensions and is not a Chrome extension runtime. The browser now has an Extensions manager for installing unpacked extension folders, listing installed manifests, persisting enabled/disabled selections, and removing extensions. Installation validates the manifest and copies files into the active profile's extension directory using a staging directory; symlinks, special files, excessive file counts and payloads above 50 MiB are rejected. The manager injects enabled content scripts and styles for declared match patterns in an isolated world and provides a limited `chrome.runtime`/`browser.runtime` shim, profile-scoped `storage.local`, and permission-gated tabs APIs. Cross-tab message delivery is currently one-way. Manifest V2 background script arrays run in a hidden persistent WebKit context; MV3 service workers and background HTML pages are not supported. Popup pages declared through MV2 `browser_action.default_popup` or MV3 `action.default_popup` can be opened from the Extensions manager. This is a basic popup window, not a browser-toolbar action implementation. Store/CRX installation and full host-permission enforcement remain unimplemented. The native WebKit web-process module is loaded before page creation and reports activation over WebKit's process-message channel; it remains a diagnostic integration foundation. WebKitGTK's migration guide warns that this native extension API may be removed in a future release, so it must remain version-checked and may need replacement.
+
+### Userscripts
+
+Userscripts can be imported as local `.js` files and injected at document start or end on matching pages using `// @match` URL metadata, with `// @exclude` patterns taking precedence over matching URLs. Only HTTP and HTTPS patterns with a host and path are accepted; `*://` is expanded to HTTP and HTTPS, and host wildcards are limited to `*` or a leading `*.`. Invalid schemes, credentials, malformed hosts and ports, whitespace, query strings, and fragments are rejected. The userscript manager displays `@name`, `@version`, and `@description` metadata when present, shows the expanded HTTP(S) site-match rules, and supports per-script enable/disable, export, and removal, with enabled state persisted. Importing a script with an already-installed filename is rejected instead of silently overwriting it. Private tabs intentionally do not run imported userscripts. This is a small WebKitGTK userscript facility, not a Chrome extension or full Tampermonkey-compatible runtime. The manager flags unsupported `@grant` APIs and remote `@require` dependencies rather than silently implying compatibility; those APIs and dependency loading are not implemented. Imports are limited to valid UTF-8 JavaScript text up to 2 MiB; malformed or oversized installed scripts are skipped. Reload matching pages after changing script settings.
+
+### Downloads
+
+The downloads manager persists download metadata (source URL, destination, and completion/failure state) across restarts. It does not preserve live progress; unfinished items are marked interrupted on the next launch. Downloaded files remain in the selected download directory.
+
+### Keyboard shortcuts
+
+The Browser settings window allows customization of the address bar, new tab, close tab, reload, and find shortcuts. Enter GTK accelerator syntax such as `<Control>l`. The defaults are Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+R, and Ctrl+F.
