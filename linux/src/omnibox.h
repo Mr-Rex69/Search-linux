@@ -2,6 +2,7 @@
 
 #include <gtk/gtk.h>
 #include "suggestions.h"
+#include "engine_suggest.h"
 
 typedef enum {
     OMNI_ADDRESS,
@@ -22,13 +23,15 @@ typedef struct {
     GtkWidget *hint;
     OmniboxMode mode;
     Suggestions *matches;
+    EngineSuggest provider;
+    GKeyFile *state;
     OmniboxLookup lookup;
     OmniboxCommit commit;
     gpointer data;
     gboolean resetting;
 } Omnibox;
 
-void omnibox_init(Omnibox *box, GtkOverlay *parent, OmniboxLookup lookup,
+void omnibox_init(Omnibox *box, GtkOverlay *parent, GKeyFile *state, OmniboxLookup lookup,
                   OmniboxCommit commit, gpointer user_data);
 void omnibox_open(Omnibox *box, OmniboxMode mode, const char *text);
 void omnibox_hide(Omnibox *box);

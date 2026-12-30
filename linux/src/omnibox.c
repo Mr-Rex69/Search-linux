@@ -1,4 +1,5 @@
 #include "omnibox.h"
+#include "address.h"
 
 static GtkWidget *pick_label(const char *text) {
     GtkWidget *label = gtk_label_new(text);
@@ -18,7 +19,8 @@ static GtkWidget *pick_row(SearchPick *pick) {
     GtkWidget *labels = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
     gtk_widget_set_hexpand(labels, TRUE);
     gtk_box_append(GTK_BOX(labels), pick_label(pick->title));
-    if (g_strcmp0(pick->title, pick->uri) && g_strcmp0(pick->uri, "about:blank")) {
+    if (pick->source != PICK_ENGINE && g_strcmp0(pick->title, pick->uri) &&
+        g_strcmp0(pick->uri, "about:blank")) {
         GtkWidget *url = pick_label(pick->uri);
         gtk_widget_add_css_class(url, "dim-label");
         gtk_widget_add_css_class(url, "caption");
@@ -71,9 +73,36 @@ static void refresh(Omnibox *box) {
     else gtk_list_box_unselect_all(GTK_LIST_BOX(box->list));
 }
 
+static gboolean can_suggest(Omnibox *box) {
+    return omnibox_visible(box) && box->mode == OMNI_ADDRESS && box->matches &&
+        !box->matches->private_tab &&
+        g_key_file_get_boolean(box->state, "settings", "suggest-online", NULL);
+}
+
+static void engine_results(const char *query, GStrv results, gpointer data) {
+    Omnibox *box = data;
+    if (!can_suggest(box) ||
+        g_strcmp0(query, gtk_editable_get_text(GTK_EDITABLE(box->entry)))) return;
+    g_autofree char *engine = address_engine(box->state);
+    GPtrArray *items = box->matches->items;
+    guint first = items->len;
+    for (guint i = 0; results[i]; i++)
+        suggestions_add_engine(box->matches, results[i], engine);
+    /* Appending keeps the user's highlighted local row and scroll position. */
+    for (guint i = first; i < items->len; i++)
+        gtk_list_box_append(GTK_LIST_BOX(box->list), pick_row(g_ptr_array_index(items, i)));
+    gtk_widget_set_visible(box->scroll, items->len > 0);
+}
+
 static void changed(GtkEditable *entry, Omnibox *box) {
-    (void)entry;
-    if (!box->resetting && omnibox_visible(box)) refresh(box);
+    if (box->resetting || !omnibox_visible(box)) return;
+    engine_suggest_cancel(&box->provider);
+    refresh(box);
+    if (!can_suggest(box)) return;
+    g_autofree char *name = g_key_file_get_string(box->state, "settings", "search-engine", NULL);
+    g_autofree char *endpoint = g_key_file_get_string(box->state, "settings", "custom-suggest", NULL);
+    engine_suggest_start(&box->provider, gtk_editable_get_text(entry), name ? name : "DuckDuckGo",
+                         endpoint, engine_results, box);
 }
 
 gboolean omnibox_visible(Omnibox *box) {
@@ -81,6 +110,7 @@ gboolean omnibox_visible(Omnibox *box) {
 }
 
 void omnibox_hide(Omnibox *box) {
+    engine_suggest_cancel(&box->provider);
     gtk_widget_set_visible(box->overlay, FALSE);
     g_clear_pointer(&box->matches, suggestions_free);
     gtk_editable_set_text(GTK_EDITABLE(box->entry), "");
@@ -122,6 +152,7 @@ static void submitted(GtkEntry *entry, Omnibox *box) {
 }
 
 void omnibox_open(Omnibox *box, OmniboxMode mode, const char *text) {
+    engine_suggest_cancel(&box->provider);
     box->mode = mode;
     gtk_widget_set_visible(box->entry, mode != OMNI_CYCLE);
     gtk_entry_set_placeholder_text(GTK_ENTRY(box->entry),
@@ -179,8 +210,9 @@ void omnibox_release(Omnibox *box, guint keyval) {
         submitted(NULL, box);
 }
 
-void omnibox_init(Omnibox *box, GtkOverlay *parent, OmniboxLookup lookup,
+void omnibox_init(Omnibox *box, GtkOverlay *parent, GKeyFile *state, OmniboxLookup lookup,
                   OmniboxCommit commit, gpointer user_data) {
+    box->state = state;
     box->lookup = lookup;
     box->commit = commit;
     box->data = user_data;

@@ -31,6 +31,7 @@ void suggestions_add_tab(Suggestions *matches, int id, const char *title,
                          const char *uri, const char *group, gboolean private_tab,
                          guint64 recency);
 void suggestions_finish(Suggestions *matches, GKeyFile *state);
+void suggestions_add_engine(Suggestions *matches, const char *query, const char *engine);
 void suggestions_free(Suggestions *matches);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(Suggestions, suggestions_free)
 

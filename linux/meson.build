@@ -54,6 +54,9 @@ browser_sources = files(
   'src/tab_actions.c',
   'src/suggestions.c',
   'src/omnibox.c',
+  'src/engine_suggest.c',
+  'src/shortcuts.c',
+  'src/preferences.c',
   'src/site_card.c',
   'src/home_page.c',
   'src/home_settings.c',
@@ -247,3 +250,22 @@ element_rules_tests = executable(
   dependencies: [dependency('gio-2.0')],
 )
 test('Hidden elements and site scope', element_rules_tests)
+
+engine_suggest_tests = executable(
+  'engine-suggest-tests',
+  'tests/engine_suggest_tests.c',
+  'src/address.c',
+  'src/suggestions.c',
+  include_directories: include_directories('src'),
+  dependencies: [soup, json_glib, dependency('gio-2.0')],
+)
+test('Search providers and suggestion privacy', engine_suggest_tests)
+
+shortcuts_tests = executable(
+  'shortcuts-tests',
+  'tests/shortcuts_tests.c',
+  'src/shortcuts.c',
+  include_directories: include_directories('src'),
+  dependencies: [gtk],
+)
+test('Keyboard shortcut assignment and conflicts', shortcuts_tests)

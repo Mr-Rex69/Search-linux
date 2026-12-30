@@ -6,7 +6,7 @@ This is a separate implementation, not a compatibility layer around the macOS Sw
 
 ## Tabs and navigation
 
-Tabs open on the left by default. Drag the edge to resize the column. The browser menu has options for a right-hand sidebar, icons only and a persistent address field. Click the magnifier or press **Ctrl+L** to enter an address. Select **Browser menu → Show tabs across the top** for horizontal, draggable tabs. Select **Show tabs on the left** to switch back. Each profile remembers its layout. Drag tabs to reorder them. Drop a sidebar tab on a pin to pin it, on a regular row to unpin it or on the page to join a split.
+Tabs open on the left by default. Drag the edge to resize the column. The browser menu has options for a right-hand sidebar, icons only and a persistent address field. Click the magnifier or press **Ctrl+L** to enter an address. Select **Browser menu → Show tabs across the top** for horizontal, draggable tabs. Select **Show tabs in the sidebar** to switch back. Each profile remembers its layout. Drag tabs to reorder them. Drop a sidebar tab on a pin to pin it, on a regular row to unpin it or on the page to join a split.
 
 - **Ctrl+T** and **New tab** focus the address field and respect the new-tab homepage setting. A fresh profile starts with a blank tab.
 - **Browser menu → Pin or unpin tab** moves the current tab into or out of the grid above the list. Pins show the site icon or the first letter of the tab label. Hover to see the full label. **Ctrl+W** closes the active tab, including a pin.
@@ -16,9 +16,15 @@ Tabs open on the left by default. Drag the edge to resize the column. The browse
 - **Ctrl+Shift+N** opens a private tab. Private tabs are marked in the tab list and address field and are excluded from session restore. Each private tab has an ephemeral network session. Private download records stay in memory, while files you download remain on disk.
 - The browser menu also contains bookmarks, history, downloads, extensions, profiles, settings and page tools.
 
-## Current status
+## Settings and search
 
-**In development.** The native browser shell includes WebKitGTK rendering, address/search, back/forward/reload, closable and pinned tabs, split view, private tabs backed by an ephemeral WebKit network session (Ctrl+Shift+N; private URLs are excluded from saved sessions and history), keyboard shortcuts (Ctrl+F in-page search; Ctrl++/Ctrl+-/Ctrl+0 zoom controls with persisted per-site zoom levels), local session restoration, and persistent bookmarks/history with search, individual removal, and clear-all controls; bookmark folders can be created, renamed, and deleted (deletion moves their bookmarks into the default folder); individual bookmark URLs and display titles can be edited, imported/exported titles are preserved, and bookmarks can be moved between folders and manually reordered with Up/Down controls (which restore Manual order); folders can also be selected when saving a page and imported/exported in Netscape HTML format with duplicate URL checks; named tab groups can be assigned to tabs and are restored with the session. It also has an early built-in WebKit content filter, local and remote ABP-style list subscriptions with per-list enable/disable and removal; remote lists refresh at startup and cached rules remain available offline, cosmetic hiding, per-site element hiding, a downloads manager with progress, cancellation, completion state, open-file actions and persistent metadata history (in-progress items are marked interrupted after restart), and an improved reader window with article-focused extraction, boilerplate removal, readable headings and paragraphs, and source-page context. PDF responses use WebKit's built-in viewer when the installed engine reports support; unsupported PDF responses are sent to the downloads manager. Site permission prompts support per-origin remembered decisions, a review/clear screen, and non-persistent private-session decisions. Pop-ups are blocked by default and can be allowed in new tabs from the site-permissions screen. Browser settings allow choosing DuckDuckGo, Google, Brave, Bing, Ecosia or Kagi for address-bar searches, configuring a homepage URL, and optionally opening that homepage in new tabs, and a Home action in the browser menu. The settings window also supports customizing the Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+R and Ctrl+F accelerators using GTK accelerator syntax. Zoom levels are saved per website host (and port when specified); private tabs do not read or write saved site zoom. Startup behavior is configurable: restore the previous session, open the configured homepage, or start with a blank page. A manual password manager stores, retrieves and deletes credentials through the Linux Secret Service keyring; credentials are scoped to the active browser profile (with legacy default-profile entries retained); visible login-form detection and user-triggered autofill are implemented; automatic credential capture and automatic submission are not implemented. The Picture in picture menu action uses the page's standard Picture-in-Picture API where the WebKit build and site support it.
+Open **Settings** with **Ctrl+,**. Use **Ctrl+F** there to find a setting across categories. Choose how to start, which tabs to put to sleep and whether to use the system, light or dark GTK appearance. Under **Shortcuts**, click an action’s shortcut and press the new keys. Esc cancels recording. Restore defaults and individual edits take effect when you save.
+
+DuckDuckGo is the default. Google, Bing, Ecosia, Kagi, Brave, Qwant, Startpage and custom search URLs are available. A custom template such as `https://example.org/search?q=%s` receives the escaped search terms in place of %s. A custom provider can also use an optional HTTPS endpoint returning OpenSearch JSON.
+
+**Suggestions from your search engine** is off by default. Turning it on sends eligible address field text to the chosen provider as you type, before you press Enter. The browser skips private tabs, tab searches, addresses, paths, email addresses and some strings that resemble secrets. These checks cannot identify all sensitive text. Suggestions are separate from saving history and showing local matches. Disable either of those independently in Settings.
+
+See [the porting notes](PORTING.md) for current coverage, limitations and testing.
 
 ## Split view
 
@@ -77,8 +83,8 @@ From the repository root:
 
 ```sh
 meson setup build-linux linux
-meson compile -C build-linux
-meson test -C build-linux --print-errorlogs
+meson compile -C build-linux -j1
+meson test -C build-linux --num-processes 1 --print-errorlogs
 ./build-linux/search-linux
 ```
 
@@ -137,6 +143,10 @@ The downloads manager persists download metadata (source URL, destination, and c
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+L | Edit the address or search, with local suggestions from open tabs, bookmarks and recent history |
+| Ctrl+Shift+V | Paste and go in the current tab |
+| Ctrl+F / Ctrl+G / Ctrl+Shift+G | Find in page, next match or previous match |
+| Ctrl+Alt+P / Ctrl+Shift+M | Pin or unpin the tab, mute or unmute its audio |
+| F11 | Enter or leave fullscreen |
 | Ctrl+K | Search the current set of regular or private tabs by title, address or group |
 | Ctrl+Tab / Ctrl+Shift+Tab | Cycle through tabs in recent-use order. Release Ctrl to switch, or press Escape to cancel |
 | Ctrl+1 through Ctrl+8 / Ctrl+9 | Pick a numbered tab or the last tab |
@@ -148,6 +158,4 @@ The downloads manager persists download metadata (source URL, destination, and c
 | Ctrl+Alt+N / Ctrl+Alt+L / Ctrl+Alt+R | Split view, passwords or reload bypassing cache |
 | Ctrl+Shift+C / Ctrl+, | Copy the current address or open settings |
 
-The address field accepts local development servers, international domain names and absolute paths to regular files. Typing suggestions does not send text to a server. In a private tab the only suggestions are other private tabs. Use the arrow keys to choose an item or press Enter without selecting one to use what you typed.
-
-The Browser settings window allows customization of the address bar, new tab, close tab, reload, and find shortcuts. Enter GTK accelerator syntax such as `<Control>l`. The defaults are Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+R, and Ctrl+F.
+The address field accepts local development servers, international domain names and absolute paths to regular files. Online suggestions require explicit opt-in. Private tabs suggest only other private tabs. Use the arrow keys to choose an item or press Enter without selecting one to use what you typed.

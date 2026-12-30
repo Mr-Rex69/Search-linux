@@ -61,6 +61,22 @@ void suggestions_add_tab(Suggestions *matches, int id, const char *title,
     add_pick(matches, PICK_TAB, title, uri, group, id, recency);
 }
 
+void suggestions_add_engine(Suggestions *matches, const char *query, const char *engine) {
+    if (matches->private_tab || matches->tabs_only || !query || !*query) return;
+    /* An answer is always a search term, even if the provider sends a URL. */
+    g_autofree char *url = address_search(query, engine);
+    if (!url) return;
+    for (guint i = 0; i < matches->items->len; i++) {
+        SearchPick *other = g_ptr_array_index(matches->items, i);
+        if (g_strcmp0(other->uri, url) == 0) return;
+    }
+    SearchPick *pick = g_new0(SearchPick, 1);
+    pick->source = PICK_ENGINE;
+    pick->uri = g_steal_pointer(&url);
+    pick->title = g_strdup(query);
+    g_ptr_array_add(matches->items, pick);
+}
+
 static void add_saved(Suggestions *matches, GKeyFile *state, const char *group,
                       PickSource source) {
     gsize n = 0, m = 0;
@@ -81,7 +97,8 @@ static gint compare_picks(gconstpointer a, gconstpointer b) {
 }
 
 void suggestions_finish(Suggestions *matches, GKeyFile *state) {
-    if (!matches->tabs_only && !matches->private_tab && matches->words[0]) {
+    if (!matches->tabs_only && !matches->private_tab && matches->words[0] &&
+        !g_key_file_get_boolean(state, "settings", "hide-saved", NULL)) {
         g_auto(GStrv) groups = g_key_file_get_groups(state, NULL);
         for (int i = 0; groups[i]; i++)
             if (g_str_has_prefix(groups[i], "bookmark-folder-") || g_str_equal(groups[i], "bookmarks"))

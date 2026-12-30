@@ -3,13 +3,58 @@
 #include <gio/gio.h>
 #include <string.h>
 
+char *address_expand(const char *pattern, const char *query) {
+    if (!pattern || !query || !strstr(pattern, "%s")) return NULL;
+    g_autofree char *encoded = g_uri_escape_string(query, NULL, FALSE);
+    g_auto(GStrv) pieces = g_strsplit(pattern, "%s", -1);
+    return g_strjoinv(encoded, pieces);
+}
+
+/* Templates may substitute in the path, query or fragment. Never let
+ * user-entered words choose a scheme, credentials, host or port. */
+char *address_template(const char *input, gboolean require_https) {
+    g_autofree char *raw = g_strdup(input ? input : "");
+    g_strstrip(raw);
+    if (!*raw || strlen(raw) > 2048 || strpbrk(raw, " \\\r\n\t") || !strstr(raw, "%s")) return NULL;
+    g_autofree char *pattern = strstr(raw, "://") ? g_strdup(raw) : g_strconcat("https://", raw, NULL);
+    if (!address_is_web(pattern) || (require_https && g_ascii_strncasecmp(pattern, "https://", 8)))
+        return NULL;
+    const char *authority = strstr(pattern, "://") + 3;
+    const char *end = strpbrk(authority, "/?#");
+    if (!end || end == authority || strstr(pattern, "%s") < end) return NULL;
+    g_autofree char *sample = address_expand(pattern, "sample");
+    g_autoptr(GUri) parsed = g_uri_parse(sample, G_URI_FLAGS_ENCODED, NULL);
+    if (!parsed || !g_uri_get_host(parsed) || !*g_uri_get_host(parsed) || g_uri_get_userinfo(parsed))
+        return NULL;
+    return g_steal_pointer(&pattern);
+}
+
+char *address_engine(GKeyFile *settings) {
+    g_autofree char *engine = g_key_file_get_string(settings, "settings", "search-engine", NULL);
+    if (!engine) return g_strdup("DuckDuckGo");
+    if (g_str_equal(engine, "Custom")) {
+        g_autofree char *url = g_key_file_get_string(settings, "settings", "custom-search", NULL);
+        char *valid = address_template(url, FALSE);
+        if (valid) return valid;
+    }
+    return g_steal_pointer(&engine);
+}
+
 char *address_search(const char *query, const char *engine) {
+    /* A missing custom template should never silently send queries to another provider. */
+    if (g_strcmp0(engine, "Custom") == 0) return NULL;
+    if (engine && strstr(engine, "%s")) {
+        g_autofree char *pattern = address_template(engine, FALSE);
+        return pattern ? address_expand(pattern, query) : NULL;
+    }
     const char *base = "https://duckduckgo.com/?q=";
     if (g_strcmp0(engine, "Google") == 0) base = "https://www.google.com/search?q=";
     else if (g_strcmp0(engine, "Brave") == 0) base = "https://search.brave.com/search?q=";
     else if (g_strcmp0(engine, "Bing") == 0) base = "https://www.bing.com/search?q=";
     else if (g_strcmp0(engine, "Ecosia") == 0) base = "https://www.ecosia.org/search?q=";
     else if (g_strcmp0(engine, "Kagi") == 0) base = "https://kagi.com/search?q=";
+    else if (g_strcmp0(engine, "Qwant") == 0) base = "https://www.qwant.com/?q=";
+    else if (g_strcmp0(engine, "Startpage") == 0) base = "https://www.startpage.com/sp/search?query=";
     g_autofree char *escaped = g_uri_escape_string(query, NULL, FALSE);
     return g_strconcat(base, escaped, NULL);
 }

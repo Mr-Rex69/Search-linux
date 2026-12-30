@@ -419,7 +419,7 @@ static void test_spaces(Browser *browser) {
 
 /* Render just the isolated fixture window through GTK. No desktop capture
  * or user browsing data is involved. */
-static void fixture_picture(Browser *browser, const char *name) {
+static void widget_picture(GtkWidget *window, const char *name) {
     const char *dir = g_getenv("SEARCH_TEST_SCREENSHOTS");
     if (!dir) return;
     gint64 settled = g_get_monotonic_time() + 350 * G_TIME_SPAN_MILLISECOND;
@@ -427,7 +427,6 @@ static void fixture_picture(Browser *browser, const char *name) {
         g_main_context_iteration(NULL, FALSE);
         g_usleep(1000);
     }
-    GtkWidget *window = browser->window;
     g_autoptr(GdkPaintable) paintable = gtk_widget_paintable_new(window);
     GtkSnapshot *snapshot = gtk_snapshot_new();
     gdk_paintable_snapshot(paintable, snapshot, gtk_widget_get_width(window), gtk_widget_get_height(window));
@@ -438,6 +437,78 @@ static void fixture_picture(Browser *browser, const char *name) {
     g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
     g_autofree char *path = g_build_filename(dir, name, NULL);
     g_assert_true(gdk_texture_save_to_png(texture, path));
+}
+
+static void fixture_picture(Browser *browser, const char *name) {
+    widget_picture(browser->window, name);
+}
+
+static GtkWidget *find_named(GtkWidget *root, const char *name) {
+    if (g_strcmp0(gtk_widget_get_name(root), name) == 0) return root;
+    for (GtkWidget *child = gtk_widget_get_first_child(root); child;
+         child = gtk_widget_get_next_sibling(child)) {
+        GtkWidget *found = find_named(child, name);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static void test_preferences(Browser *browser) {
+    Omnibox *box = &browser->omnibox;
+    edit_address(NULL, browser);
+    gtk_editable_set_text(GTK_EDITABLE(box->entry), "quiet tea");
+    g_assert_null(box->provider.pending);
+    omnibox_hide(box);
+    g_assert_true(key_pressed(NULL, GDK_KEY_comma, 0, GDK_CONTROL_MASK, browser));
+    GtkWidget *window = GTK_WIDGET(browser->preferences);
+    g_assert_nonnull(window);
+    widget_picture(window, "settings.png");
+    GtkWidget *search = find_named(window, "search-settings");
+    GtkWidget *engine = find_named(window, "search-engine");
+    GtkWidget *custom = find_named(window, "custom-search");
+    GtkWidget *suggest = find_named(window, "custom-suggest");
+    GtkWidget *save = find_named(window, "settings-save");
+    GtkWidget *online = find_named(window, "suggest-online");
+    GtkWidget *key = find_named(window, "new-tab");
+    g_assert_nonnull(search);
+    g_assert_nonnull(key);
+    g_assert_false(gtk_widget_is_visible(key));
+    gtk_editable_set_text(GTK_EDITABLE(search), "shortcut new tab");
+    g_assert_true(gtk_widget_is_visible(key));
+    g_assert_false(gtk_widget_is_visible(engine));
+    gtk_editable_set_text(GTK_EDITABLE(search), "");
+    g_assert_true(gtk_widget_is_visible(engine));
+    g_assert_false(gtk_widget_is_visible(custom));
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(engine), 8);
+    g_assert_true(gtk_widget_is_visible(custom));
+    gtk_switch_set_active(GTK_SWITCH(online), TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(custom), "search.example.org/?q=%s");
+    gtk_editable_set_text(GTK_EDITABLE(suggest), "http://example.org/suggest?q=%s");
+    g_signal_emit_by_name(save, "clicked");
+    g_assert_true(gtk_widget_is_visible(find_named(window, "settings-message")));
+    g_assert_cmpstr(browser->search_engine, ==, "DuckDuckGo");
+    g_assert_false(g_key_file_get_boolean(browser->state, "settings", "suggest-online", NULL));
+    gtk_editable_set_text(GTK_EDITABLE(suggest), "https://example.org/suggest?q=%s");
+    g_signal_emit_by_name(save, "clicked");
+    g_assert_cmpstr(browser->search_engine, ==, "https://search.example.org/?q=%s");
+
+    /* No iteration between entry and cancellation. No external request is sent. */
+    edit_address(NULL, browser);
+    g_assert_null(box->provider.pending);
+    gtk_editable_set_text(GTK_EDITABLE(box->entry), "quiet tea");
+    g_assert_nonnull(box->provider.pending);
+    gtk_editable_set_text(GTK_EDITABLE(box->entry), "example.org");
+    g_assert_null(box->provider.pending);
+    gtk_editable_set_text(GTK_EDITABLE(box->entry), "quiet tea");
+    search_tabs(NULL, browser);
+    g_assert_null(box->provider.pending);
+    gtk_editable_set_text(GTK_EDITABLE(box->entry), "quiet tea");
+    g_assert_null(box->provider.pending);
+    omnibox_hide(box);
+    g_assert_null(box->provider.session);
+    g_key_file_set_string(browser->state, "settings", "search-engine", "DuckDuckGo");
+    g_key_file_set_boolean(browser->state, "settings", "suggest-online", FALSE);
+    read_preferences(browser);
 }
 
 static void test_home(Browser *browser) {
@@ -541,9 +612,13 @@ static void browser_session(void) {
     test_tab_actions(&browser);
     test_spaces(&browser);
     test_home(&browser);
+    test_preferences(&browser);
+    g_key_file_set_boolean(browser.state, "settings", "suggest-online", TRUE);
     new_private_tab(NULL, &browser);
     gtk_editable_set_text(GTK_EDITABLE(browser.omnibox.entry), "record");
     g_assert_cmpuint(browser.omnibox.matches->items->len, ==, 0);
+    g_assert_null(browser.omnibox.provider.pending);
+    g_key_file_set_boolean(browser.state, "settings", "suggest-online", FALSE);
     WebKitNetworkSession *first = webkit_web_view_get_network_session(current_view(&browser));
     g_assert_true(webkit_network_session_is_ephemeral(first));
     new_private_tab(NULL, &browser);
