@@ -66,6 +66,7 @@ browser_sources = files(
   'src/home_tiles.c',
   'src/tab_sleep.c',
   'src/space_panel.c',
+  'src/space_tools.c',
   'src/spaces.c',
   'src/split_view.c',
   'src/address.c',

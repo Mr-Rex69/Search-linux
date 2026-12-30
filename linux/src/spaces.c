@@ -132,3 +132,78 @@ void spaces_write(const Spaces *spaces, GKeyFile *state) {
     g_key_file_set_string_list(state, "spaces", "order", order, spaces->items->len);
     g_key_file_set_string(state, "spaces", "active", spaces->active->id);
 }
+
+static char *route_host(const char *address) {
+    g_autoptr(GUri) uri = g_uri_parse(address, G_URI_FLAGS_ENCODED, NULL);
+    if (!uri || g_uri_get_userinfo(uri) || !g_uri_get_host(uri)) return NULL;
+    const char *scheme = g_uri_get_scheme(uri);
+    if (g_strcmp0(scheme, "https") && g_strcmp0(scheme, "http")) return NULL;
+    g_autofree char *ascii = g_hostname_to_ascii(g_uri_get_host(uri));
+    if (!ascii || !*ascii) return NULL;
+    g_autofree char *lower = g_ascii_strdown(ascii, -1);
+    if (g_str_has_suffix(lower, ".")) lower[strlen(lower) - 1] = '\0';
+    const char *host = lower;
+    if (g_str_has_prefix(host, "www.") && strchr(host + 4, '.')) host += 4;
+    if (g_hostname_is_ip_address(host) || g_str_equal(host, "localhost")) return g_strdup(host);
+    if (!strchr(host, '.') || strlen(host) > 253) return NULL;
+    g_auto(GStrv) labels = g_strsplit(host, ".", -1);
+    for (guint i = 0; labels[i]; i++) {
+        gsize len = strlen(labels[i]);
+        if (!len || len > 63 || labels[i][0] == '-' || labels[i][len - 1] == '-') return NULL;
+        for (const char *p = labels[i]; *p; p++) {
+            if (!g_ascii_isalnum(*p) && *p != '-') return NULL;
+        }
+    }
+    return g_strdup(host);
+}
+
+char *space_route_site(const char *input) {
+    if (!input || !g_utf8_validate(input, -1, NULL)) return NULL;
+    g_autofree char *trimmed = g_strdup(input);
+    const char *name = g_strstrip(trimmed);
+    if (g_str_has_prefix(name, "*.")) name += 2;
+    if (!*name || strpbrk(name, "\\\r\n\t ")) return NULL;
+    g_autofree char *url = strstr(name, "://") ? g_strdup(name) : g_strconcat("https://", name, NULL);
+    return route_host(url);
+}
+
+gboolean space_route_set(GKeyFile *state, const char *site, const Space *target) {
+    g_autofree char *host = space_route_site(site);
+    if (!host || !target) return FALSE;
+    g_key_file_set_string(state, "space-routes", host, target->id);
+    return TRUE;
+}
+
+Space *space_route_target(const Spaces *spaces, GKeyFile *state, const char *url, gboolean external) {
+    if (!url || spaces->items->len < 2 ||
+        !g_key_file_get_boolean(state, "settings", "route-links", NULL)) return NULL;
+    g_autofree char *host = route_host(url);
+    if (!host) return NULL;
+    /* Walk label boundaries from most to least specific. Never match a
+     * suffix of an IP address, or turn a stale rule into a parent match. */
+    gboolean ip = g_hostname_is_ip_address(host);
+    for (const char *part = host; part; ) {
+        g_autofree char *id = g_key_file_get_string(state, "space-routes", part, NULL);
+        if (id) {
+            Space *target = spaces_find(spaces, id);
+            if (target) return target;
+            break;
+        }
+        const char *dot = strchr(part, '.');
+        if (ip || !dot || !strchr(dot + 1, '.')) break;
+        part = dot + 1;
+    }
+    if (!external) return NULL;
+    g_autofree char *fallback = g_key_file_get_string(state, "settings", "external-space", NULL);
+    return spaces_find(spaces, fallback);
+}
+
+void space_routes_forget(GKeyFile *state, const char *space_id) {
+    g_auto(GStrv) sites = g_key_file_get_keys(state, "space-routes", NULL, NULL);
+    for (int i = 0; sites && sites[i]; i++) {
+        g_autofree char *id = g_key_file_get_string(state, "space-routes", sites[i], NULL);
+        if (!g_strcmp0(id, space_id)) g_key_file_remove_key(state, "space-routes", sites[i], NULL);
+    }
+    g_autofree char *fallback = g_key_file_get_string(state, "settings", "external-space", NULL);
+    if (!g_strcmp0(fallback, space_id)) g_key_file_remove_key(state, "settings", "external-space", NULL);
+}

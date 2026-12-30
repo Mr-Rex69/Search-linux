@@ -893,6 +893,120 @@ static void test_windows(Browser *browser) {
     g_assert_null(strstr(single, "Secret window"));
 }
 
+static GtkWidget *fixture_dialog(Browser *browser, const char *title) {
+    GListModel *windows = gtk_window_get_toplevels();
+    for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
+        g_autoptr(GtkWindow) window = g_list_model_get_item(windows, i);
+        if (gtk_window_get_transient_for(window) == GTK_WINDOW(browser->window) &&
+            !g_strcmp0(gtk_window_get_title(window), title)) return GTK_WIDGET(window);
+    }
+    g_error("Missing dialog %s", title);
+}
+
+static void test_space_moves(Browser *profile) {
+    g_test_message("Move tabs across shared and separate sign-ins");
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autofree char *base = start_fixture_server(server);
+    g_autofree char *first = g_strconcat(base, "first", NULL);
+    g_autofree char *links = g_strconcat(base, "links", NULL);
+    Browser *browser = another_window(profile, -1);
+    omnibox_hide(&browser->omnibox);
+    Space *personal = browser->spaces->active;
+    Space *work = g_ptr_array_index(browser->spaces->items, 1);
+    Space *shared = g_ptr_array_index(browser->spaces->items, 2);
+    BrowserTab *tab = current_tab(browser);
+    WebKitWebView *view = tab->view;
+    webkit_web_view_load_uri(view, first);
+    wait_for_load(view, "Sleep back");
+    g_autoptr(JSCValue) fixture = run_script(view,
+        "localStorage.setItem('space-test','personal'); window.fixture=123");
+    move_tab_to_space(tab->page, shared);
+    g_assert_true(browser->spaces->active == shared);
+    g_assert_true(current_view(browser) == view);
+    g_autoptr(JSCValue) retained = run_script(view, "window.fixture");
+    g_assert_cmpint(jsc_value_to_int32(retained), ==, 123);
+    tab_command(tab->page, TAB_MOVE);
+    GtkWidget *dialog = fixture_dialog(browser, "Move tab to space");
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(find_named(dialog, "space-destination")), 1);
+    g_signal_emit_by_name(find_named(dialog, "move-tab"), "clicked");
+    g_assert_true(browser->spaces->active == work);
+    g_assert_true(current_tab(browser) == tab);
+    wait_for_load(tab->view, "Sleep back");
+    g_assert_true(webkit_web_view_get_network_session(tab->view) == network_for_space(profile, work));
+    g_autoptr(JSCValue) fresh = run_script(tab->view,
+        "localStorage.getItem('space-test')===null && typeof window.fixture==='undefined'");
+    g_assert_true(jsc_value_to_boolean(fresh));
+    g_assert_false(webkit_web_view_can_go_back(tab->view));
+    add_tab(browser, links);
+    BrowserTab *source = current_tab(browser);
+    wait_for_load(source->view, "Links");
+    move_tab_to_space(tab->page, personal);
+    g_assert_true(current_tab(browser) == source);
+    g_assert_false(gtk_widget_get_visible(tab->page));
+    g_assert_null(tab->view);
+    switch_space(browser, personal);
+    g_assert_true(current_tab(browser) == tab);
+    wait_for_load(tab->view, "Sleep back");
+    g_autoptr(JSCValue) stored = run_script(tab->view, "localStorage.getItem('space-test')==='personal'");
+    g_assert_true(jsc_value_to_boolean(stored));
+
+    g_test_message("Enable routing from the space switcher");
+    space_panel_routes(&browser->space_panel);
+    dialog = fixture_dialog(browser, "Open links in spaces");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(find_named(dialog, "route-links")), TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(find_named(dialog, "route-site")), first);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(find_named(dialog, "space-destination")), 1);
+    g_signal_emit_by_name(find_named(dialog, "set-rule"), "clicked");
+    g_assert_true(space_route_target(profile->spaces, profile->state, first, FALSE) == work);
+    widget_picture(dialog, "space-links.png");
+    gtk_window_destroy(GTK_WINDOW(dialog));
+
+    add_tab_full(browser, first, TRUE);
+    BrowserTab *secret = current_tab(browser);
+    wait_for_load(secret->view, "Sleep back");
+    WebKitWebView *secret_view = secret->view;
+    move_tab_to_space(secret->page, shared);
+    g_assert_true(current_view(browser) == secret_view);
+    g_assert_true(webkit_network_session_is_ephemeral(webkit_web_view_get_network_session(secret_view)));
+    g_assert_true(open_link(secret_view, first, LINK_FOREGROUND));
+    g_assert_true(current_tab(browser)->state->private_tab);
+    g_assert_true(browser->spaces->active == shared);
+    close_tab(NULL, current_tab(browser)->page);
+    switch_space(browser, personal);
+    g_assert_true(current_tab(browser) == tab);
+    g_assert_true(open_link(tab->view, links, LINK_BACKGROUND));
+    g_assert_true(browser->spaces->active == work);
+    BrowserTab *routed = current_tab(browser);
+    wait_for_load(routed->view, "Links");
+    g_assert_true(webkit_web_view_get_network_session(routed->view) == network_for_space(profile, work));
+    BrowserTab *before = current_tab(profile);
+    g_assert_true(route_link(profile, first, TRUE));
+    g_assert_true(profile->spaces->active == personal);
+    g_assert_true(current_tab(profile) == before);
+    g_assert_true(current_tab(browser) != routed);
+    wait_for_load(current_view(browser), "Sleep back");
+#ifdef SEARCH_X11_INPUT
+    if (g_strcmp0(g_getenv("SEARCH_TEST_X11_INPUT"), "1") == 0) {
+        g_test_message("Route a real target=_blank click and preserve a script-created opener");
+        switch_space(browser, personal);
+        webkit_web_view_load_uri(tab->view, links);
+        wait_for_load(tab->view, "Links");
+        BrowserTab *popup = click_link(browser, tab, 285, 1, 0, "Sleep back", FALSE);
+        close_tab(NULL, popup->page);
+        settle(200);
+        fixture_click(GTK_WIDGET(tab->view), 120, 165, 1, 0);
+        gint64 end = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (current_tab(browser) == tab && g_get_monotonic_time() < end) settle(10);
+        g_assert_true(browser->spaces->active == work);
+        wait_for_load(current_view(browser), "Sleep front");
+    }
+#endif
+    space_routes_forget(browser->state, work->id);
+    g_key_file_remove_key(browser->state, "settings", "route-links", NULL);
+    gtk_window_close(GTK_WINDOW(browser->window));
+    soup_server_disconnect(server);
+}
+
 static void test_close_primary(Browser *browser) {
     Browser *other = another_window(browser, -1);
     gtk_window_close(GTK_WINDOW(browser->window));
@@ -964,6 +1078,7 @@ static void browser_session(void) {
     test_home(&browser);
     test_preferences(&browser);
     test_windows(&browser);
+    test_space_moves(&browser);
     guint closed_before_private = g_queue_get_length(&browser.closed_tabs);
     g_key_file_set_boolean(browser.state, "settings", "suggest-online", TRUE);
     new_private_tab(NULL, &browser);

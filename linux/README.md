@@ -71,6 +71,10 @@ Open **Browser menu → Spaces** to create a space, edit its name, color or down
 
 Personal keeps your previous tabs and sign-ins. A new space uses separate cookies and website storage unless you select **Share sign-ins** at creation. Settings, bookmarks, history, passwords, downloads history and extensions are shared within the profile. Use different profiles to separate those. Switching spaces keeps open pages alive and returns you to the last selected page. Each space can send new downloads to a different existing folder.
 
+Right-click a tab and choose **Move to space**. The active tab takes you with it. Moving a background tab keeps you in the current space. Between spaces sharing sign-ins, the page stays loaded. Between separate sign-ins, save your work first. Only the page address and tab preferences move, and the page reloads on selection. A private tab keeps its temporary session.
+
+To route new web links, choose **Open links in spaces** in the space switcher. Enable routing, select a destination, enter a site and choose **Set rule**. Each rule includes subdomains. The most specific rule wins. A matching link opens in a window already showing that space, or switches the current window. A fallback space applies only to web links from other apps. Typed addresses, same-tab links, previews, scripts opening windows and private links keep their current context.
+
 ## Browser profiles
 
 The default profile keeps the existing `$XDG_DATA_HOME/search-linux` settings and browsing records. Additional isolated profiles can be launched with `SEARCH_LINUX_PROFILE=<name> search-linux`, for example:

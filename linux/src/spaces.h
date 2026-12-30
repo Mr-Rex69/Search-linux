@@ -26,3 +26,9 @@ Space *spaces_add(Spaces *spaces, const char *name, gboolean shared, GError **er
 gboolean spaces_edit(Spaces *spaces, Space *space, const char *name,
                      const char *download_dir, GError **error);
 gboolean spaces_move(Spaces *spaces, Space *space, int step);
+
+/* Host rules are consulted only for new-tab web links or desktop launches. */
+char *space_route_site(const char *input);
+gboolean space_route_set(GKeyFile *state, const char *site, const Space *target);
+Space *space_route_target(const Spaces *spaces, GKeyFile *state, const char *url, gboolean external);
+void space_routes_forget(GKeyFile *state, const char *space_id);

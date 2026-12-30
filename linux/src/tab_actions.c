@@ -29,6 +29,7 @@ void tab_actions_popup(GtkWidget *anchor, GtkWidget *page, const TabActions *act
         { "Copy address", TAB_COPY_ADDRESS },
         { muted ? "Unmute tab" : "Mute tab", TAB_MUTE },
         { "Open in split view", TAB_SPLIT },
+        { "Move to space…", TAB_MOVE },
         { has_view ? "Put tab to sleep" : "Wake tab", TAB_SLEEP },
         { awake ? "Allow automatic sleep" : "Keep tab awake", TAB_KEEP_AWAKE },
         { "Close tab", TAB_CLOSE },

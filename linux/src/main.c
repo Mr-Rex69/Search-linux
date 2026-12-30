@@ -231,6 +231,7 @@ static void add_tab_full(Browser *browser, const char *uri, gboolean private_tab
 static BrowserTab *open_tab(Browser *browser, const SessionTab *state, gboolean active);
 static BrowserTab *open_tab_shell(Browser *browser, const SessionTab *state, gboolean active, int parent);
 static void ensure_view(BrowserTab *tab);
+static void present_space(Browser *browser, BrowserTab *preferred);
 static void create_view(BrowserTab *tab, WebKitWebView *related);
 static gboolean join_split(BrowserTab *active, BrowserTab *next);
 static gboolean view_is_private(WebKitWebView *view);
@@ -2998,6 +2999,32 @@ static void show_site_permissions(GtkButton *button, Browser *browser) {
     gtk_window_present(GTK_WINDOW(window));
 }
 
+/* A routed web link is a fresh navigation in the destination's store. Do
+ * not give the new page an opener or copy any of the source's history. */
+static gboolean route_link(Browser *source, const char *uri, gboolean external) {
+    Space *destination = space_route_target(source->spaces, source->state, uri, external);
+    if (!destination || source->spaces->active == destination) return FALSE;
+    Browser *receiver = source;
+    GPtrArray *windows = source->profile->windows;
+    for (guint i = 0; i < windows->len; i++) {
+        Browser *candidate = g_ptr_array_index(windows, i);
+        if (!candidate->closing && candidate->spaces->active == destination) {
+            receiver = candidate;
+            break;
+        }
+    }
+    g_autoptr(SessionTab) state = session_tab_new(uri, FALSE);
+    state->space_id = g_strdup(destination->id);
+    BrowserTab *tab = open_tab(receiver, state, FALSE);
+    if (receiver->spaces->active == destination) select_tab(tab);
+    else {
+        receiver->spaces->active = destination;
+        present_space(receiver, tab);
+    }
+    gtk_window_present(GTK_WINDOW(receiver->window));
+    return TRUE;
+}
+
 static gboolean open_link(WebKitWebView *view, const char *uri, LinkTarget target) {
     BrowserTab *from = tab_for_view(view);
     if (!from || from->browser->closing || !address_is_web(uri)) return FALSE;
@@ -3007,6 +3034,10 @@ static gboolean open_link(WebKitWebView *view, const char *uri, LinkTarget targe
     if (!url) return FALSE;
     if (target == LINK_SHIFT) target = g_key_file_get_boolean(browser->state, "settings",
         "disable-link-preview", NULL) ? LINK_FOREGROUND : LINK_PREVIEW;
+    if (!from->preview_parent && !from->state->private_tab &&
+        (target == LINK_BACKGROUND || target == LINK_FOREGROUND || target == LINK_NEW_WINDOW)
+        && route_link(browser, url, FALSE)) return TRUE;
+    if (target == LINK_NEW_WINDOW) return FALSE;
     if (target == LINK_PREVIEW) {
         int owner = from->preview_parent ? from->preview_parent : from->id;
         g_autoptr(SessionTab) state = session_tab_new(url, from->state->private_tab);
@@ -4796,6 +4827,62 @@ static void site_command(gpointer data, SiteCommand action) {
     }
 }
 
+static void move_tab_to_space(GtkWidget *page, Space *target) {
+    BrowserTab *tab = tab_for_page(page);
+    if (!tab_in_space(tab) || tab_position(tab) < 0) return;
+    Browser *browser = tab->browser;
+    Space *from = browser->spaces->active;
+    if (browser->closing || target == from || !g_ptr_array_find(browser->spaces->items, target, NULL)) return;
+    gboolean follow = current_tab(browser) == tab;
+    gboolean reload = !tab->state->private_tab && !(from->shared && target->shared);
+    const char *uri = tab->state->uri;
+    if (reload && !address_is_web(uri) && !g_str_equal(uri, "about:blank") &&
+        !g_str_has_prefix(uri, "file:///")) {
+        gtk_label_set_text(GTK_LABEL(browser->status), "This page cannot be reloaded in a different space.");
+        return;
+    }
+    if (tab->view && split_view_contains(&browser->split, GTK_WIDGET(tab->view))) {
+        split_view_separate(&browser->split);
+        split_view_present(&browser->split, GTK_WIDGET(current_view(browser)));
+        update_home(browser, FALSE);
+    }
+    if (reload) {
+        /* A WebKit session snapshot may contain page data and form values.
+         * Carry only the URL and tab preferences across isolated stores. */
+        discard_previews(browser, tab->id);
+        if (tab->view) detach_view(tab);
+        tab_sleep_clear(&tab->sleep);
+        tab->sleep = (TabSleep){0};
+        g_clear_pointer(&tab->site_group, g_free);
+        g_clear_pointer(&tab->state->title, g_free);
+        tab->filters_off = FALSE;
+        g_object_set_data(G_OBJECT(page), "sleeping", NULL);
+        gtk_image_clear(GTK_IMAGE(tab->icon));
+        gtk_widget_set_visible(tab->icon, FALSE);
+        tab_sidebar_update_icon(page, NULL, FALSE, tab->muted);
+        refresh_tab_label(tab);
+    } else {
+        int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(browser->tabs));
+        for (int i = 0; i < count; i++) {
+            BrowserTab *peek = tab_at(browser, i);
+            if (peek->preview_parent == tab->id) {
+                g_free(peek->state->space_id);
+                peek->state->space_id = g_strdup(target->id);
+            }
+        }
+    }
+    g_free(tab->state->space_id);
+    tab->state->space_id = g_strdup(target->id);
+    if (follow) {
+        browser->spaces->active = target;
+        present_space(browser, tab);
+    } else {
+        gtk_widget_set_visible(page, FALSE);
+        tab_sidebar_refresh(&browser->sidebar);
+        save_session(browser);
+    }
+}
+
 static void tab_command(GtkWidget *page, TabAction action) {
     BrowserTab *tab = tab_for_page(page);
     if (!tab_in_space(tab) || tab_position(tab) < 0) return;
@@ -4834,6 +4921,9 @@ static void tab_command(GtkWidget *page, TabAction action) {
         tab->muted = !tab->muted;
         if (tab->view) webkit_web_view_set_is_muted(tab->view, tab->muted);
         else tab_sidebar_update_icon(page, NULL, FALSE, tab->muted);
+        break;
+    case TAB_MOVE:
+        space_panel_move_tab(&browser->space_panel, page, tab->state->private_tab, move_tab_to_space);
         break;
     case TAB_SPLIT:
         if (tab == current_tab(browser)) split_toggle(NULL, browser);
@@ -6536,7 +6626,7 @@ static void build_controls(Browser *browser) {
     gtk_button_set_child(GTK_BUTTON(browser->address), location);
     gtk_box_append(GTK_BOX(controls), browser->address);
     space_panel_init(&browser->space_panel, GTK_WINDOW(browser->window),
-                     browser->spaces, switch_space, browser);
+                     browser->spaces, browser->state, switch_space, browser);
     gtk_box_append(GTK_BOX(controls), browser->tabs);
     browser->top_add = action_button(browser, "tab-new-symbolic", "New tab", G_CALLBACK(new_tab));
     gtk_box_append(GTK_BOX(controls), browser->top_add);
@@ -6839,6 +6929,7 @@ static void open_files(GtkApplication *app, GFile **files, gint count,
         if (!g_file_is_native(files[i]) && !g_file_has_uri_scheme(files[i], "http") &&
             !g_file_has_uri_scheme(files[i], "https")) continue;
         g_autofree char *uri = g_file_get_uri(files[i]);
+        if (route_link(browser, uri, TRUE)) continue;
         BrowserTab *tab = current_tab(browser);
         if (tab && !tab->state->private_tab && !tab->state->pinned &&
             !link_preview_view(&browser->preview) && g_str_equal(tab->state->uri, "about:blank"))

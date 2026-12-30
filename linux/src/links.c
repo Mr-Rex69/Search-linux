@@ -37,6 +37,8 @@ static gboolean navigate_link(WebKitWebView *view, WebKitPolicyDecision *decisio
         !webkit_navigation_action_is_user_gesture(action)) return FALSE;
     LinkTarget target = link_target(webkit_navigation_action_get_mouse_button(action),
                                     webkit_navigation_action_get_modifiers(action));
+    if (target == LINK_DEFAULT && type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION)
+        target = LINK_NEW_WINDOW;
     if (target == LINK_DEFAULT) return FALSE;
     const char *url = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
     if (!address_is_web(url) || !handlers->open(view, url, target)) return FALSE;

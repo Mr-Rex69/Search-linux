@@ -226,16 +226,21 @@ void space_panel_update(SpacePanel *panel) {
     for (guint i = 0; i < panel->spaces->items->len; i++)
         gtk_box_append(GTK_BOX(panel->popup), space_button(panel, i));
     gtk_box_append(GTK_BOX(panel->popup), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    GtkWidget *routes = gtk_button_new_with_label("Open links in spaces…");
+    gtk_widget_add_css_class(routes, "flat");
+    g_signal_connect_swapped(routes, "clicked", G_CALLBACK(space_panel_routes), panel);
+    gtk_box_append(GTK_BOX(panel->popup), routes);
     GtkWidget *manage = gtk_button_new_with_label("Manage spaces…");
     gtk_widget_add_css_class(manage, "flat");
     g_signal_connect_swapped(manage, "clicked", G_CALLBACK(space_panel_manage), panel);
     gtk_box_append(GTK_BOX(panel->popup), manage);
 }
 
-void space_panel_init(SpacePanel *panel, GtkWindow *parent, Spaces *spaces,
+void space_panel_init(SpacePanel *panel, GtkWindow *parent, Spaces *spaces, GKeyFile *state,
                       SpaceChanged change, gpointer data) {
     panel->parent = parent;
     panel->spaces = spaces;
+    panel->state = state;
     panel->change = change;
     panel->data = data;
     panel->button = gtk_menu_button_new();
