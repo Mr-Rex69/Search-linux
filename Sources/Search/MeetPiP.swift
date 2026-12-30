@@ -314,33 +314,36 @@ enum MeetPiP {
     /// calls it on a tab switch.
     static let enter = "window.dispatchEvent(new CustomEvent('__searchDocPiP:enter')); 1"
 
+    enum Take { case open(WKWebView), refuse, pass }
+
     /// The panel WebKit's new window becomes, when the call's page asked for
-    /// it just now (requestWindow). nil: an ordinary window.open, left to
-    /// the usual paths.
+    /// it just now (requestWindow). `.pass`: an ordinary window.open, left to
+    /// the usual paths. `.refuse`: an auto-opened Meet PiP blocked by Grounded.
     @MainActor static func take(
         for opener: Tab, from webView: WKWebView, action: WKNavigationAction,
         features: WKWindowFeatures, configuration: WKWebViewConfiguration, browser: Browser
-    ) -> WKWebView? {
+    ) -> Take {
         let now = ProcessInfo.processInfo.systemUptime
         guard on, action.sourceFrame.isMainFrame, applies(webView.url),
               let asked = opener.meetPiPAsk, now - asked.at < 2
-        else { return nil }
+        else { return .pass }
         let target = action.request.url?.absoluteString ?? ""
-        guard target.isEmpty || target == "about:blank" else { return nil }
+        guard target.isEmpty || target == "about:blank" else { return .pass }
         // A click on the page, as for any window; or Search's own tab
         // switch, which is good for this window only and only once — never
         // for a pop-up of another kind.
         let switched = opener.meetPiPAuto.map { now - $0 < 3 } ?? false
         opener.meetPiPAuto = nil
-        guard switched || opener.popupGesture.take(origin: PopupGesture.origin(action.sourceFrame), mainFrame: true) else { return nil }
+        guard switched || opener.popupGesture.take(origin: PopupGesture.origin(action.sourceFrame), mainFrame: true) else { return .pass }
         opener.meetPiPAsk = nil
+        if switched, webView.url?.host().map(Grounded.holds) == true { return .refuse }
         let auto = switched
         MeetPiPWindow.all.filter { $0.openerID == opener.id }.forEach { $0.close() }
         let size = NSSize(width: features.width?.doubleValue ?? asked.width,
                           height: features.height?.doubleValue ?? asked.height)
         let window = MeetPiPWindow(opener: opener, browser: browser, configuration: configuration,
                                    size: size, host: webView.url?.host() ?? "", auto: auto)
-        return window.web
+        return .open(window.web)
     }
 
     /// The tab in front changed: a call left gets Meet's window, as in
@@ -350,6 +353,7 @@ enum MeetPiP {
             MeetPiPWindow.all.filter { $0.openerID == now.id && $0.auto }.forEach { $0.close() }
         }
         guard on, let left, left.meetPiPArmed, let web = left.built, applies(web.url),
+              web.url?.host().map(Grounded.holds) != true,
               StageView.onCall(web),
               !MeetPiPWindow.all.contains(where: { $0.openerID == left.id })
         else { return }
@@ -399,7 +403,9 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
 
     let openerID: UUID
     let web: MeetPiPWebView
+    let container: MeetPiPContainerView
     let panel: NSPanel
+    var backButton: MeetPiPBackButton { container.backButton }
     /// Opened by Search on a tab switch, so closed when you come back.
     let auto: Bool
     let host: String
@@ -417,13 +423,15 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         // None of the opener's scripts or handlers: a page of the site's own
         // to draw into, nothing of Search's in it.
         configuration.userContentController = WKUserContentController()
-        web = MeetPiPWebView(frame: .zero, configuration: configuration)
+        let make = { MeetPiPWebView(frame: .zero, configuration: configuration) }
+        web = if #available(macOS 15.4, *) { Extensions.page(configuration, make) } else { make() }
         let screen = (browser.window?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let fitted = Self.fit(size, in: screen)
         let place = NSRect(x: screen.maxX - fitted.width - 20, y: screen.minY + 20, width: fitted.width, height: fitted.height)
         // Titled for the system's round corners, shadow and edges to size it
         // by; the bar itself see-through, empty and under the page.
         panel = NSPanel(contentRect: place, styleMask: Self.style, backing: .buffered, defer: true)
+        container = MeetPiPContainerView(frame: NSRect(origin: .zero, size: fitted), web: web)
         super.init()
         panel.title = host
         panel.titleVisibility = .hidden
@@ -444,9 +452,10 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         panel.delegate = self
         web.navigationDelegate = self
         web.uiDelegate = self
-        web.autoresizingMask = [.width, .height]
-        web.frame = panel.contentView?.bounds ?? .zero
-        panel.contentView?.addSubview(web)
+        backButton.target = self
+        backButton.action = #selector(returnToTab)
+        panel.contentView = container
+        container.layoutSubtreeIfNeeded()
         Self.all.append(self)
         if Self.shows { panel.orderFront(nil) }
     }
@@ -460,7 +469,14 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
     /// back-to-tab does. Only for a click on the panel just now: the page
     /// can say "back" whenever it likes, and gets nothing for it otherwise.
     func back() {
-        guard ProcessInfo.processInfo.systemUptime - web.clicked < 1, let browser else { return }
+        guard ProcessInfo.processInfo.systemUptime - web.clicked < 1 else { return }
+        returnToTab()
+    }
+
+    /// Search's own back-to-tab button on the panel: closes the panel and
+    /// brings the call's tab forward directly.
+    @objc func returnToTab() {
+        guard let browser else { return }
         let id = openerID
         close()
         browser.showCall(id)
@@ -477,6 +493,7 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         guard !closing else { return }
         closing = true
         Self.all.removeAll { $0 === self }
+        backButton.target = nil
         panel.delegate = nil
         panel.orderOut(nil)
         panel.close()
@@ -531,6 +548,7 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
          "style": panel.styleMask.rawValue, "titleShown": panel.titleVisibility == .visible || !panel.titlebarAppearsTransparent,
          "buttonsShown": [NSWindow.ButtonType.miniaturizeButton, .zoomButton].contains { panel.standardWindowButton($0)?.isHidden == false },
          "closeShown": panel.standardWindowButton(.closeButton)?.isHidden == false,
+         "backShown": !backButton.isHidden,
          "firstMouse": web.acceptsFirstMouse(for: nil), "keyOnClick": panel.canBecomeKey && !panel.becomesKeyOnlyIfNeeded,
          "level": panel.level.rawValue, "frame": [panel.frame.minX, panel.frame.minY, panel.frame.width, panel.frame.height],
          "url": web.url?.absoluteString ?? ""]
@@ -576,4 +594,95 @@ final class MeetPiPWebView: WKWebView {
         else { return super.mouseUp(with: event) }
         super.mouseUp(with: away)
     }
+}
+
+/// Content view of `MeetPiPWindow`: hosts Meet's page beneath Search's own
+/// hover-revealed "Back to tab" button in the top-right corner. Holding the
+/// tracking area on the parent keeps the button visible as the pointer moves
+/// from the page onto the button.
+final class MeetPiPContainerView: NSView {
+    let web: MeetPiPWebView
+    let backButton = MeetPiPBackButton()
+    private(set) var controlsVisible = false
+
+    private static let buttonSize: CGFloat = 28
+    private static let buttonInset: CGFloat = 8
+
+    init(frame: NSRect, web: MeetPiPWebView) {
+        self.web = web
+        super.init(frame: frame)
+        wantsLayer = true
+
+        web.autoresizingMask = [.width, .height]
+        web.frame = bounds
+        addSubview(web)
+
+        let symbol = NSImage(systemSymbolName: "pip.exit", accessibilityDescription: "Back to tab")
+        let look = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            .applying(.init(paletteColors: [.white]))
+        backButton.image = symbol?.withSymbolConfiguration(look)
+        backButton.isBordered = false
+        backButton.bezelStyle = .regularSquare
+        backButton.imagePosition = .imageOnly
+        backButton.toolTip = "Back to tab"
+        backButton.setAccessibilityLabel("Back to tab")
+        backButton.wantsLayer = true
+        backButton.layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.55).cgColor
+        backButton.layer?.cornerRadius = Self.buttonSize / 2
+        backButton.alphaValue = 0
+        addSubview(backButton)
+        positionControls()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func positionControls() {
+        web.frame = bounds
+        let size = Self.buttonSize, inset = Self.buttonInset
+        backButton.frame = NSRect(x: bounds.width - size - inset, y: bounds.height - size - inset,
+                                  width: size, height: size)
+    }
+
+    override func layout() {
+        super.layout()
+        positionControls()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setControlsVisible(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setControlsVisible(false)
+    }
+
+    func setControlsVisible(_ visible: Bool) {
+        controlsVisible = visible
+        let alpha: CGFloat = visible ? 1 : 0
+        if Store.testing {
+            backButton.alphaValue = alpha
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Motion.seconds(0.16)
+            backButton.animator().alphaValue = alpha
+        }
+    }
+}
+
+/// First-click button so returning to the meeting tab works in one click even
+/// while another app is frontmost.
+final class MeetPiPBackButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

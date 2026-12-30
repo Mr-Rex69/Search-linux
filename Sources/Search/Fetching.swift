@@ -21,7 +21,9 @@ final class FetchEntry: ObservableObject, Identifiable {
     }
 
     let id = UUID()
-    @Published private(set) var state: State = .downloading
+    @Published private(set) var state: State = .downloading {
+        didSet { resetSpeed() }
+    }
     @Published private(set) var name: String
     @Published private(set) var fraction: Double?
     @Published private(set) var completedBytes: Int64 = 0
@@ -33,12 +35,51 @@ final class FetchEntry: ObservableObject, Identifiable {
     @Published private(set) var stalled = false
     var stallAfter: TimeInterval = 10
     private var stallWatch: Task<Void, Never>?
+    private var speedSample: (bytes: Int64, time: TimeInterval)?
+    private var bytesPerSecond: Double?
 
-    private struct PartialFileVersion: Equatable {
+    var speedLabel: String? {
+        guard let bytesPerSecond else { return nil }
+        let megabytes = bytesPerSecond >= 1_000_000
+        let rate = bytesPerSecond / (megabytes ? 1_000_000 : 1_000)
+        let number = max(rate, 0.1).formatted(.number.precision(.fractionLength(0...1)))
+        return (rate < 0.1 ? "<" : "") + number + (megabytes ? " MB/s" : " KB/s")
+    }
+
+    private func resetSpeed() {
+        speedSample = nil
+        bytesPerSecond = nil
+    }
+
+    /// Sample on the row's existing progress updates. Half a second of
+    /// bytes smooths out bursts without a timer or another redraw.
+    private func measureSpeed(_ completed: Int64, at time: TimeInterval) {
+        guard let sample = speedSample, completed > completedBytes else {
+            speedSample = (completed, time)
+            bytesPerSecond = nil
+            return
+        }
+        let elapsed = time - sample.time
+        guard elapsed >= 0.5 else { return }
+        bytesPerSecond = Double(completed - sample.bytes) / elapsed
+        speedSample = (completed, time)
+    }
+
+    struct PartialFileVersion: Equatable {
         let volume: UInt64
         let inode: UInt64
         let size: UInt64
         let modified: Date
+
+        /// Written to since, but the same file. On an exFAT or FAT drive a
+        /// file with nothing in it yet has no place on the disk to be numbered
+        /// by: macOS gives it a stand-in from the very top, and its own number
+        /// with its first byte. Taken for another file, a download to an
+        /// external drive could be neither resumed nor cleared away (#2767).
+        func isSameFile(as later: PartialFileVersion) -> Bool {
+            guard volume == later.volume else { return false }
+            return inode == later.inode || (size == 0 && inode > UInt64(Int64.max))
+        }
     }
 
     /// What the row says while WebKit is stopping it.
@@ -83,12 +124,21 @@ final class FetchEntry: ObservableObject, Identifiable {
     /// Going to the downloads folder of its own accord, not to one you
     /// picked: a refusal there is the folder's, and is asked about once.
     var inDefaultFolder = false
+    /// Its answer waited while you were asked something: where to save it,
+    /// or whether to download it again. Some servers hang up meanwhile
+    /// (see Browser.asksAgainAfterAnswer, #2767).
+    var heldForAnswer = false
     /// Already asked about once after the folder refused it (idea 1324).
     var askedAfterRefusal = false
     var download: WKDownload?
     @Published var pendingStop: StopAction?
+    /// Lit for a moment when its link was clicked again while it was
+    /// still coming in (idea 512): the row you were sent to see.
+    @Published var spotlit = false
     var operationID = UUID()
     private var destinationWasAbsent: Bool?
+    /// When it was given that place, nothing being there yet.
+    private var placed: Date?
     private var partialFileVersion: PartialFileVersion?
 
     init(name: String, request: URLRequest?, webView: WKWebView?) {
@@ -118,14 +168,20 @@ final class FetchEntry: ObservableObject, Identifiable {
         stallWatch = Task { [weak self] in
             try? await Task.sleep(for: .seconds(wait))
             guard !Task.isCancelled, let self, self.state == .downloading else { return }
+            self.resetSpeed()
             self.stalled = true
         }
     }
 
-    func record(_ progress: Progress, trackFile: Bool = true) {
+    func record(_ progress: Progress, trackFile: Bool = true, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         // Set only on a change: each one draws the download's row again.
         let completed = max(0, progress.completedUnitCount)
         let total = max(0, progress.totalUnitCount)
+        if total > 0 && completed >= total {
+            resetSpeed()
+        } else if state == .downloading, completedBytes != completed {
+            measureSpeed(completed, at: time)
+        }
         if completedBytes != completed {
             completedBytes = completed
             if state == .downloading { watchForStall() }
@@ -138,13 +194,24 @@ final class FetchEntry: ObservableObject, Identifiable {
 
     /// At a terminal callback progress can be ahead of the last queued KVO
     /// measurement. Refresh size and date only for a file identity already
-    /// claimed during active progress; never claim an unknown path here.
+    /// claimed during active progress; never claim an unknown path here,
+    /// but for a download that failed before its first measurement: a file
+    /// made since it was given its place, holding no more than it received,
+    /// is the one it began.
     func recordTerminal(_ progress: Progress) {
         record(progress, trackFile: false)
+        if partialFileVersion == nil, destinationWasAbsent == true, let destination, let placed,
+           let made = (try? FileManager.default.attributesOfItem(atPath: destination.path))?[.creationDate] as? Date,
+           // An exFAT or FAT drive keeps the time to two seconds.
+           made.timeIntervalSince(placed) > -2,
+           let current = Self.partialFileVersion(at: destination), current.size <= UInt64(completedBytes) {
+            partialFileVersion = current
+            return
+        }
         guard destinationWasAbsent == true, let destination,
               let expected = partialFileVersion,
               let current = Self.partialFileVersion(at: destination),
-              current.volume == expected.volume, current.inode == expected.inode else { return }
+              expected.isSameFile(as: current) else { return }
         partialFileVersion = current
     }
 
@@ -152,8 +219,10 @@ final class FetchEntry: ObservableObject, Identifiable {
         if destination != file {
             destinationWasAbsent = !FileManager.default.fileExists(atPath: file.path)
             partialFileVersion = nil
+            placed = Date()
         } else if destinationWasAbsent == nil {
             destinationWasAbsent = !FileManager.default.fileExists(atPath: file.path)
+            placed = Date()
         }
         destination = file
         name = file.lastPathComponent
@@ -239,6 +308,7 @@ final class FetchEntry: ObservableObject, Identifiable {
     }
 
     func resetProgress() {
+        resetSpeed()
         fraction = 0
         completedBytes = 0
         totalBytes = 0
@@ -257,6 +327,7 @@ final class FetchEntry: ObservableObject, Identifiable {
         operationID = UUID()
         errorDescription = nil
         stallWatch?.cancel()
+        resetSpeed()
         stalled = false
         fraction = nil
         completedBytes = 0
@@ -301,10 +372,7 @@ final class FetchEntry: ObservableObject, Identifiable {
     private func trackPartialFile() {
         guard completedBytes > 0, destinationWasAbsent == true, let destination,
               let current = Self.partialFileVersion(at: destination) else { return }
-        if let previous = partialFileVersion,
-           (previous.volume != current.volume || previous.inode != current.inode) {
-            return
-        }
+        if let previous = partialFileVersion, !previous.isSameFile(as: current) { return }
         partialFileVersion = current
     }
 
@@ -352,8 +420,14 @@ final class Fetches: ObservableObject {
         if let made = gauges[profile] { return made }
         let made = FetchGauge()
         made.listed = entries.contains { $0.profile == profile }
-        gauges[profile] = made
+        // A download can still report progress after its window and
+        // profile have gone (#2118). Don't put its button back.
+        if !Loot.wasDeleted(profile) { gauges[profile] = made }
         return made
+    }
+
+    func forgetGauge(of profile: UUID) {
+        gauges.removeValue(forKey: profile)?.leaving?.cancel()
     }
 
     private func relist() {
@@ -415,6 +489,32 @@ final class Fetches: ObservableObject {
     }
 
     private var running: [ObjectIdentifier: Running] = [:]
+
+    /// The same file asked for again (idea 512, #829): one already coming
+    /// in, or one downloaded before whose file is still where it was saved.
+    enum Twice {
+        case underWay(FetchEntry)
+        case kept(Keep)
+    }
+
+    /// What `url` was asked for before, in `profile`'s Downloads: matched
+    /// on the address as the Completed list keeps it (no password, never a
+    /// blob: or data: one), so a file whose address went with the history
+    /// is never matched. `besides`: the download asking, never its own twin.
+    static func twice(of url: URL?, profile: UUID, besides own: FetchEntry?, entries: [FetchEntry], kept: [Keep],
+                      exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> Twice? {
+        guard let address = Keep.address(of: url) else { return nil }
+        if let going = entries.first(where: { entry in
+            entry !== own && entry.profile == profile && !entry.addressForgotten && entry.state != .failed
+                && Keep.address(of: entry.request?.url) == address
+        }) {
+            return .underWay(going)
+        }
+        if let keep = kept.first(where: { $0.address == address && exists($0.path) }) {
+            return .kept(keep)
+        }
+        return nil
+    }
 
     /// How many downloads are actively transferring right now, private ones
     /// included, so Quit can warn before stopping them (#1528, idea 1154).
@@ -678,7 +778,7 @@ final class Fetches: ObservableObject {
     /// leave a spinning ring behind.
     private func settle(_ profile: UUID, succeeded: Bool) {
         guard !running.values.contains(where: { $0.profile == profile }) else { return measure() }
-        let gauge = gauge(of: profile)
+        guard let gauge = gauges[profile] else { return }
         guard succeeded else {
             gauge.showing = false
             gauge.done = false
@@ -744,7 +844,7 @@ final class Fetches: ObservableObject {
         for (profile, sum) in sums {
             let now: Double? = sum.sized && sum.total > 0
                 ? (Double(sum.completed) / Double(sum.total) * 100).rounded() / 100 : nil
-            let gauge = gauge(of: profile)
+            guard let gauge = gauges[profile] else { continue }
             if now != gauge.fraction { gauge.fraction = now }
         }
     }

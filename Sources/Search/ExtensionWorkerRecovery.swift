@@ -2,10 +2,10 @@ import WebKit
 
 /// Passive port subscriptions, scoped to the native background they belong to.
 /// Neither this bridge nor its messages can initiate recovery or call APIs.
+/// `hold`, for a worker with a port to an app, only keeps one that runs.
 @available(macOS 15.4, *)
 @MainActor
 final class ExtensionWorkerRecovery {
-    static let shared = ExtensionWorkerRecovery()
     private let controllers = NSHashTable<WKUserContentController>.weakObjects()
     private var handlers: [String: Handler] = [:]
     private var contexts: [String: WeakContext] = [:]
@@ -82,6 +82,18 @@ final class ExtensionWorkerRecovery {
         return backgrounds[id]?.lifetime
     }
 
+    /// The worker running now, if one is.
+    func worker(of id: String) -> UUID? { lifetime(for: id) }
+
+    /// Gives a running worker its 30 idle seconds again. WebKit counts them
+    /// from the last time it was asked for its background, and asking for
+    /// one that runs does nothing else. Only for the worker named: one that
+    /// has gone, or been replaced, isn't started again by this.
+    func hold(_ id: String, worker: UUID) {
+        guard lifetime(for: id) == worker else { return }
+        contexts[id]?.value?.loadBackgroundContent { _ in }
+    }
+
     func observe(_ id: String, generation: Int, token: String) async -> Int? {
         await withCheckedContinuation { done in
             observe(id, generation: generation, token: token, lifetime: lifetime(for: id)) { done.resume(returning: $0) }
@@ -118,10 +130,45 @@ final class ExtensionWorkerRecovery {
               backgrounds[id]?.view !== view else { return }
         let background = Background(view)
         backgrounds[id] = background
+        watchRetirement(of: view, id: id, lifetime: background.lifetime)
         // The worker before this one is gone, and its hosts with it.
-        ExtensionNative.stopWorkerHosts(of: id)
-        ExtensionWatch.workerGone(of: id)
+        let scope = Extensions.owner(of: context)?.scoped(id) ?? id
+        ExtensionNative.stopWorkerHosts(of: scope)
+        ExtensionWatch.workerGone(of: scope)
+        ExtensionProxyAuth.workerGone(of: scope)
         createdWorker(id, lifetime: background.lifetime)
+    }
+
+    nonisolated(unsafe) private static var sentinelKey: UInt8 = 0
+
+    /// Released with the background view it hangs on: WebKit closes and drops
+    /// that view when the worker unloads, before any replacement exists.
+    private final class Sentinel {
+        let gone: @MainActor () -> Void
+        init(_ gone: @escaping @MainActor () -> Void) { self.gone = gone }
+        deinit { let gone = gone; Task { @MainActor in gone() } }
+    }
+
+    /// WebKit closes and releases a worker's view when it unloads it after
+    /// idling; nothing tells the content scripts' ports. The sentinel goes
+    /// with the view, so they hear onDisconnect then, as in Chrome.
+    func watchRetirement(of view: AnyObject, id: String, lifetime: UUID) {
+        objc_setAssociatedObject(view, &Self.sentinelKey, Sentinel { [weak self] in
+            self?.retired(id, lifetime: lifetime)
+        }, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    /// The worker that `lifetime` names is gone. As in Chrome, its ports
+    /// hear onDisconnect now, not when something later wakes a new worker.
+    func retired(_ id: String, lifetime: UUID) {
+        if backgrounds[id]?.lifetime == lifetime { backgrounds[id] = nil }
+        var replies: [(Int?) -> Void] = []
+        for (token, observation) in waiting[id] ?? [:] where observation.lifetime == lifetime {
+            waiting[id]?.removeValue(forKey: token)
+            replies.append(observation.reply)
+        }
+        if waiting[id]?.isEmpty == true { waiting[id] = nil }
+        replies.forEach { $0(generation(for: id)) }
     }
 
     func createdWorker(_ id: String, lifetime: UUID) {
@@ -144,7 +191,7 @@ final class ExtensionWorkerRecovery {
     @MainActor
     private final class Handler: NSObject, WKScriptMessageHandlerWithReply {
         let id: String
-        unowned let owner: ExtensionWorkerRecovery
+        weak var owner: ExtensionWorkerRecovery?
         let world: WKContentWorld
         /// Beside it in the same world, with the same life: a content
         /// script's own script that a page's policy refused (see
@@ -176,7 +223,7 @@ final class ExtensionWorkerRecovery {
                                    replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
             guard let request = message.body as? [String: Any], let token = request["token"] as? String,
                   !token.isEmpty, token.count <= 128 else { replyHandler(nil, "Invalid observer"); return }
-            guard owner.handlers[id] === self else {
+            guard let owner, owner.handlers[id] === self else {
                 replyHandler(nil, "Extension registration was replaced")
                 return
             }

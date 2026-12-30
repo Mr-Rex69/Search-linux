@@ -30,6 +30,10 @@ extension Browser {
     /// Whether this window is glass right now.
     var glassy: Bool { prefs.glass && !fullScreen }
 
+    /// Settings › Glass › Pages on the glass, and the glass on now: the
+    /// stage under the pages is left clear, as for a Home background.
+    var pagesOnGlass: Bool { glassy && prefs.glassPages }
+
     /// Whether the column lies on the glass, and so leaves out a ground of
     /// its own: not while it is folded, when it is out over the page
     /// whenever it shows, sliding out or back in included.
@@ -84,12 +88,29 @@ extension Browser {
         guard let window else { return }
         let rate = maxRefreshRate ?? window.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
         let inFullScreen = fullScreen || window.styleMask.contains(.fullScreen)
-        window.isOpaque = Self.prefersOpaqueBacking(glassy: glassy, fullScreen: inFullScreen, maxRefreshRate: rate)
-        if glassy {
-            window.backgroundColor = .clear
-        } else {
-            window.backgroundColor = asCards ? Palette.NS.frame : Palette.NS.ground
-        }
+        let opaque = Self.prefersOpaqueBacking(glassy: glassy, fullScreen: inFullScreen, maxRefreshRate: rate)
+        if window.isOpaque != opaque { window.isOpaque = opaque }
+        let color = glassy ? NSColor.clear : (asCards ? Palette.NS.frame : Palette.NS.ground)
+        if window.backgroundColor != color { window.backgroundColor = color }
+        // Off and staying off, the pages are left as they are: Dusk keeps
+        // the shade it gave under them.
+        let clear = pagesOnGlass
+        guard clear || ClearPages.on else { return }
+        ClearPages.on = clear
+        for tab in tabs { if let web = tab.built { ClearPages.apply(web) } }
+    }
+}
+
+/// Settings › Appearance › Glass › Pages on the glass: every page leaves
+/// out the ground WebKit draws under it, so the glass shows wherever the
+/// site itself paints nothing.
+enum ClearPages {
+    static var on = false
+
+    static func apply(_ web: WKWebView) {
+        guard web.responds(to: NSSelectorFromString("_setDrawsBackground:")) else { return }
+        web.setValue(!on, forKey: "drawsBackground")
+        web.underPageBackgroundColor = on ? .clear : nil
     }
 }
 
@@ -104,7 +125,6 @@ struct GlassGround: View {
     /// The window's, for the colour to go with a swipe (WashMix.swift).
     var mix: WashMix? = nil
     @Environment(\.washStrength) private var strength
-    @Environment(\.washRoom) private var room
     @Environment(\.colorScheme) private var scheme
 
     /// The colour at Transparency nought: as much as there can be and the
@@ -119,6 +139,10 @@ struct GlassGround: View {
             // The blur is always whole; Transparency takes the colour off it,
             // down to the glass alone.
             material
+            // Under the colour, so a space keeps its hue on the darker glass.
+            if prefs.glassDark > 0 {
+                Color.black.opacity(prefs.glassDark)
+            }
             Group {
                 if let mix {
                     WashCrossfade(mix: mix, look: look) { tint($0).opacity($1) }
@@ -158,8 +182,9 @@ struct GlassGround: View {
             Spaces.toned(colour, strength, dark: dark)
         case .gradient(let gradient)?:
             GeometryReader { geo in
-                let ends = gradient.points(frame: geo.frame(in: .global), room: room)
-                LinearGradient(stops: gradient.stops(strength: strength, dark: dark), startPoint: ends.start, endPoint: ends.end)
+                WindowGradient(gradient: gradient, frame: geo.frame(in: .global)) { ends in
+                    LinearGradient(stops: gradient.stops(strength: strength, dark: dark), startPoint: ends.start, endPoint: ends.end)
+                }
             }
             .id(gradient)
             .transition(.opacity)
@@ -301,7 +326,13 @@ final class GlassPanes: NSView {
         }
     }
 
+    static func hasPanes(in window: NSWindow?) -> Bool {
+        guard all.count > 0, let window else { return false }
+        return all.allObjects.contains { $0.window === window }
+    }
+
     static func unsettle(_ window: NSWindow?) {
+        guard all.count > 0 else { return }
         for glass in all.allObjects where glass.window === window { glass.unsettle() }
     }
 
@@ -310,7 +341,9 @@ final class GlassPanes: NSView {
         // Always whole: with no hole the one pane must still match the view's
         // size at each layout. Born at zero, the window had no blur until the
         // cut, 0.3 s on, after full screen and at launch (3 Dec 2026).
-        whole()
+        if hole != nil || panes[0].frame != bounds {
+            whole()
+        }
         let ticket = settleTicket
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.calm) { [weak self] in
             MainActor.assumeIsolated {

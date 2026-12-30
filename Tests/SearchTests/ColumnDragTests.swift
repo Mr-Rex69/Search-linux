@@ -36,6 +36,122 @@ final class ColumnDragTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testArcWidthTapsOnlyOnEnteringTheStop() {
+        var taps = 0
+        var detent = SideBar.ArcWidthDetent(start: 216)
+        func pull(_ wanted: CGFloat) -> CGFloat { detent.width(wanted) { taps += 1 } }
+        XCTAssertEqual(pull(227), 228)
+        XCTAssertEqual(pull(230), 232)
+        XCTAssertTrue(detent.accented)
+        XCTAssertEqual(pull(234), 232)
+        XCTAssertEqual(taps, 1)
+        XCTAssertEqual(pull(235), 232 + 4.0 / 3, accuracy: 0.0001)
+        XCTAssertFalse(detent.accented)
+        XCTAssertEqual(pull(234), 232)
+        XCTAssertFalse(detent.accented) // No second accent while wavering.
+        XCTAssertEqual(taps, 1)
+        _ = pull(236)
+        XCTAssertEqual(pull(234), 232)
+        XCTAssertTrue(detent.accented)
+        XCTAssertEqual(taps, 2)
+    }
+
+    func testArcWidthPickupAndShouldersStayContinuous() {
+        for start: CGFloat in [227, 231, 232, 233, 237] {
+            for direction: CGFloat in [-1, 1] {
+                var detent = SideBar.ArcWidthDetent(start: start)
+                var previous = detent.width(start) { XCTFail("No accent on pickup") }
+                XCTAssertEqual(previous, start, accuracy: 0.0001)
+                for step in 1...40 {
+                    let wanted = start + direction * CGFloat(step) / 2
+                    let next = detent.width(wanted) { if start == 232 { XCTFail("No tap on leaving") } }
+                    XCTAssertGreaterThanOrEqual(direction * (next - previous), -0.0001)
+                    XCTAssertLessThanOrEqual(abs(next - previous), 2.0 / 3 + 0.0001)
+                    if start == 232 { XCTAssertFalse(detent.accented) }
+                    previous = next
+                }
+            }
+        }
+    }
+
+    func testArcEdgeSnapsOnEitherSideAndSavesOnRelease() async throws {
+        let browser = makeBrowser()
+        let prefs = browser.prefs
+        let saved = (prefs.arcSidebar, prefs.sidePosition, prefs.pinSize)
+        defer { (prefs.arcSidebar, prefs.sidePosition, prefs.pinSize) = saved }
+        prefs.arcSidebar = true
+        for side in [SidebarPosition.left, .right] {
+            prefs.sidePosition = side
+            prefs.pinSize = .compact
+            prefs.sideWidth = 212
+            let window = makeWindow(root: ContentView(browser: browser), width: 1000, height: 600)
+            browser.window = window
+            try await settle()
+            func point(_ width: CGFloat) -> NSPoint {
+                NSPoint(x: side == .left ? width - 3 : 1000 - width + 3, y: 300)
+            }
+            try await send(.leftMouseDown, at: point(212), in: window)
+            for x in [220, 226, 230, 233] {
+                try await send(.leftMouseDragged, at: point(CGFloat(x)), in: window)
+            }
+            // The page is clipped while held. Its frame reaches beyond
+            // the right edge until release (ContentView.make(room:after:)).
+            XCTAssertEqual(try XCTUnwrap(browser.columnRows).width, 212, accuracy: 1)
+            XCTAssertEqual(prefs.sideWidth, 212)
+            try await send(.leftMouseUp, at: point(233), in: window)
+            try await settle()
+            XCTAssertEqual(prefs.sideWidth, 232)
+            let page = try XCTUnwrap(pageFrame(in: window))
+            XCTAssertEqual(side == .left ? page.minX : 1000 - page.maxX, 232, accuracy: 1)
+            window.contentView = nil
+        }
+    }
+
+    func testCompactArcFavouritesWrapWithNavigation() async throws {
+        let browser = makeBrowser()
+        let prefs = browser.prefs
+        let saved = (prefs.arcSidebar, prefs.pinSize, prefs.addressPlace, prefs.extensionsAtTop,
+                     prefs.hidesBack, prefs.hidesForward, prefs.hidesReload)
+        defer {
+            (prefs.arcSidebar, prefs.pinSize, prefs.addressPlace, prefs.extensionsAtTop,
+             prefs.hidesBack, prefs.hidesForward, prefs.hidesReload) = saved
+        }
+        prefs.arcSidebar = true
+        prefs.pinSize = .compact
+        prefs.addressPlace = .side
+        prefs.extensionsAtTop = false
+        (prefs.hidesBack, prefs.hidesForward, prefs.hidesReload) = (false, false, false)
+        var favourites: [Search.Tab] = []
+        defer { for tab in favourites { browser.unpin(tab) } }
+        for i in 0..<5 {
+            browser.newTab()
+            let tab = try XCTUnwrap(browser.tabs.last)
+            tab.restore(url: try XCTUnwrap(URL(string: "about:blank#pin\(i)")), title: "Pin \(i)")
+            browser.pin(tab)
+            favourites.append(tab)
+        }
+        browser.newTab()
+        let row = try XCTUnwrap(browser.active)
+        row.restore(url: try XCTUnwrap(URL(string: "about:blank#row")), title: "Row")
+        prefs.sideWidth = 176
+        let window = makeWindow(root: ContentView(browser: browser), width: 1000, height: 600)
+        browser.window = window
+        try await settle()
+        func point(_ width: CGFloat) -> NSPoint {
+            NSPoint(x: prefs.sidePosition == .left ? width - 3 : 1000 - width + 3, y: 300)
+        }
+        let start = try XCTUnwrap(SideBar.liveRows[row.id]).minY
+        try await send(.leftMouseDown, at: point(176), in: window)
+        // The tab below the five favourites should move by both rows at once.
+        for width: CGFloat in [175, 173, 175, 176] {
+            try await send(.leftMouseDragged, at: point(width), in: window)
+            try await settle()
+            let offset = try XCTUnwrap(SideBar.liveRows[row.id]).minY - start
+            XCTAssertEqual(offset, width < 176 ? SideBar.helmRow + 55 : 0, accuracy: 1, "width \(width)")
+        }
+        try await send(.leftMouseUp, at: point(176), in: window)
+    }
+
     func testColumnEdgeWritesItsWidthOnceAndThePageFollowsIt() async throws {
         let browser = makeBrowser()
         let prefs = browser.prefs

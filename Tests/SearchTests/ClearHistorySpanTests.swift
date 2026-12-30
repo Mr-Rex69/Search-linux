@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import XCTest
 @testable import Search
@@ -12,6 +13,29 @@ final class ClearHistorySpanTests: XCTestCase {
     override class func setUp() {
         TestWorld.enter()
         super.setUp()
+    }
+
+    func testRangeDeletionPublishesOnceAndKeepsOlderPagesOnTheSameHost() throws {
+        let history = History(file: "history-range-\(UUID()).json")
+        defer { history.retire() }
+        history.settleLoad()
+        let cutoff = Date()
+        let old = try XCTUnwrap(URL(string: "https://kept.example/old"))
+        history.take(old, title: "Old", count: 1, last: cutoff.addingTimeInterval(-1))
+        for host in ["kept", "other", "third"] {
+            let url = try XCTUnwrap(URL(string: "https://\(host).example/new"))
+            history.take(url, title: "New", count: 1, last: cutoff)
+        }
+        _ = history.recent()
+        var updates = 0
+        let subscription = history.objectWillChange.sink { updates += 1 }
+        defer { subscription.cancel() }
+        history.forget(since: cutoff)
+        XCTAssertEqual(updates, 1)
+        XCTAssertEqual(history.everything().map(\.url), [old])
+        XCTAssertEqual(history.recent().map(\.url), [old])
+        history.forget(since: cutoff)
+        XCTAssertEqual(updates, 1)
     }
 
     override func tearDown() async throws {
@@ -32,13 +56,15 @@ final class ClearHistorySpanTests: XCTestCase {
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        // Fixed reference point: 2026-11-30 15:00:00 UTC.
-        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 15, minute: 0)))
+        // Today at 15:00 UTC: the archive keeps a month by the real clock,
+        // so a fixed day stops passing once it is a month old.
+        let today = calendar.startOfDay(for: Date())
+        let now = today.addingTimeInterval(15 * 3600)
 
         let thirtyMinAgo = now.addingTimeInterval(-1800)          // 14:30 today (inside last hour)
         let earlierToday = now.addingTimeInterval(-3 * 3600)      // 12:00 today (outside last hour, inside today)
-        let yesterday = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 18, minute: 0)))
-        let threeDaysAgo = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 10, minute: 0)))
+        let yesterday = today.addingTimeInterval(-6 * 3600)              // 18:00
+        let threeDaysAgo = today.addingTimeInterval((-3 * 24 + 10) * 3600)
 
         let recentURL = URL(string: "https://recent.example/")!
         let todayURL = URL(string: "https://today.example/")!

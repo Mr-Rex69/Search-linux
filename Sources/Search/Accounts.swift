@@ -1,10 +1,13 @@
 import SwiftUI
 
+private extension EnvironmentValues {
+    @Entry var onAccountGlass = false
+}
+
 /// The accounts kept for a site, hanging from the sign-in box the caret is
-/// in. The same white and hairline as everything else that floats over a
-/// page; one line per account, the name in ink and the site under it in
+/// in. One line per account, the name in ink and the site under it in
 /// grey; a click puts both into the form. The Mac's passkeys for a page
-/// waiting for one come first, as in Safari; a click on one brings up the
+/// waiting for one come first; a click on one brings up the
 /// Mac's sheet for it. Under a box for your name, email, phone or address,
 /// your card in Contacts, and a click fills the form. ↓ and ↑ light a row
 /// from the keyboard and Return takes it, as a click (App.swift's `take`).
@@ -14,6 +17,7 @@ import SwiftUI
 /// a row lit from the keyboard is scrolled to.
 struct AccountList: View {
     @ObservedObject var browser: Browser
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let asked: Browser.Suggesting
     /// Where the card came out in its host, for a host that has to know
     /// where it is to keep a click on it (see PaneStage's AccountHost).
@@ -52,6 +56,8 @@ struct AccountList: View {
         }
     }
 
+    private var onGlass: Bool { usesGlass && !reduceTransparency }
+
     private func card(room: CGFloat) -> some View {
         Capped(room: room) {
         VStack(alignment: .leading, spacing: 0) {
@@ -68,7 +74,7 @@ struct AccountList: View {
                     scroller.scrollTo(lit)
                 }
             }
-            if !offerOnly {
+            if !offerOnly && !openOnly && asked.generation == nil {
             HStack(spacing: 6) {
                 Image(systemName: contactsOnly ? "person.crop.rectangle" : "key")
                     .font(.system(size: 9, weight: .medium))
@@ -76,7 +82,7 @@ struct AccountList: View {
                     .font(.system(size: 10.5))
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(Palette.faint)
+            .foregroundStyle(onGlass ? Palette.ink : Palette.faint)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(Palette.wash.opacity(0.5))
@@ -84,7 +90,15 @@ struct AccountList: View {
         }
         .frame(width: max(240, min(360, asked.spot.width)), alignment: .leading)
         }
-        .background(Palette.ground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .environment(\.onAccountGlass, onGlass)
+        .background {
+            PanelGround(glassy: onGlass, style: browser.prefs.glassStyle, cornerRadius: 10)
+            // The page can be bright under a dark window, or the reverse.
+            // Keep a little of the window's ground behind the small print.
+            if #available(macOS 26, *), onGlass, browser.prefs.glassStyle == .liquid {
+                Palette.ground.opacity(0.35)
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -102,12 +116,12 @@ struct AccountList: View {
     /// in the one that scrolls, so it never looks in the other.
     private func rows(marked: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            let choices = asked.choices
+            let (choices, othersFrom) = asked.rows
             ForEach(Array(choices.enumerated()), id: \.offset) { at, choice in
-                if at == asked.othersFrom {
+                if at == othersFrom {
                     Text("Other accounts on \(Vault.registrable(asked.host))")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(Palette.faint)
+                        .foregroundStyle(onGlass ? Palette.ink : Palette.faint)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
@@ -122,7 +136,7 @@ struct AccountList: View {
     private func row(_ choice: Browser.Suggesting.Choice, lit: Bool) -> some View {
         switch choice {
         case .passkey(let passkey):
-            Row(mark: .symbol("person.badge.key"), name: passkey.name,
+            Row(mark: .symbol("person.badge.key"), name: passkey.label,
                 detail: "Passkey" + (passkey.provider.map { " · \($0)" } ?? ""), lit: lit) { browser.choose(passkey) }
         case .login(let login):
             Row(mark: .letter(login.user.first.map { String($0).uppercased() } ?? "•"),
@@ -135,9 +149,23 @@ struct AccountList: View {
         case .code(let code):
             Row(mark: .symbol("number"), name: code.user.isEmpty ? "Verification code" : code.user,
                 detail: code.user.isEmpty ? "Apple Passwords" : "Verification code · Apple Passwords", lit: lit) { browser.choose(code) }
+        case .generate:
+            Row(mark: .symbol("key.fill"), name: "Use Strong Password",
+                detail: "Generated by macOS", lit: lit) { browser.generatePassword() }
         case .connect:
             Row(mark: .symbol("key.icloud"), name: "Connect Apple Passwords…",
                 detail: "Pair once with a code from your Mac", lit: lit) { browser.connectApplePasswords() }
+        case .openApp:
+            // Apple's extension's own row: alone it says what it is for, at
+            // the foot of accounts it is quieter than any of them.
+            if openOnly {
+                Row(mark: .symbol("key"), name: "Open Passwords App",
+                    detail: "Look up this site's password", lit: lit) { browser.openApplePasswordsApp() }
+                    .help("Opens the Passwords app looking for this site. A login another site shares can be copied from there, or this site added to it.")
+            } else {
+                QuietRow(title: "Open Passwords App", lit: lit, pick: browser.openApplePasswordsApp)
+                    .help("Opens the Passwords app looking for this site.")
+            }
         case .offer:
             OfferRow(lit: lit, use: browser.useApplePasswords, never: browser.neverOfferApplePasswords)
         case .contact(let contact):
@@ -153,9 +181,24 @@ struct AccountList: View {
         }
     }
 
+    /// Follow the address field for sign-ins. Contact and payment rows
+    /// share this host, as do small windows with no glass of their own.
+    var usesGlass: Bool {
+        browser.glassy && !browser.isPopup && top == 0 &&
+            (!asked.logins.isEmpty || !asked.passkeys.isEmpty || !asked.apple.isEmpty || !asked.codes.isEmpty ||
+             asked.appleConnect || asked.appleOpen || asked.appleOffer != nil)
+    }
+
     /// Nothing but the offer: no footer under it, the row says it all.
     private var offerOnly: Bool {
         asked.appleOffer != nil && asked.logins.isEmpty && asked.passkeys.isEmpty && asked.apple.isEmpty && asked.codes.isEmpty && !asked.appleConnect
+            && asked.contacts.isEmpty && asked.cards.isEmpty
+    }
+
+    /// Nothing but "Open Passwords App": the site has no account kept. It
+    /// says what it is for itself, with no footer.
+    private var openOnly: Bool {
+        asked.appleOpen && asked.logins.isEmpty && asked.passkeys.isEmpty && asked.apple.isEmpty && asked.codes.isEmpty
             && asked.contacts.isEmpty && asked.cards.isEmpty
     }
 
@@ -193,6 +236,40 @@ struct AccountList: View {
         }
     }
 
+    /// A row at the foot that does something rather than fill an account:
+    /// smaller and greyer than one, so it never reads as one.
+    struct QuietRow: View {
+        let title: String
+        /// Come to with ↓ and ↑: Return takes it, as a click on it.
+        var lit = false
+        let pick: () -> Void
+        @Environment(\.onAccountGlass) private var onGlass
+        @State private var hovering = false
+
+        var body: some View {
+            Button(action: pick) {
+                HStack(spacing: 8) {
+                    Image(systemName: "key")
+                        .font(.system(size: 9, weight: .medium))
+                        .frame(width: 22)
+                    Text(title)
+                        .font(.system(size: 11.5))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(hovering || lit || onGlass ? Palette.ink : Palette.muted)
+                .padding(.leading, 10)
+                .padding(.trailing, 8)
+                .padding(.vertical, 6)
+                .background(hovering || lit ? Palette.hover : .clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .animation(Motion.quick, value: hovering)
+        }
+    }
+
     /// "Use your Apple passwords?", at the bottom: smaller and greyer than
     /// an account, so it never reads as one. A click turns Apple Passwords
     /// on and pairs; the ✕ says don't offer again.
@@ -201,6 +278,7 @@ struct AccountList: View {
         var lit = false
         let use: () -> Void
         let never: () -> Void
+        @Environment(\.onAccountGlass) private var onGlass
         @State private var hovering = false
         @State private var onCross = false
 
@@ -216,7 +294,7 @@ struct AccountList: View {
                             .lineLimit(1)
                         Spacer(minLength: 0)
                     }
-                    .foregroundStyle((hovering && !onCross) || lit ? Palette.ink : Palette.muted)
+                    .foregroundStyle((hovering && !onCross) || lit || onGlass ? Palette.ink : Palette.muted)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -224,7 +302,7 @@ struct AccountList: View {
                 Button(action: never) {
                     Image(systemName: "xmark")
                         .font(.system(size: 7.5, weight: .semibold))
-                        .foregroundStyle(Palette.faint)
+                        .foregroundStyle(onGlass ? Palette.ink : Palette.faint)
                         .frame(width: 16, height: 16)
                         .background(Palette.ink.opacity(onCross ? 0.07 : 0), in: Circle())
                         .contentShape(Circle())
@@ -251,6 +329,7 @@ struct AccountList: View {
         /// Come to with ↓ and ↑: lit as under the pointer.
         var lit = false
         let pick: () -> Void
+        @Environment(\.onAccountGlass) private var onGlass
         @State private var hovering = false
 
         var body: some View {
@@ -267,12 +346,12 @@ struct AccountList: View {
                     .background(Palette.wash, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     VStack(alignment: .leading, spacing: 1) {
                         Text(name)
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 12.5, weight: onGlass ? .medium : .regular))
                             .foregroundStyle(Palette.ink)
                             .lineLimit(1)
                         Text(detail)
                             .font(.system(size: 10.5))
-                            .foregroundStyle(Palette.muted)
+                            .foregroundStyle(onGlass ? Palette.ink : Palette.muted)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -298,6 +377,9 @@ extension Browser.Suggesting {
         case code(AppleCode)
         /// "Connect Apple Passwords…"
         case connect
+        case generate
+        /// "Open Passwords App"
+        case openApp
         /// "Use your Apple passwords?"
         case offer
         case contact(MeCard.Offer)
@@ -305,24 +387,69 @@ extension Browser.Suggesting {
     }
 
     /// The rows top to bottom, as drawn and as ↓ walks them.
-    var choices: [Choice] {
-        passkeys.map(Choice.passkey) + ownLogins.map(Choice.login) + ownApple.map(Choice.apple)
-            + siteLogins.map(Choice.login) + siteApple.map(Choice.apple) + codes.map(Choice.code)
-            + (appleConnect ? [.connect] : []) + (appleOffer != nil ? [.offer] : []) + contacts.map(Choice.contact)
-            + cards.map(Choice.card)
+    var choices: [Choice] { rows.choices }
+
+    /// Only a passkey offered for the page's current request takes the place
+    /// of a password. Keep the passwords intact so they return when the
+    /// request ends. The same name on another host can be a different login.
+    var rows: (choices: [Choice], othersFrom: Int?) {
+        if generation != nil { return ([.generate], nil) }
+        let names = Set(passkeys.map(\.name).filter { !$0.isEmpty })
+        var here = passkeys.map(Choice.passkey)
+        var others: [Choice] = []
+        for starting in [true, false] {
+            for login in logins where fits(login.user, starting: starting) {
+                if !Vault.belongs(login.host, to: host, wide: false) {
+                    others.append(.login(login))
+                } else if !names.contains(login.user) {
+                    here.append(.login(login))
+                }
+            }
+            for login in apple where fits(login.user, starting: starting) {
+                if !owns(login) {
+                    others.append(.apple(login))
+                } else if !names.contains(login.user) {
+                    here.append(.apple(login))
+                }
+            }
+        }
+        let split = here.isEmpty || others.isEmpty ? nil : here.count
+        here += others
+        here += codes.map(Choice.code)
+        if appleConnect { here.append(.connect) }
+        if appleOpen { here.append(.openApp) }
+        if appleOffer != nil { here.append(.offer) }
+        here += contacts.map(Choice.contact)
+        here += cards.map(Choice.card)
+        return (here, split)
     }
 
-    /// Where "Other accounts on …" goes, before the first of the rest of the
-    /// site's accounts: only when this host has some of its own above them.
-    var othersFrom: Int? {
-        guard !(ownLogins.isEmpty && ownApple.isEmpty), !(siteLogins.isEmpty && siteApple.isEmpty) else { return nil }
-        return passkeys.count + ownLogins.count + ownApple.count
+    /// Whether an account goes with what is typed in the box, and in which
+    /// of the two passes: first those whose name starts with it, then those
+    /// that have it further in. Passkeys, codes and the rows about Apple
+    /// Passwords stay whatever is typed.
+    private func fits(_ user: String, starting: Bool) -> Bool {
+        Self.narrows(user, to: typed) && Self.leads(user, with: typed) == starting
     }
 
-    private var ownLogins: [Kept] { logins.filter { Vault.belongs($0.host, to: host, wide: false) } }
-    private var siteLogins: [Kept] { logins.filter { !Vault.belongs($0.host, to: host, wide: false) } }
-    private var ownApple: [AppleLogin] { apple.filter { owns($0) } }
-    private var siteApple: [AppleLogin] { apple.filter { !owns($0) } }
+    /// Whether a name has what is typed anywhere in it, whatever the case or
+    /// accents: "north" finds sam.admin@northwind.example, as "admin" does.
+    /// Nothing typed, every name.
+    static func narrows(_ user: String, to typed: String) -> Bool {
+        has(typed, in: user, options: [])
+    }
+
+    /// Whether a name starts with what is typed. Nothing typed, every name,
+    /// so the rows keep their order.
+    static func leads(_ user: String, with typed: String) -> Bool {
+        has(typed, in: user, options: .anchored)
+    }
+
+    private static func has(_ typed: String, in user: String, options: String.CompareOptions) -> Bool {
+        let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return true }
+        return user.range(of: typed, options: options.union([.caseInsensitive, .diacriticInsensitive])) != nil
+    }
 
     private func owns(_ login: AppleLogin) -> Bool {
         appleHost.map { ApplePasswords.belongs(login.sites, to: $0, wide: false) } ?? false

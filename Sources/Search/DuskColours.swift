@@ -21,6 +21,8 @@ import Foundation
 enum DuskColours {
     /// Where the engine goes in the page script (Dusk.script).
     static let slot = "/*COLOURS*/"
+    /// Where the engine learns whether pages are on the glass.
+    static let glassSlot = "/*GLASSPAGES*/false"
 
     /// A function of the page script's, called once per page with the
     /// document and the page script's own sheets, which aren't the page's.
@@ -31,9 +33,16 @@ enum DuskColours {
       // --office-dusk-keep says: 1 on what is laid over a picture (see the
       // page script's frames), where dark writing on a light photo must
       // stay dark, and nothing everywhere else.
-      var curve = function (to) {
-        return function (v) { return 'oklch(from ' + v + ' calc(' + to + ' + (l - (' + to + ')) * var(--office-dusk-keep, 0)) c h / alpha)'; };
+      var curve = function (to, a) {
+        return function (v) { return 'oklch(from ' + v + ' calc(' + to + ' + (l - (' + to + ')) * var(--office-dusk-keep, 0)) c h / ' + (a || 'alpha') + ')'; };
       };
+      // Pages on the glass (Glass.swift): a ground that was white or nearly
+      // goes clear rather than dark, as Dark Reader with Zen Internet does
+      // in Zen, so the glass shows where the site had its paper. Darker or
+      // coloured grounds still go dark; an icon painted through a mask, and
+      // anything laid over a picture, keep theirs.
+      var glass = /*GLASSPAGES*/false;
+      var clearing = glass ? 'calc(alpha * max(var(--office-dusk-mask, 0), var(--office-dusk-keep, 0), clamp(0, (0.93 - l) * 20, 1)))' : null;
       // Writing: dark goes light, light stays light. Black lands at 0.87.
       var fg = 'max(0.25 + l * 0.75, 0.87 - l * 0.5)';
       // A ground: light goes dark, dark stays dark. White lands at 0.2. A
@@ -44,7 +53,7 @@ enum DuskColours {
       // any rule that gives a mask, turns its ground into writing, whichever
       // rule the colour came from.
       var bg = 'min(l, min(l * 0.8, 0.6 - l * 0.4) + c * 1.2)';
-      var BG = curve('(' + bg + ' + (' + fg + ' - ' + bg + ') * var(--office-dusk-mask, 0))');
+      var BG = curve('(' + bg + ' + (' + fg + ' - ' + bg + ') * var(--office-dusk-mask, 0))', clearing);
       var FG = curve(fg);
       // A line: between the two, so a border still shows on its ground.
       var LINE = curve('min(l * 0.9, 0.75 - l * 0.45)');
@@ -412,6 +421,8 @@ enum DuskColours {
       };
       var paint = function (tops) {
         if (!unreadable) return;
+        // Read with the twins in place, always.
+        back();
         var t = performance.now(), writing = 0;
         var all = [];
         tops.forEach(function (top) {
@@ -579,12 +590,24 @@ enum DuskColours {
         return present;
       };
 
+      var strip = function (root) {
+        root.adoptedStyleSheets = root.adoptedStyleSheets.filter(function (s) { return !mine.has(s) || others.indexOf(s) >= 0; });
+      };
+
       var refresh = function () {
         if (!started || over) return;
         took.refreshes++;
         var t = performance.now();
-        // A root whose host has left the page goes with it.
-        roots = roots.filter(function (r) { return r === doc || r.host.isConnected; });
+        // A page can bring the same host back with different styles. Remove our
+        // sheets while we still know which are ours, so they cannot become sources.
+        roots = roots.filter(function (r) {
+          if (r === doc || r.host.isConnected) return true;
+          strip(r);
+          rooted.delete(r);
+          var observer = observers.get(r);
+          if (observer) { observer.disconnect(); observers.delete(r); }
+          return false;
+        });
         var gone = forget(current());
         roots.forEach(function (root) {
           if (over) return;
@@ -623,7 +646,7 @@ enum DuskColours {
       // without touching the markup are looked for once a second in that
       // time. What stays for the page's life is small: the <head>, for a
       // new sheet, and a sheet's load.
-      var observers = [], ticker = 0, until = 0, awake = false, SPELL = 10000;
+      var observers = new Map(), ticker = 0, until = 0, awake = false, SPELL = 10000;
       var wake = function () {
         if (over) return;
         until = performance.now() + SPELL;
@@ -641,7 +664,7 @@ enum DuskColours {
         awake = false;
         clearInterval(ticker);
         observers.forEach(function (o) { o.disconnect(); });
-        observers = [];
+        observers.clear();
       };
       var rest = function () {
         unwatch();
@@ -659,9 +682,7 @@ enum DuskColours {
         twins.forEach(function (t) { gone.push(t.sheet); });
         twins.clear();
         // Not even the disabled sheets stay in the page's roots.
-        roots.forEach(function (root) {
-          root.adoptedStyleSheets = root.adoptedStyleSheets.filter(function (s) { return !mine.has(s) || others.indexOf(s) >= 0; });
-        });
+        roots.forEach(strip);
         release(gone);
         marks.replaceSync('');
         ground.replaceSync('');
@@ -745,7 +766,7 @@ enum DuskColours {
         var o = new MutationObserver(changed);
         o.observe(root, { childList: true, subtree: true, characterData: true,
                           attributes: true, attributeFilter: ['style', 'bgcolor', 'text', 'color', 'fill', 'stroke'] });
-        observers.push(o);
+        observers.set(root, o);
       };
 
       var head = null;
@@ -777,11 +798,119 @@ enum DuskColours {
         }, true);
       };
 
+      // Something being written: an email, a post. When two lines are joined
+      // with ⌫, a list is made or something is pasted, WebKit keeps the
+      // writing's look by copying its colour onto it, and the colour it finds
+      // is ours. An email went out with it, near white on the reader's white
+      // page (#2769). So a colour of ours that an edit has just written into
+      // the text is taken out again before the page hears of the edit: gone
+      // where the writing looks the same without it, else the site's own.
+      // `theirs`: what already named that colour before the edit isn't ours.
+      // The span stays, saying nothing: taken out, Undo would lose its place.
+      // A coloured word deleted, WebKit gives its colour to what is typed
+      // next, as <font color>, where a reader's browser makes another colour
+      // of an oklch. `shownAs`: each colour the writing names, and how it
+      // shows here, so the word's own can be given back once it is gone.
+      var theirs = new WeakMap(), shownAs = {};
+      var ours = function (v) { return !!v && v.indexOf('oklch(') === 0; };
+      var inkOf = function (el) { return el.style.getPropertyValue('color') || el.tagName === 'FONT' && el.getAttribute('color') || ''; };
+      var says = function (el) { return inkOf(el) + '/' + el.style.getPropertyValue('background-color'); };
+      var writingIn = function (e) {
+        var el = e.composedPath ? e.composedPath()[0] : e.target;
+        if (el && el.nodeType !== 1) el = el.parentElement;
+        if (!el || !el.isContentEditable) return null;
+        while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+        return el;
+      };
+      var coloured = '[style*="color"], font[color]';
+      var noteTheirs = function (e) {
+        var host = showing && writingIn(e);
+        if (!host) return;
+        host.querySelectorAll(coloured).forEach(function (el) {
+          theirs.set(el, says(el));
+          // Read once a colour, not once a key: a long mail names few.
+          var ink = inkOf(el);
+          if (!ink || shownAs[ink] || leave.test(ink) || ink.indexOf('var(') >= 0) return;
+          var shown = getComputedStyle(el).color;
+          if (ours(shown)) shownAs[ink] = shown;
+        });
+      };
+      var named = function (shown) {
+        var ink = Object.keys(shownAs).find(function (k) { return shownAs[k] === shown; });
+        return ink && hex.test(ink) ? '#' + ink : ink;
+      };
+      var ourColours = function (e) {
+        var host = showing && writingIn(e);
+        if (!host) return;
+        var fresh = [].filter.call(host.querySelectorAll(coloured), function (el) { return theirs.get(el) !== says(el); });
+        if (!fresh.length) return;
+        var dark = getComputedStyle(host).color, plain = null;
+        fresh.forEach(function (el) {
+          ['background-color', 'caret-color'].forEach(function (part) {
+            if (ours(el.style.getPropertyValue(part))) el.style.removeProperty(part);
+          });
+          var ink = inkOf(el);
+          if (ink && (ink === dark || ours(ink))) {
+            el.style.removeProperty('color');
+            if (ours(el.getAttribute('color'))) el.removeAttribute('color');
+            var now = getComputedStyle(el).color, site = now === ink ? '' : named(ink);
+            if (!site && now !== ink && now !== dark) {
+              if (plain === null) plain = aside(function () { return getComputedStyle(host).color; });
+              site = plain;
+            }
+            if (site) el.style.setProperty('color', site);
+          }
+          if (!el.getAttribute('style')) el.removeAttribute('style');
+          theirs.set(el, says(el));
+        });
+      };
+      doc.addEventListener('focusin', noteTheirs, true);
+      doc.addEventListener('beforeinput', noteTheirs, true);
+      doc.addEventListener('input', ourColours, true);
+
       var own = function () {
         var list = [ground, marks];
         twins.forEach(function (t) { list.push(t.sheet); });
         return list;
       };
+
+      // The page's own colours, read with ours set aside for a moment.
+      var aside = function (read) {
+        if (!showing || lent) return read();
+        var result;
+        quietly(function () {
+          own().forEach(function (s) { s.disabled = true; });
+          result = read();
+          own().forEach(function (s) { s.disabled = false; });
+        });
+        return result;
+      };
+
+      // A copy takes the colours WebKit computes along with the words: ours,
+      // so in another app they were as pale as they look here (#2769). And a
+      // paste drops a colour the writing around it already has: the site's,
+      // which is what a copy now brings, but only with ours out of the way.
+      // Either is made once the page has heard of it, in the event's own go,
+      // so ours are set aside from then until the next frame is drawn, and
+      // nothing of it is seen. The timer is for a page that gets no frames.
+      // A plain field's words carry no colour.
+      var lent = false;
+      var lend = function (e) {
+        var at = e.composedPath()[0];
+        if (lent || !showing || at.tagName === 'INPUT' || at.tagName === 'TEXTAREA') return;
+        lent = true;
+        // Transitions held still all the while; back lets them go.
+        still.disabled = false;
+        own().forEach(function (s) { s.disabled = true; });
+        requestAnimationFrame(back);
+        setTimeout(back, 0);
+      };
+      var back = function () {
+        if (!lent) return;
+        lent = false;
+        quietly(function () { own().forEach(function (s) { s.disabled = !showing; }); });
+      };
+      ['copy', 'cut', 'paste'].forEach(function (type) { addEventListener(type, lend, true); });
 
       return {
         start: start,
@@ -806,17 +935,7 @@ enum DuskColours {
           markups(doc.body);
           if (showing) paint([doc.body]);
         },
-        // The page's own colours, read with ours set aside for a moment.
-        aside: function (read) {
-          if (!showing) return read();
-          var result;
-          quietly(function () {
-            own().forEach(function (s) { s.disabled = true; });
-            result = read();
-            own().forEach(function (s) { s.disabled = false; });
-          });
-          return result;
-        },
+        aside: aside,
         stats: function () {
           var n = 0;
           twins.forEach(function (t) { if (t.text) n += t.sheet.cssRules.length; });

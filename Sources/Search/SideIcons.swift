@@ -13,9 +13,10 @@ import SwiftUI
 // - recording (an extension, RecordingIndicator): a red dot in the top
 //   corner;
 // - the page's host, on every tile, and private: in the tooltip;
-// - the close cross, on the tab you're on only, in its top-leading corner
-//   and only once the pointer has stayed a moment (crossDwell): passing
-//   over a 32 pt tile, or clicking it for the address, must not close it.
+// - the close cross, on the tab you're on only (on any tab but a pin with
+//   Close button on every tab, #2364), in its top-leading corner and only
+//   once the pointer has stayed a moment (crossDwell): passing over a 32 pt
+//   tile, clicking it for the address or picking it must not close it.
 // A pair (Split View) is one tile with both marks, one over the other; a
 // group is a short heading with the group's first letter, its tiles held by
 // a thin bracket.
@@ -78,6 +79,7 @@ enum IconTiles {
         var lines = [tab.label.isEmpty ? "New Tab" : tab.label]
         if let address { lines.append(address.text) }
         var marks: [String] = []
+        if let name = AgentControl.shared.ownerName(of: tab) { marks.append("Agent: \(name)") }
         if tab.shy { marks.append("Private") }
         if tab.recording { marks.append("Recording") }
         marks += CaptureSign.words(tab)
@@ -102,11 +104,41 @@ enum IconTitles {
     }
 }
 
+/// The cross at a pill's end while the pointer is on the pill, as a row
+/// with titles wears it (SideRow): in the 30 points at the end, taking
+/// the press there so the pill under it is not picked as well.
+struct PillCross: View {
+    let shows: Bool
+    let symbol: String
+    let act: () -> Void
+
+    var body: some View {
+        ZStack {
+            if shows {
+                Image(systemName: symbol)
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(Palette.muted)
+                    .frame(width: 15, height: 15)
+                    .background(Palette.ink.opacity(0.07), in: Circle())
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: 30, height: 32)
+        .overlay { CloseClick(armed: shows, act: act) }
+        .contentShape(Rectangle())
+        .animation(Motion.quick, value: shows)
+    }
+}
+
 /// One tab of the column of icons and, while the icons are opened over the
 /// page (Preferences.iconsOpened), its title in the room beside the tile.
 /// The tile is the same view either way and keeps its place down the column:
 /// only the title comes and goes, so opening the titles moves nothing (idea
-/// 1604).
+/// 1604). Opened, the tile and its title are one pill with a row's full
+/// controls — the cross at its end under the pointer and the speaker
+/// beside it — not a tile with a name beside it and a cross and a speaker
+/// in the tile's corners: the tile wears no ground or corner controls of
+/// its own then (IconTile.inPill), the pill is its ground.
 struct IconTileRow<Content: View>: View {
     let browser: Browser
     @ObservedObject var prefs: Preferences
@@ -115,23 +147,54 @@ struct IconTileRow<Content: View>: View {
     var titled = false
     var interactive = true
     var close: () -> Void = {}
+    /// The tab in front, and the pill's namespace: the opened pill is the
+    /// live ground, gliding from row to row as a tile's does.
+    var live = false
+    var pill: Namespace.ID? = nil
+    /// One pill, with the full controls: off for a split pair, whose
+    /// ground already joins its marks and whose halves wear their own
+    /// crosses and speakers (IconTile).
+    var pillRow = true
     @ViewBuilder var content: Content
 
+    @Environment(\.greys) private var greys
     @State private var hovering = false
+    /// The pointer anywhere on the pill, tile included: read only while
+    /// the pill is shown, so with it off the title lights as it did.
+    @State private var overPill = false
+
+    /// The one pill: the titles shown, on a single tab, with Opened icons
+    /// as one pill per tab asked for (Preferences.openedIconPills).
+    private var pillOn: Bool { titled && pillRow && prefs.openedIconPills }
+    /// The speaker at the pill's end, as a row's: kept while the page
+    /// plays or is muted, pressed to mute or unmute.
+    private var speakerShows: Bool { pillOn && interactive && CornerSpeaker.shows(for: tab) }
+    /// A pinned row's cross deletes the pin, where Settings asks (SideRow).
+    private var deletes: Bool { tab.pin != nil && prefs.pinCrossDeletes }
+    /// The cross the pill wears under the pointer, for any tab: closing
+    /// another tab with it cannot pick it first, as a row's cross cannot.
+    private var pillClosable: Bool {
+        pillOn && interactive
+            && RowCross.shows(pinned: tab.pin != nil, asleep: tab.asleep, deletes: prefs.pinCrossDeletes)
+    }
+    private var selected: Bool { browser.selectedTabIDs.contains(tab.id) }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: pillOn ? 0 : 8) {
             content
             if titled {
                 IconColumnTitle(tab: tab, size: prefs.sideTitle)
-                    .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.8))
+                    .foregroundStyle(prefs.highContrastText || hovering || (pillOn && overPill) ? Palette.ink : Palette.ink.opacity(0.8))
                     // Where it is drawn, for the bench (`icons` with
                     // "opened"). Test runs only.
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
                         if Store.testing { IconTitles.frames[tab.id] = $0 }
                     }
                     .onDisappear { if Store.testing { IconTitles.frames[tab.id] = nil } }
-                    .padding(.trailing, 10)
+                    .padding(.trailing, speakerShows ? 8 : 10)
+                    // In the one pill the air after the tile is the title's
+                    // own, so the pill is pressed across it all.
+                    .padding(.leading, pillOn ? 8 : 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onHover { hovering = $0 }
@@ -142,41 +205,180 @@ struct IconTileRow<Content: View>: View {
                     }
                     .contextMenu { if interactive { TabMenu(browser: browser, tab: tab, close: close) } }
                     .transition(.opacity)
+                if speakerShows {
+                    // At the pill's end, with the cross's place kept clear
+                    // of it while the pointer is here (SideRow).
+                    Speaker(tab: tab)
+                        .padding(.trailing, pillClosable ? 30 : 7)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // The pill is pressed across tile and title together.
+        .contentShape(Rectangle())
+        .onHover { overPill = $0 }
+        .background { if pillOn { pillGround.animation(Motion.quick, value: live) } }
+        .overlay {
+            if pillOn, selected {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Palette.ink.opacity(0.35), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if pillOn, interactive {
+                PillCross(shows: (hovering || overPill) && pillClosable,
+                          symbol: RowCross.symbol(pinned: tab.pin != nil, deletes: deletes)) {
+                    if deletes { browser.deletePin(tab) } else { close() }
+                }
+                .padding(.trailing, 7)
+            }
+        }
+        .overlay { if pillOn, interactive { MiddleClick(act: close) } }
+        .contextMenu { if pillOn, interactive { TabMenu(browser: browser, tab: tab, close: close) } }
+    }
+
+    /// The pill's ground: the tile's own, stretched over the title — the
+    /// live grey gliding pill to pill, the wash for a picked tab, the
+    /// hover grey under the pointer.
+    @ViewBuilder
+    private var pillGround: some View {
+        if live {
+            let ground = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(greys.pinLive)
+            if let pill {
+                ground.modifier(LiveMatch(id: LivePill.id(browser), in: pill))
+            } else {
+                ground
+            }
+        } else if selected {
+            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.wash)
+        } else if hovering || overPill {
+            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.hover)
+        }
     }
 }
 
 /// A pinned square's name, drawn in the room beside it while the icons are
-/// opened over the page (Preferences.iconsOpened). The square keeps its cell,
-/// so every row under the pins stays where it was; the name is pressed, or
-/// right-clicked, as the square is.
+/// opened over the page (Preferences.iconsOpened): one pill from the
+/// square to the name's end, with a row's full controls at its end — the
+/// cross under the pointer puts the pin down (or deletes it, where
+/// Settings asks) and the speaker mutes it — as the square's own ground
+/// and corner speaker step aside then (PinSquare.titled). The square
+/// keeps its cell, so every row under the pins stays where it was; the
+/// pill is pressed, or right-clicked, as the square is.
 struct PinSquareTitle: View {
     let browser: Browser
     @ObservedObject var prefs: Preferences
     @ObservedObject var tab: Tab
     var close: () -> Void = {}
+    /// The pin in front, and the pill's namespace, for the live ground.
+    var live = false
+    var pill: Namespace.ID? = nil
+    /// The square's cell, where the pill starts: the name sits after it,
+    /// where it always sat.
+    var cellWidth: CGFloat = Metrics.iconTile
+    var cellHeight: CGFloat = Metrics.iconTile
+    /// One pill from the square's cell, with the full controls: off, the
+    /// name beside the square only (Preferences.openedIconPills).
+    var pills = true
 
+    @Environment(\.greys) private var greys
     @State private var hovering = false
 
+    private var speakerShows: Bool { CornerSpeaker.shows(for: tab) }
+    private var deletes: Bool { tab.pin != nil && prefs.pinCrossDeletes }
+    private var closable: Bool {
+        RowCross.shows(pinned: tab.pin != nil, asleep: tab.asleep, deletes: prefs.pinCrossDeletes)
+    }
+    private var selected: Bool { browser.selectedTabIDs.contains(tab.id) }
+
     var body: some View {
-        IconColumnTitle(tab: tab, size: prefs.sideTitle)
-            .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.8))
-            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
-                if Store.testing { IconTitles.pins[tab.id] = $0 }
+        if pills {
+            HStack(spacing: 0) {
+                // The square's cell and the air after it, over the square drawn
+                // under this pill: it takes no presses, the pill's own do.
+                Color.clear
+                    .frame(width: cellWidth + 8)
+                    .allowsHitTesting(false)
+                IconColumnTitle(tab: tab, size: prefs.sideTitle)
+                    .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.8))
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                        if Store.testing { IconTitles.pins[tab.id] = $0 }
+                    }
+                    .onDisappear { if Store.testing { IconTitles.pins[tab.id] = nil } }
+                    .padding(.trailing, speakerShows ? 8 : 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        browser.clearTabSelection()
+                        browser.select(tab, taking: true)
+                    }
+                    .contextMenu { TabMenu(browser: browser, tab: tab, close: close) }
+                    .transition(.opacity)
+                if speakerShows {
+                    Speaker(tab: tab)
+                        .padding(.trailing, closable ? 30 : 7)
+                }
             }
-            .onDisappear { if Store.testing { IconTitles.pins[tab.id] = nil } }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: Metrics.iconTile)
-            .contentShape(Rectangle())
+            .frame(height: cellHeight)
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .onHover { hovering = $0 }
-            .onTapGesture {
-                browser.clearTabSelection()
-                browser.select(tab, taking: true)
+            .background { pillGround.animation(Motion.quick, value: live) }
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Palette.ink.opacity(0.35), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
             }
+            .overlay(alignment: .trailing) {
+                PillCross(shows: hovering && closable,
+                          symbol: RowCross.symbol(pinned: tab.pin != nil, deletes: deletes)) {
+                    if deletes { browser.deletePin(tab) } else { close() }
+                }
+                .padding(.trailing, 7)
+            }
+            .overlay { MiddleClick(act: close) }
             .contextMenu { TabMenu(browser: browser, tab: tab, close: close) }
-            .transition(.opacity)
+        } else {
+            // Off: the name beside the square, as it was, and the square
+            // keeps its own ground and corner speaker.
+            IconColumnTitle(tab: tab, size: prefs.sideTitle)
+                .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.8))
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                    if Store.testing { IconTitles.pins[tab.id] = $0 }
+                }
+                .onDisappear { if Store.testing { IconTitles.pins[tab.id] = nil } }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: Metrics.iconTile)
+                .contentShape(Rectangle())
+                .onHover { hovering = $0 }
+                .onTapGesture {
+                    browser.clearTabSelection()
+                    browser.select(tab, taking: true)
+                }
+                .contextMenu { TabMenu(browser: browser, tab: tab, close: close) }
+                .transition(.opacity)
+        }
+    }
+
+    /// The pill's ground, as a tile row's (IconTileRow.pillGround).
+    @ViewBuilder
+    private var pillGround: some View {
+        if live {
+            let ground = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(greys.pinLive)
+            if let pill {
+                ground.modifier(LiveMatch(id: LivePill.id(browser), in: pill))
+            } else {
+                ground
+            }
+        } else if selected {
+            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.wash)
+        } else if hovering {
+            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.hover)
+        }
     }
 }
 
@@ -207,6 +409,10 @@ struct IconTile: View {
     var interactive = true
     /// Half of a pair: the pair's tile draws the ground and the edge.
     var half = false
+    /// In the opened pill (IconTileRow): the pill is the ground and wears
+    /// the full controls at its end, so the tile draws no ground, edge or
+    /// corner cross or speaker of its own.
+    var inPill = false
 
     @State private var hovering = false
     /// Over the cross itself, which reaches past the tile's corner.
@@ -220,12 +426,20 @@ struct IconTile: View {
 
     private var tip: String { IconTiles.tip(tab, address: AtRest.said(tab.restAddress, always: true)) }
     private var speaker: Bool { CornerSpeaker.shows(for: tab) }
-    private var closable: Bool { interactive && live && tab.pin == nil }
+    /// In the opened pill, while that look is asked for: off, the tile
+    /// keeps its own ground and corner controls.
+    private var pilled: Bool { inPill && prefs.openedIconPills }
+    /// The tab you're on; any tab's with Close button on every tab
+    /// (#2364): a press on a tile's cross is the cross's alone (CloseClick),
+    /// so a tile behind closes from its corner without being picked first.
+    private var closable: Bool { interactive && (live || prefs.iconCrossOnEvery) && tab.pin == nil && !pilled }
     private var crossShows: Bool { closable && dwelled && (hovering || overCross) }
     /// Close button in the middle of the icon (#1972): the tab you're on
     /// trades its mark for a big × the moment the pointer is over it, and a
     /// click there closes it, as before idea 1312. Off unless turned on.
-    private var middle: Bool { prefs.iconCrossInMiddle }
+    /// Only the tab you're on: a click in the middle of another picks it,
+    /// and that tile keeps its corner cross.
+    private var middle: Bool { prefs.iconCrossInMiddle && live }
     /// Whether resting on it shows its page's card (PinPreview.swift): a
     /// pin's, or any tab's with Preview every tab on hover on (#2057).
     private var glances: Bool { prefs.pinPreviews && (tab.pin != nil || prefs.tabPreviews) }
@@ -290,16 +504,16 @@ struct IconTile: View {
             } else if tab.capture.camera == .active || tab.capture.microphone == .active {
                 // The camera or the microphone live (CaptureSign.swift).
                 CaptureDot(tab: tab)
-            } else if browser.peekFrom == tab.id, let page = browser.peekTab {
+            } else if let page = browser.peekPage(for: tab) {
                 PeekBadge(page: page, size: 12).padding(1)
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if speaker { CornerSpeaker(tab: tab) }
+            if speaker && !pilled { CornerSpeaker(tab: tab) }
         }
-        .background { if !half { ground.animation(Motion.quick, value: live) } }
+        .background { if !half && !pilled { ground.animation(Motion.quick, value: live) } }
         .overlay {
-            if browser.selectedTabIDs.contains(tab.id) {
+            if !pilled, browser.selectedTabIDs.contains(tab.id) {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(Palette.ink.opacity(0.35), lineWidth: 1)
                     .allowsHitTesting(false)
@@ -409,11 +623,27 @@ struct IconTile: View {
     }
 }
 
-/// The speaker of a tile: small, in its bottom corner, on a disc of the
-/// column's ground so it reads over any mark. A press mutes or unmutes.
-/// A pinned square wears it too, in the column and across the top (idea 1328).
+/// The speaker of a tab: small, in its mark's bottom corner, on a disc of
+/// the ground so it reads over any icon. Hovering grows it a little and
+/// brightens the disc and the mark; pressing dips it, so it reads as a button
+/// of its own on a tab that is one too. A press mutes or unmutes. A pinned
+/// square, a row and an icons-only tile all wear it (idea 1328).
 struct CornerSpeaker: View {
     @ObservedObject var tab: Tab
+    /// 13 on a pinned square's 16-point mark; 11 on a row's 15-point one,
+    /// where the disc is a corner tag rather than a second mark.
+    var size: CGFloat = 13
+    @State private var hovering = false
+
+    /// The tabs whose speaker is under the pointer: a left press on one
+    /// leaves its tab's glance up (PinPreview.dismisses) and doesn't count
+    /// as a press on the tab (TabPress, OneClick).
+    @MainActor static var hovered: Set<Tab.ID> = []
+
+    /// Where each speaker was drawn, for the tests' clicks (see Store.testing).
+    /// Kept as the view goes: a tab drawn again in a space's map would clear
+    /// the place the row wrote.
+    @MainActor static var frames: [Tab.ID: CGRect] = [:]
 
     /// Whether a tile or a square of `tab` wears it: its page plays sound,
     /// or was muted, and isn't on its way (the ring has the place then).
@@ -422,16 +652,47 @@ struct CornerSpeaker: View {
     var body: some View {
         Button(action: tab.toggleMute) {
             Image(systemName: tab.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                .font(.system(size: 6.5))
-                .foregroundStyle(Palette.muted)
-                .frame(width: 13, height: 13)
-                .background(Palette.ground, in: Circle())
-                .overlay(Circle().strokeBorder(Palette.hairline, lineWidth: 0.5))
+                .font(.system(size: size / 2))
+                .frame(width: size, height: size)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CornerSpeakerStyle(hovering: hovering))
         .help(tab.muted ? "Unmute Tab" : "Mute Tab")
-        .offset(x: 3, y: 3)
+        .offset(x: size * 3 / 13, y: size * 3 / 13)
+        .onHover { over in
+            hovering = over
+            if over { Self.hovered.insert(tab.id) } else { Self.hovered.remove(tab.id) }
+        }
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
+            if Store.testing { Self.frames[tab.id] = frame }
+        }
+        .onDisappear {
+            Self.hovered.remove(tab.id)
+        }
+    }
+}
+
+/// The corner speaker's own states: its mark and the faint disc behind it
+/// deepen under the pointer, and the whole disc gives a little under the
+/// button as a tab does (Give), coming back on the settle spring.
+private struct CornerSpeakerStyle: ButtonStyle {
+    let hovering: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(configuration.isPressed ? Palette.ink
+                             : hovering ? Palette.ink.opacity(0.75) : Palette.muted)
+            .background(Palette.ground, in: Circle())
+            .overlay {
+                Circle().fill(Palette.ink.opacity(configuration.isPressed ? 0.16 : hovering ? 0.08 : 0))
+            }
+            .overlay {
+                Circle().strokeBorder(configuration.isPressed || hovering
+                                      ? Palette.ink.opacity(0.18) : Palette.hairline, lineWidth: 0.5)
+            }
+            .scaleEffect(configuration.isPressed ? 0.9 : hovering ? 1.12 : 1)
+            .animation(configuration.isPressed ? Motion.quick : Motion.settle, value: configuration.isPressed)
+            .animation(Motion.quick, value: hovering)
     }
 }
 
@@ -491,12 +752,16 @@ struct IconPair: View {
                  close: { browser.close(tab) }, interactive: interactive, half: true)
             .opacity(separation.leaving.map { leaving in leaving != tab.id && pages.contains { $0.id == leaving } } == true ? 0.35 : 1)
             .background {
-                if focused == tab.id {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(greys.pinLive)
-                        .padding(2)
-                        .modifier(LiveMatch(id: LivePill.id(browser), in: pill))
+                ZStack {
+                    if focused == tab.id {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(greys.pinLive)
+                            .padding(2)
+                            .modifier(LiveMatch(id: LivePill.id(browser), in: pill))
+                    }
                 }
+                // Its own, as a tile's ground (see SideBar's body).
+                .animation(Motion.quick, value: focused == tab.id)
             }
     }
 }

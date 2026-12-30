@@ -34,7 +34,6 @@ enum ColumnMenu {
         // key it has included: where there is no tab to right-click, this
         // is where a closed one is looked for (#2293).
         let reopen = add(browser.reopenTitle) { [weak browser] in browser?.reopen() }
-        reopen.isEnabled = !browser.ghosts.isEmpty || Browsers.lastClosedAt != nil
         if let key = ShortcutStore.shared.key(for: "file.reopen"), key.key.count == 1 {
             reopen.keyEquivalent = key.key
             var mask: NSEvent.ModifierFlags = []
@@ -45,7 +44,7 @@ enum ColumnMenu {
             reopen.keyEquivalentModifierMask = mask
         }
         // Pins are a regular window's: the private window keeps none.
-        if !strip, browser.prefs.showsPinFolders, browser.regularWindow {
+        if !strip, browser.prefs.showsPinFolders, browser.regularWindow, !browser.hidesPins {
             add("New Folder") { [weak browser] in _ = browser?.newPinFolder() }
             add("New Live Folder…") { [weak browser] in
                 guard let browser else { return }
@@ -60,6 +59,14 @@ enum ColumnMenu {
         // As View says it: a hidden column, out over the page because the
         // pointer brought it, is right-clicked only then, and ⌘S keeps it.
         if !strip { add(browser.foldTitle) { [weak browser] in browser?.toggleFold() } }
+        // Pins are a regular window's; this window's alone (Pinless.swift).
+        if browser.regularWindow, browser.offersPinless { add(browser.pinlessTitle) { [weak browser] in browser?.togglePinless() } }
+        // The space this column shows, into a bookmarks folder of its name
+        // (SpaceFolders.swift), as its menu offers.
+        if browser.prefs.usesSpaces, browser.regularWindow {
+            let here = browser.space
+            add("Convert “\(here.name)” to Folder…") { [weak browser] in browser?.askFolderFromSpace(here.id) }
+        }
         add(strip ? "Tab Settings…" : "Sidebar Settings…") { [weak browser] in
             browser?.settingsPage = .tabs
             browser?.tuning = true

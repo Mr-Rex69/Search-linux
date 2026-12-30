@@ -212,6 +212,21 @@ struct SyncedPinFolder: Codable, Equatable {
     var name: String
     var parent: UUID?
     var feed: URL?
+    var color: Int?
+}
+
+extension SyncedPinFolder {
+    private enum Keys: String, CodingKey { case name, parent, feed, color }
+
+    /// A color that doesn't read (another type, too large) is None, never
+    /// the folder: a folder that doesn't decode would be dropped by the merge.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        name = try c.decode(String.self, forKey: .name)
+        parent = try c.decodeIfPresent(UUID.self, forKey: .parent)
+        feed = try c.decodeIfPresent(URL.self, forKey: .feed)
+        color = try? c.decodeIfPresent(Int.self, forKey: .color)
+    }
 }
 
 /// A bookmark or a folder (no url), without its place: the folder that
@@ -366,6 +381,11 @@ enum SyncItems {
                 if space != sharedSpace { def.folder = folder(of: id, live, local: known.first { $0.id == id }) }
                 // Its title the pin's own here, it stays so (see PinDef.titled).
                 def.titled = known.first { $0.id == id }?.titled
+                // A pinned Split View never syncs: as this Mac has it, or one
+                // kept in every space would come apart in every space at
+                // each pass (#2663).
+                def.pair = known.first { $0.id == id }?.pair
+                def.shape = known.first { $0.id == id }?.shape
                 return def
             }
         }
@@ -393,7 +413,8 @@ enum SyncItems {
         var out: [String: String] = [:]
         for (space, folders) in bySpace where !folders.isEmpty {
             for folder in folders {
-                out[pinFolderKey(space, folder.id)] = SyncMerge.text(SyncedPinFolder(name: folder.name, parent: folder.parent, feed: folder.feed))
+                let value = SyncedPinFolder(name: folder.name, parent: folder.parent, feed: folder.feed, color: folder.color)
+                out[pinFolderKey(space, folder.id)] = SyncMerge.text(value)
             }
             out[pinFoldersOrder(space)] = SyncMerge.text(folders.map(\.id.uuidString))
         }
@@ -417,7 +438,12 @@ enum SyncItems {
         return SyncMerge.ordered(Set(found.keys), order: order, fallback: local.map(\.id.uuidString)).compactMap { text in
             guard let id = UUID(uuidString: text), let synced = found[text] else { return nil }
             let mine = local.first { $0.id == id }
-            var folder = PinFolder(id: id, name: synced.name, parent: synced.parent, collapsed: mine?.collapsed ?? false, feed: synced.feed)
+            var folder = PinFolder(id: id, name: synced.name, parent: synced.parent, collapsed: mine?.collapsed ?? false,
+                                   feed: synced.feed, color: synced.color)
+            // Where it stands among its pins isn't synced: kept from here
+            // while it is in the same folder, or each pass would send it
+            // back above them.
+            if let mine, mine.parent == synced.parent { folder.afterPin = mine.afterPin }
             folder.items = synced.feed != nil && mine?.feed == synced.feed ? mine?.items : nil
             return folder
         }

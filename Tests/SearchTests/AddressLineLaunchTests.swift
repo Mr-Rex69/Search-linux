@@ -73,7 +73,60 @@ final class AddressLineLaunchTests: XCTestCase {
         XCTAssertFalse(browser.editingInline, "⌘K's switcher floats over the page")
     }
 
+    /// ⌘Return in ⌘T's floating field opens exactly what is in the field,
+    /// in a tab of its own: not the open tab or the row picked for it (#2308).
+    func testCommandReturnInTheFloatingFieldTakesTheFieldAsItIs() throws {
+        let (browser, done) = try page()
+        defer { done() }
+        let host = "tube-\(UUID().uuidString.prefix(8).lowercased()).example.com"
+        let below = try XCTUnwrap(browser.active)
+        let open = browser.newTab()
+        open.restore(url: URL(string: "https://\(host)/watch?v=1")!, title: "a video")
+        browser.select(below)
+        let count = browser.tabs.count
+
+        browser.launch()
+        XCTAssertTrue(browser.launching)
+        browser.typed = host
+        if let row = browser.offers.firstIndex(where: { $0.tab == open.id }) { browser.picked = row }
+        browser.submit(aside: true)
+        XCTAssertEqual(browser.tabs.count, count + 1, "a tab of its own")
+        let made = try XCTUnwrap(browser.active)
+        XCTAssertNotEqual(made.id, open.id, "not the open tab")
+        XCTAssertNotEqual(made.id, below.id)
+        XCTAssertEqual(made.address?.host(), host)
+        XCTAssertFalse(browser.launching)
+
+        // Words that are no address: searched for as they are.
+        browser.select(below)
+        browser.launch()
+        browser.typed = "\(host) home page"
+        browser.submit(aside: true)
+        XCTAssertEqual(browser.tabs.count, count + 2)
+        XCTAssertEqual(browser.active?.address, browser.searchURL(for: "\(host) home page"))
+    }
+
     // MARK: - ⌘L goes to the bar on screen (idea 1435)
+
+    func testFloatingAddressDisplaysUnicodeAndCopiesTheFullURL() throws {
+        try XCTSkipUnless(InternationalDomain.canCheckDisplay)
+        let (browser, done) = try page()
+        defer { done() }
+        let url = try XCTUnwrap(URL(string: "https://xn--wgv71a119e.test:8443/a?q=%2F#b"))
+        let tab = browser.newTab()
+        tab.restore(url: url, title: "Test")
+        browser.select(tab)
+        browser.edit(floating: true)
+
+        XCTAssertTrue(browser.fieldShowing)
+        XCTAssertFalse(browser.editingInline)
+        let shown = "https://日本語.test:8443/a?q=%2F#b"
+        XCTAssertEqual(browser.typed, shown)
+        let whole = NSRange(location: 0, length: shown.utf16.count)
+        XCTAssertEqual(browser.copiedFieldAddress(shown, selection: whole), url.absoluteString)
+        XCTAssertNil(browser.copiedFieldAddress(shown, selection: NSRange(location: 0, length: 5)))
+        XCTAssertNil(browser.copiedFieldAddress(shown.replacingOccurrences(of: "#b", with: "#c"), selection: whole))
+    }
 
     /// A window with the bar in `place`, on a new tab's blank page.
     private func blank(sidebar: Bool, place: AddressPlace = .side, line: Bool = true) throws -> (Browser, () -> Void) {

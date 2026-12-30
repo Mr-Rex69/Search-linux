@@ -187,6 +187,8 @@ struct BookmarksBar: View {
         var iconsOnly = false
         let act: () -> Void
         @State private var hovering = false
+        /// Drawn again when an icon arrives (Favicons.arrivals).
+        @ObservedObject private var arrivals = Favicons.shared.arrivals
 
         /// Its icon alone: renamed to nothing, or every bookmark with icons
         /// only. A folder keeps its name.
@@ -269,6 +271,9 @@ struct BookmarkActions: View {
             Button("Open in Split View") { browser.openInSplit(url) }
         }
         Button("Open in Private Tab") { browser.openShy(url) }
+        if let browsers = OtherBrowsers(url, from: browser.tabInFront, enabled: browser.prefs.offersOtherBrowsers) {
+            browsers.menu
+        }
         Divider()
         Button("Rename…") { bookmarks.askRename(node) }
         Button("Edit Address…") { bookmarks.askAddress(node) }
@@ -295,6 +300,10 @@ struct BookmarkActions: View {
         Divider()
         Button("Rename…") { bookmarks.askRename(node) }
         Button("New Folder Inside…") { bookmarks.askNewFolder(in: node.id) }
+        // Its links as a space's pinned rows (SpaceFolders.swift).
+        if browser.convertsFolders {
+            Button("Convert to Space…") { browser.askSpaceFromFolder(node) }
+        }
         Divider()
         moveMenu(node)
         Button("Remove", role: .destructive) { bookmarks.askRemove(node) }
@@ -467,6 +476,8 @@ struct SideBookmarks: View {
         /// Its name beside its mark (the icons opened over the page).
         var named = false
         @State private var hovering = false
+        /// Drawn again when an icon arrives (Favicons.arrivals).
+        @ObservedObject private var arrivals = Favicons.shared.arrivals
 
         private var url: URL? { node.url.flatMap(URL.init(string:)) }
         private var title: String { node.unnamed ? (node.host ?? node.title) : node.title }
@@ -525,7 +536,7 @@ struct SideBookmarks: View {
                 } else if node.isFolder {
                     BookmarkMenu.shared.popUp(node)
                 } else if let url {
-                    browser.openBookmark(url)
+                    browser.openSideBookmark(url)
                 }
             }
             .overlay {

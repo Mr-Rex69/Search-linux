@@ -27,6 +27,12 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         web = WKWebView(frame: NSRect(x: 0, y: 0, width: 460, height: 380), configuration: configuration)
+        // Keep WebKit ticking animation frames in the off-screen test window.
+        let occlusion = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+        if web.responds(to: occlusion) {
+            typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+            unsafeBitCast(web.method(for: occlusion), to: Setter.self)(web, occlusion, false)
+        }
         window = NSWindow(
             contentRect: NSRect(x: -20_000, y: -20_000, width: 460, height: 420),
             styleMask: .borderless,
@@ -68,6 +74,11 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         <!doctype html><html><head><meta charset="utf-8"><style>
         html, body { margin: 0; font: 16px sans-serif; }
         #long { width: 240px; }
+        .sr-only, .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
+        .sr-only { clip: rect(0, 0, 0, 0); }
+        .visually-hidden { width: 24px; clip-path: inset(50%); transform: scale(2); }
+        #legacy-clip { position: absolute; clip: rect(0, 0, 0, 0); }
+        #truncated { display: inline-block; width: 160px; height: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
         </style></head><body>
         <div id="seventeen">\(seventeen)</div>
         <p id="case">Alpha alpha ALPHA</p>
@@ -76,6 +87,11 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         <p id="literal">A "quote" and path\\segment</p>
         <div hidden>ghostword</div><div style="display:none">ghostword</div>
         <div style="visibility:hidden">ghostword</div><span>ghostword</span>
+        <div class="sr-only"><span>clippedword</span></div>
+        <div class="visually-hidden"><span>clippedword</span></div>
+        <div id="legacy-clip"><span>clippedword</span></div>
+        <span id="visible-clip-match">clippedword</span>
+        <span id="truncated">shortboxword followed by text that gets cut off</span>
         <div style="visibility:hidden">hiddenparent <span style="visibility:visible">shownchild</span></div>
         <p>docu&shy;mentation zero&#8203;width</p>
         <x-card id="card"><span>slottedword</span><b slot="none">unslottedword</b></x-card>
@@ -116,6 +132,7 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         _ query: String,
         matchCase: Bool = false,
         wholeWords: Bool = false,
+        centers: Bool = false,
         forward: Bool = true
     ) async -> PageFind.Result {
         let nextSpec = Spec(query: query, matchCase: matchCase, wholeWords: wholeWords)
@@ -129,6 +146,7 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
             query: query,
             matchCase: matchCase,
             wholeWords: wholeWords,
+            centers: centers,
             steps: fresh ? 0 : (forward ? 1 : -1),
             generation: generation
         )
@@ -179,6 +197,12 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
 
         let hidden = await update("ghostword")
         expect(hidden, count: 1, index: 1, "Hidden, display:none, and visibility:hidden text is excluded")
+        let clipped = await update("clippedword")
+        expect(clipped, count: 1, index: 1, "Screen-reader-only text clipped by overflow, clip-path, or legacy clip is excluded")
+        let clippedMatch = (try? await evaluate("window.getSelection()?.anchorNode?.parentElement?.id")) as? String
+        check(clippedMatch == "visible-clip-match", "The only match selects the visible text")
+        let truncated = await update("shortboxword")
+        expect(truncated, count: 1, index: 1, "Visible text in a short overflow:hidden box is still found")
         let shown = await update("shownchild")
         expect(shown, count: 1, index: 1, "A child that sets visibility: visible inside a hidden parent is found")
         let parent = await update("hiddenparent")
@@ -204,7 +228,9 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         await checkStaleRequestsAndClear()
         await checkHorizontalHitScrollsIntoView()
         await checkLongHitScrollsIntoView()
+        await checkCenteredRangeScrolling()
         await checkCutWalkFallsBackToWebKit()
+        await checkSealedFrameFallsBackToWebKit()
     }
 
     /// Text in an open shadow tree, and light text slotted into it, is found
@@ -234,6 +260,81 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
 
     /// Past the walk's element budget, a word in the part not read is left
     /// to WebKit's own find rather than reported missing.
+    /// A sandboxed frame without allow-same-origin, as Claude's artifacts
+    /// are, can't be read from Search's world: a word only in it is left to
+    /// WebKit's find, and a word in the page itself is still counted.
+    private func checkSealedFrameFallsBackToWebKit() async {
+        web.loadHTMLString("""
+            <!doctype html><body><p>outsideword</p><p>bothword</p>
+            <iframe sandbox="allow-scripts" style="width:300px;height:120px" srcdoc="<p>sealedword bothword</p><p>Bothword</p><iframe srcdoc='<p>bothword</p>'></iframe><p style='margin-top:900px'>deepword</p><script>window.addEventListener('message', e => e.source.postMessage([String(getSelection()), scrollY], '*'))</script>"></iframe>
+            <iframe sandbox style="display:none" srcdoc="<p>bothword unseenword</p>"></iframe>
+            </body>
+            """, baseURL: URL(string: "https://find-tests.invalid/sealed")!)
+        for _ in 0..<200 {
+            if (try? await evaluate("document.readyState === 'complete' && !!document.querySelector('iframe')")) as? Bool == true { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        let outside = await update("outsideword")
+        expect(outside, count: 1, index: 1, "A word in the page beside a sealed frame is counted as before")
+        let sealed = await update("sealedword")
+        expect(sealed, count: 1, index: 1, "A word only in a sealed frame is found and counted")
+        // The word is in the page and in the frame, as an artifact's title
+        // is in the bar over it: one list, both ways round.
+        for index in [1, 2, 3, 4, 1] {
+            expect(await update("bothword"), count: 4, index: index, "Next goes from the page into the sealed frame and back (\(index) of 4)")
+            let inside = await sealedState()
+            check((inside?[0] as? String)?.lowercased() == (index == 2 || index == 3 ? "bothword" : ""),
+                  "The sealed frame selects its match only while it is the current one (\(index) of 4, got \(inside ?? []))")
+            let marks = await sealedMarks()
+            check((marks?.yellow ?? 0) > 100, "The sealed frame's matches are lit (\(index) of 4, got \(marks.map { "\($0)" } ?? "nothing"))")
+        }
+        expect(await update("bothword", forward: false), count: 4, index: 4, "Previous goes from the page's first match to the frame's last")
+        expect(await update("bothword", matchCase: true), count: 3, index: 1, "Match case holds in the sealed frame")
+        let whole = await update("both", wholeWords: true)
+        check(whole.available && !whole.found && whole.count == 0, "Whole words holds in the sealed frame (got \(describe(whole)))")
+        expect(await update("deepword"), count: 1, index: 1, "A word further down the sealed frame is found")
+        let scrolled = await sealedState()
+        check((scrolled?[1] as? Double ?? 0) > 100, "The sealed frame scrolls to it (got \(scrolled ?? []))")
+        // The frame itself out of sight: the page goes to it.
+        _ = try? await evaluate("document.querySelector('iframe').style.marginTop = '2000px'; scrollTo(0, 0); true")
+        _ = await update("bothword")
+        _ = await update("bothword")
+        try? await Task.sleep(for: .milliseconds(100))
+        let brought = (try? await evaluate("document.querySelector('iframe').getBoundingClientRect().top")) as? Double
+        check((brought ?? 9999) < 380, "The page scrolls to a sealed frame holding the match (its top at \(brought ?? -1))")
+        let unseen = await update("unseenword")
+        check(unseen.available && !unseen.found && unseen.count == 0, "A sealed frame that isn't shown counts for nothing (got \(describe(unseen)))")
+        _ = await update("bothword")
+        _ = await clear()
+        let cleared = await sealedState()
+        let left = await sealedMarks()
+        check(cleared?[0] as? String == "" && left?.orange == 0 && left?.yellow == 0,
+              "Closing the find clears the sealed frame too (got \(cleared ?? []), \(left.map { "\($0)" } ?? "nothing"))")
+        let absent = await update("nowhereword")
+        check(!absent.found && absent.available, "A word on no part of the page or frame still reports no match")
+    }
+
+    /// The lit matches in the sealed frame, as drawn.
+    private func sealedMarks() async -> (yellow: Int, orange: Int)? {
+        guard let marks = try? highlightPixels(await controlSnapshot("iframe")) else { return nil }
+        return (marks.yellow, marks.orange)
+    }
+
+    /// What the sealed frame has selected and scrolled to, asked of
+    /// the frame itself: nothing else can look in it.
+    private func sealedState() async -> [Any]? {
+        try? await Task.sleep(for: .milliseconds(50))
+        return await withCheckedContinuation { continuation in
+            web.callAsyncJavaScript("""
+                return await new Promise(done => {
+                    addEventListener('message', event => done(event.data), { once: true });
+                    document.querySelector('iframe').contentWindow.postMessage('?', '*');
+                });
+                """, arguments: [:], in: nil, in: .page) { continuation.resume(returning: (try? $0.get()) as? [Any]) }
+        }
+    }
+
     private func checkCutWalkFallsBackToWebKit() async {
         let rows = String(repeating: "<div><span>row</span></div>", count: 35_000)
         web.loadHTMLString("<!doctype html><body><p>startword</p>\(rows)<p>pastbudgetword</p></body>",
@@ -606,8 +707,8 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
                 if (try? await evaluate("document.querySelector('#frame').contentDocument === null")) as? Bool == true { break }
                 try await Task.sleep(for: .milliseconds(25))
             }
-            expect(await update("nestedpaint"), count: 2, index: 1,
-                   "A cross-origin iframe navigation retires its painter without breaking Find")
+            expect(await update("nestedpaint"), count: 3, index: 3,
+                   "A cross-origin iframe navigation retires its painter, and its own field is still found")
             _ = await clear()
             let hosts = try await evaluate("document.querySelectorAll('search-find-fields').length") as? Int
             check(hosts == 0, "Clear removes remaining field painters after iframe navigation")
@@ -724,13 +825,13 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         let staleTask = Task { @MainActor in
             await finder.update(
                 on: web, query: "orchid", matchCase: false, wholeWords: false,
-                steps: 0, generation: oldGeneration
+                centers: false, steps: 0, generation: oldGeneration
             )
         }
         let winnerGeneration = oldGeneration + 1
         let winner = await finder.update(
             on: web, query: "frameword", matchCase: false, wholeWords: false,
-            steps: 0, generation: winnerGeneration
+            centers: false, steps: 0, generation: winnerGeneration
         )
         generation = winnerGeneration
         spec = Spec(query: "frameword", matchCase: false, wholeWords: false)
@@ -744,7 +845,7 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         let pending = Task { @MainActor in
             await finder.update(
                 on: web, query: "dynamicword", matchCase: false, wholeWords: false,
-                steps: 0, generation: pendingGeneration
+                centers: false, steps: 0, generation: pendingGeneration
             )
         }
         let cleared = await finder.clear(on: web, generation: pendingGeneration + 1)
@@ -769,13 +870,13 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         let firstTask = Task { @MainActor in
             await finder.update(
                 on: web, query: "orchid", matchCase: false, wholeWords: false,
-                steps: 0, generation: sameGeneration
+                centers: false, steps: 0, generation: sameGeneration
             )
         }
         let secondTask = Task { @MainActor in
             await finder.update(
                 on: web, query: "orchid", matchCase: false, wholeWords: false,
-                steps: 1, generation: sameGeneration
+                centers: false, steps: 1, generation: sameGeneration
             )
         }
         let first = await firstTask.value
@@ -832,6 +933,104 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         } else {
             check(false, "The horizontal hit has a measurable rectangle")
         }
+    }
+
+    private func checkCenteredRangeScrolling() async {
+        _ = await clear()
+        _ = try? await evaluate("""
+        document.body.innerHTML = `
+          <div style="position:relative;height:53vh">
+            <div id="center-box" style="position:absolute;top:40px;left:20px;width:260px;height:220px;overflow:auto">
+              <div style="position:relative;width:1800px;height:2000px">
+                <span style="position:absolute;top:1400px;left:1000px">boxhop</span>
+              </div>
+            </div>
+            <span style="position:absolute;top:130px;left:310px">shorthop longhop</span>
+          </div>
+          <div style="position:relative;height:5300vh">
+            <span id="short-hop" style="position:absolute;top:300vh">shorthop</span>
+            <span id="long-hop" style="position:absolute;top:5000vh">longhop</span>
+            <span style="position:absolute;top:5010vh">longhop</span>
+          </div>`;
+        """)
+
+        _ = await update("shorthop")
+        let ordinaryNext = await update("shorthop")
+        check(ordinaryNext.found && ordinaryNext.indicator == nil,
+              "Find with centering off answers without indicator geometry")
+        _ = await clear()
+        let viewportHeight = (try? await evaluate("innerHeight")) as? Double
+
+        for (query, target, count) in [("shorthop", "#short-hop", 2), ("longhop", "#long-hop", 3)] {
+            _ = try? await evaluate("window.scrollTo(0, 0)")
+            let expected = (try? await evaluate("""
+            (() => {
+              const rect = document.querySelector('\(target)').getBoundingClientRect();
+              return (rect.top + rect.bottom - innerHeight) / 2;
+            })()
+            """)) as? Double
+            let first = await update(query, centers: true)
+            expect(first, count: count, index: 1, "Centered find starts at the first \(query) match")
+            let next = await update(query, centers: true)
+            expect(next, count: count, index: 2, "Centered find advances to the off-screen \(query) match")
+            check(next.indicator.flatMap { indicator in
+                viewportHeight.map { abs(indicator.rect.midY - $0 / 2) <= 2 }
+            } == true, "Centered Next answers with the \(query) match's rectangle at the glide destination")
+
+            try? await Task.sleep(for: .milliseconds(60))
+            let early = (try? await evaluate("window.scrollY")) as? Double
+            check(early.flatMap { position in expected.map { position < $0 - 2 } } == true,
+                  "The \(query) scroll is still in progress at about 60 ms")
+
+            try? await Task.sleep(for: .milliseconds(340))
+            let settled = (try? await evaluate("window.scrollY")) as? Double
+            check(settled.flatMap { position in expected.map { abs(position - $0) <= 2 } } == true,
+                  "The \(query) scroll reaches its final position by about 400 ms (got \(settled ?? -1), expected \(expected ?? -1))")
+            let centered = (try? await evaluate("""
+            (() => {
+              const rect = getSelection().getRangeAt(0).getBoundingClientRect();
+              return Math.abs((rect.top + rect.bottom - innerHeight) / 2) <= innerHeight * 0.15;
+            })()
+            """)) as? Bool
+            check(centered == true, "The \(query) match lands near the middle of the viewport")
+
+            if query == "longhop" {
+                let visible = await update(query, centers: true)
+                expect(visible, count: count, index: 3, "Next selects the already visible match")
+                try? await Task.sleep(for: .milliseconds(300))
+                let afterVisible = (try? await evaluate("window.scrollY")) as? Double
+                check(settled != nil && afterVisible == settled, "An already visible match leaves the page in place")
+            }
+        }
+
+        _ = try? await evaluate("window.scrollTo(0, 0)")
+        let box = await update("boxhop", centers: true)
+        expect(box, count: 1, index: 1, "Centered find reaches text in an overflow box")
+        try? await Task.sleep(for: .milliseconds(400))
+        let offsets = (try? await evaluate("""
+        (() => {
+          const box = document.querySelector('#center-box');
+          const port = box.getBoundingClientRect();
+          const rect = getSelection().getRangeAt(0).getBoundingClientRect();
+          return [(rect.top + rect.bottom - box.clientHeight) / 2 - port.top - box.clientTop,
+                  (rect.left + rect.right - box.clientWidth) / 2 - port.left - box.clientLeft,
+                  window.scrollY];
+        })()
+        """)) as? [Double] ?? []
+        check(offsets.count == 3 && abs(offsets[0]) <= 2 && abs(offsets[1]) <= 2 && offsets[2] == 0,
+              "The match centers on both axes inside the box and leaves the page in place (offsets \(offsets))")
+
+        _ = await update("longhop", centers: true)
+        _ = await update("longhop", centers: true)
+        let rapidNext = await update("longhop", centers: true)
+        expect(rapidNext, count: 3, index: 3, "Rapid Next selects the match beside the glide's destination")
+        let ahead = (try? await evaluate("""
+        (() => {
+          const rect = document.querySelector('#long-hop').getBoundingClientRect();
+          return Math.abs((rect.top + rect.bottom - innerHeight) / 2) <= 2;
+        })()
+        """)) as? Bool
+        check(ahead == true, "Rapid Next reads visibility from where the prior glide was headed")
     }
 
     private func expect(_ result: PageFind.Result, count: Int, index: Int?, _ label: String) {

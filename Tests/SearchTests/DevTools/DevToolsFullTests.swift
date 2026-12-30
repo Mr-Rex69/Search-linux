@@ -123,6 +123,18 @@ final class DevToolsFullTests: XCTestCase {
         let logged = try await perform("console.messages", ["contains": "hello from the page"], tab)
         XCTAssertTrue((logged["lines"] as? [[String: Any]] ?? []).contains { ($0["text"] as? String)?.contains("hello from the page") == true },
                       "\(logged)")
+        // A whole number past Int64's range, as any page may log one: written
+        // out in full, as Chrome does, where converting it stopped the app.
+        _ = try await tab.web.evaluateJavaScript("console.log(1e20, -1e20); true")
+        let large = try await perform("console.messages", ["contains": "100000000000000000000"], tab)
+        XCTAssertTrue((large["lines"] as? [[String: Any]] ?? []).contains {
+            $0["level"] as? String == "log" && ($0["text"] as? String)?.contains("100000000000000000000") == true
+        }, "\(large)")
+        let shown = try await perform("console.evaluate", ["expression": "1e20"], tab)
+        XCTAssertTrue((shown["lines"] as? [[String: Any]] ?? []).contains { $0["text"] as? String == "100000000000000000000" }, "\(shown)")
+        // Its shortest digits then zeros, as JavaScript writes it, not the double's exact value.
+        let digits = try await perform("console.evaluate", ["expression": "123456789012345678901"], tab)
+        XCTAssertTrue((digits["lines"] as? [[String: Any]] ?? []).contains { $0["text"] as? String == "123456789012345680000" }, "\(digits)")
         let evaluated = try await perform("console.evaluate", ["expression": "6 * 7"], tab)
         XCTAssertTrue((evaluated["lines"] as? [[String: Any]] ?? []).contains { $0["text"] as? String == "42" }, "\(evaluated)")
         let awaited = try await perform("console.evaluate", ["expression": "await Promise.resolve(64)"], tab)
@@ -380,6 +392,93 @@ final class DevToolsFullTests: XCTestCase {
         let privatePanels = try await perform("extension.panels", [:], privateTab)
         XCTAssertEqual((privatePanels["panels"] as? [[String: Any]])?.count, 0)
         _ = try await perform("close", [:], privateTab)
+    }
+
+    // MARK: - 2c. Web Inspector or the package's inspector, switched live
+
+    func test2cInspectorChoiceSwitchesWithoutRestart() async throws {
+        if packages.installed["full"] == nil {
+            let full = try XCTUnwrap(try localPackage("DevToolsFull")([:]))
+            packages.offered = [full]
+            packages.install("full")
+            try await waitUntil(timeout: 60) { self.packages.states["full"] == .idle && self.packages.installed["full"] != nil }
+        }
+        let previousPrimary = packages.primaryID
+        defer {
+            packages.prefersWebInspector = false
+            packages.primaryID = previousPrimary
+        }
+        packages.primaryID = "full"
+        packages.prefersWebInspector = false
+        let tab = try await open("/app")
+        let full = try XCTUnwrap(packages.plugin("full"))
+        func nativeVisible() -> Bool { inspectorVisible(on: tab.web) }
+
+        // Full answers the keys and opens its docked panels.
+        XCTAssertEqual(Set(packages.takenKeys.keys), ["devtools", "console", "pick"])
+        browser.toggleInspector()
+        let ready = try await perform("ready", [:], tab)
+        XCTAssertEqual(ready["ready"] as? Bool, true, "\(ready)")
+        XCTAssertTrue(full.isOpen(webView: tab.web))
+        XCTAssertFalse(nativeVisible())
+
+        // Picking Web Inspector puts the dock away, gives its keys back and
+        // remembers the choice; asking right then still opens Web Inspector
+        // once the package has let WebKit's hidden inspector go.
+        packages.prefersWebInspector = true
+        XCTAssertTrue(packages.takenKeys.isEmpty)
+        XCTAssertTrue(Store.settings.bool(forKey: DevToolsPackages.webInspectorKey))
+        XCTAssertFalse(full.isOpen(webView: tab.web))
+        browser.toggleInspector()
+        try await poll { nativeVisible() }
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertTrue(nativeVisible(), "Web Inspector stays open after the package let go")
+
+        // View › Inspect with's two choices swap the open inspector and the
+        // keys at once, in both directions, with no restart.
+        packages.prefersWebInspector = false
+        packages.open("devtools", in: browser)
+        try await poll { !packages.prefersWebInspector && full.isOpen(webView: tab.web) }
+        let reopened = try await perform("ready", [:], tab)
+        XCTAssertEqual(reopened["ready"] as? Bool, true, "\(reopened)")
+        try await poll { !nativeVisible() }
+        XCTAssertEqual(Set(packages.takenKeys.keys), ["devtools", "console", "pick"])
+
+        packages.prefersWebInspector = true
+        browser.showWebInspector(on: tab.web)
+        try await poll { packages.prefersWebInspector && nativeVisible() }
+        XCTAssertFalse(full.isOpen(webView: tab.web))
+        XCTAssertTrue(packages.takenKeys.isEmpty)
+        browser.toggleInspector()
+        try await poll { !nativeVisible() }
+
+        _ = try await perform("close", [:], tab)
+        // Showing Web Inspector docks into and shows the page's window.
+        window.orderOut(nil)
+        try await waitUntil { !DevToolsPackages.busy(tab) }
+    }
+
+    private func inspectorObject(of web: WKWebView) -> NSObject? {
+        let get = NSSelectorFromString("_inspector")
+        guard web.responds(to: get) else { return nil }
+        return web.perform(get)?.takeUnretainedValue() as? NSObject
+    }
+
+    private func inspectorVisible(on web: WKWebView) -> Bool {
+        guard let inspector = inspectorObject(of: web), inspector.responds(to: NSSelectorFromString("isVisible")) else { return false }
+        let name = NSSelectorFromString("isVisible")
+        typealias Getter = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(inspector.method(for: name), to: Getter.self)(inspector, name)
+    }
+
+    private func poll(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("timed out waiting for the inspector")
+        throw CancellationError()
     }
 
     // MARK: - 3. Both packages: the picker decides; Remove each

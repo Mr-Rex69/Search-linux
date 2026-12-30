@@ -33,6 +33,12 @@ struct InternalPage: Equatable {
 
     /// search://settings, search://settings/privacy, search://import/Arc.
     init?(url: URL) {
+        // Chrome's extensions page, which an extension opens to send you
+        // to its settings there: Settings › Extensions here.
+        if url.scheme?.lowercased() == "chrome", url.host()?.lowercased() == "extensions" {
+            self.init(.settings, SettingsPanel.Page.extensions.rawValue)
+            return
+        }
         guard url.scheme?.lowercased() == InternalPage.scheme,
               let host = url.host()?.lowercased(), let kind = Kind(rawValue: host)
         else { return nil }
@@ -115,6 +121,26 @@ extension View {
     func listHeight(_ cap: CGFloat) -> some View { modifier(ListHeight(cap: cap)) }
 }
 
+struct OwnPageScale: ViewModifier {
+    let zoom: CGFloat
+
+    func body(content: Content) -> some View {
+        GeometryReader { geometry in
+            content
+                .scaleEffect(zoom, anchor: .topLeading)
+                .frame(width: geometry.size.width / zoom,
+                       height: geometry.size.height / zoom,
+                       alignment: .topLeading)
+        }
+    }
+}
+
+extension View {
+    func ownPageScale(_ zoom: CGFloat) -> some View {
+        modifier(OwnPageScale(zoom: zoom))
+    }
+}
+
 /// One of Search's own pages, where a web page would be: on the stage, on
 /// its card when pages are cards, in either pane of a pair.
 struct InternalPageView: View {
@@ -126,6 +152,7 @@ struct InternalPageView: View {
 
     var body: some View {
         content
+            .ownPageScale(tab.zoom)
             .environment(\.asTab, true)
             // In English, as the words are: symbols the Mac draws per
             // language (textformat.size) came out as 大小 for someone whose
@@ -148,6 +175,8 @@ struct InternalPageView: View {
             .simultaneousGesture(TapGesture().onEnded {
                 if browser.activeID != tab.id, browser.split(for: tab) != nil { browser.focusPane(tab) }
             })
+            .onAppear { OwnPageWheel.began() }
+            .onDisappear { OwnPageWheel.ended() }
             .transition(.opacity)
     }
 
@@ -179,5 +208,35 @@ struct InternalPageView: View {
         case .notes:
             ReleaseNotesPanel { browser.putAway(.notes) }
         }
+    }
+}
+
+@MainActor
+enum OwnPageWheel {
+    private static var depth = 0
+    private static var monitor: Any?
+
+    static func began() {
+        depth += 1
+        guard depth == 1, monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { event in
+            guard let browser = Browsers.all.first(where: { $0.window === event.window }),
+                  browser.handlesOwnPageZoom
+            else { return event }
+            if event.type == .magnify {
+                browser.zoom(by: 1 + event.magnification)
+                return nil
+            }
+            guard let factor = WheelZoom.factor(event.wheel, on: Shared.prefs.wheelZoom) else { return event }
+            browser.zoom(by: factor)
+            return nil
+        }
+    }
+
+    static func ended() {
+        depth = max(0, depth - 1)
+        guard depth == 0, let monitor else { return }
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
     }
 }

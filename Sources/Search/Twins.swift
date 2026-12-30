@@ -71,6 +71,13 @@ enum Twins {
 
     static func turnedOff() { live = false }
 
+    /// A deleted space can no longer publish an empty row. Keep the IDs
+    /// used to recognise closed tabs, but release its titles, URLs and groups.
+    static func forget(_ space: UUID) {
+        rows[space] = nil
+        groupsBy[space] = nil
+    }
+
     /// A window's row for a space as it now is, passed to the other windows
     /// when it differs from what was there. Only the groups that hold one
     /// of its tabs, each open: folding a group is each window's own. A group
@@ -428,7 +435,7 @@ extension Browser {
     /// A tab closed in another window, before it goes here: what hangs on
     /// it here goes first, as when it is closed here.
     private func letGoOfTwin(_ tab: Tab) {
-        if peekFrom == tab.id { closePeek() }
+        closePeek(for: tab)
         if editingTab == tab.id { cancelTabEdit() }
         if floating == tab.id { land(covering: false) }
         heldDialogs.removeValue(forKey: tab.id)?.forEach { $0.dismiss() }
@@ -450,9 +457,12 @@ extension Browser {
     /// Never a private pin, which stays in its window.
     func peers(of tab: Tab) -> [(browser: Browser, tab: Tab)] {
         if let id = tab.twinID { return twins(of: id) }
-        guard prefs.movesLivePages, tab.pin != nil, !tab.shy, let id = tab.pinID else { return [] }
+        // A window that leaves its pins out neither takes a pin's page nor
+        // holds one for the others: Bring here would point at a page with
+        // no place on screen there (see Pinless.swift).
+        guard prefs.movesLivePages, tab.pin != nil, !tab.shy, !hidesPins, let id = tab.pinID else { return [] }
         let space = spaceID
-        return Browsers.all.filter { $0 !== self && $0.profileID == profileID && $0.regularWindow && !$0.retired }
+        return Browsers.all.filter { $0 !== self && $0.profileID == profileID && $0.regularWindow && !$0.retired && !$0.hidesPins }
             .flatMap { browser in
                 (browser.spaceID == space ? browser.tabs : browser.parked[space]?.tabs ?? [])
                     .filter { $0.pin != nil && !$0.shy && $0.pinID == id }.map { (browser, $0) }
@@ -485,8 +495,9 @@ extension Browser {
     func takeLivePage(for tab: Tab) -> Tab? {
         guard let found = livePage(of: tab) else { return nil }
         let live = found.tab
-        // A peek over it there comes with it: it is the same tab here.
-        let peek = found.browser.peekFrom == live.id ? found.browser.handOverPeek() : nil
+        // A peek over it there, in front or waiting, comes with it: it is
+        // the same tab here, and its whole stack comes with it.
+        let peek = found.browser.handOverPeek(for: live.id)
         // On screen there, that window goes on showing the page as it was,
         // under a word saying where it went (Stage.swift).
         if found.browser.visibleTabIDs.contains(live.id) {
@@ -505,7 +516,7 @@ extension Browser {
         if activeID == tab.id { activeID = nil }
         swap(tab, for: live)
         takeQuestions(held, for: live.id)
-        if let peek { takePeek(peek.page, held: peek.held, over: live) }
+        if let peek { takePeek(peek, over: live) }
         return live
     }
 
@@ -566,12 +577,16 @@ extension Browser {
         return twins(of: id).contains { $0.browser.isOpen && $0.browser.visibleTabIDs.contains($0.tab.id) }
     }
 
+    func canShowTwin(_ tab: Tab, in destination: Browser) -> Bool {
+        mirrors && twinsJoined && twinnable(tab) && destination.prefs.mirrorsTabs
+    }
+
     /// Move to Window with every window listing the tab: it is there
     /// already, so that window goes to its own tab for it, in the same
     /// space, and this one keeps it. False for a tab the windows don't
     /// share, which moves as it always did.
     func showTwin(_ tab: Tab, in destination: Browser) -> Bool {
-        guard mirrors, twinsJoined, twinnable(tab), destination.prefs.mirrorsTabs else { return false }
+        guard canShowTwin(tab, in: destination) else { return false }
         publishTwins()
         guard let id = tab.twinID else { return false }
         if !destination.twinsJoined { destination.joinTwins() }

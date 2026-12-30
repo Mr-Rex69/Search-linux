@@ -126,7 +126,15 @@ struct ScreenQuestion: View {
 /// A password offer remains readable in the popup that submitted the form.
 struct PasswordOffer: View {
     @ObservedObject var browser: Browser
+    @ObservedObject private var apple: ApplePasswords
     let offer: Browser.Offer
+    @State private var username = ""
+
+    init(browser: Browser, offer: Browser.Offer) {
+        self.browser = browser
+        self.apple = browser.applePasswords
+        self.offer = offer
+    }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -151,25 +159,78 @@ struct PasswordOffer: View {
 
     private var question: some View {
         let login = offer.login
-        return Text(offer.changed
+        let place: String
+        if case let .apple(origin, _) = offer.destination {
+            if offer.needsUsername {
+                place = "Enter the username for \(origin)"
+            } else if !offer.accounts.isEmpty {
+                place = "Which account changed its password on \(origin)?"
+            } else if offer.changed {
+                place = "Update the password for \(login.user) on \(origin) in Apple Passwords?"
+            } else {
+                place = apple.state == .paired
+                    ? "Save the password for \(login.user) on \(origin) to Apple Passwords?"
+                    : "Connect Apple Passwords to save for \(origin)."
+            }
+        } else {
+            place = offer.changed
              ? "Update the password for \(login.user) on \(login.host)?"
              : (login.user.isEmpty
                 ? "Save this password for \(login.host)?"
-                : "Save the password for \(login.user) on \(login.host)?"))
+                : "Save the password for \(login.user) on \(login.host)?")
+        }
+        return Text(place)
             .font(.system(size: 12.5))
             .foregroundStyle(Palette.ink)
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private var missingUsername: Bool { offer.needsUsername && username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     private var actions: some View { HStack(spacing: 12) { buttons } }
 
     @ViewBuilder
+    private var saveButton: some View {
+        if case .apple = offer.destination {
+            if offer.needsUsername {
+                Button("Continue") { browser.identifyAppleAccount(username, for: offer) }
+                    .disabled(missingUsername)
+            } else if apple.state == .paired {
+                Button(offer.changed ? "Update in Apple Passwords" : "Save to Apple Passwords") { browser.keepOffer(offer) }
+            } else {
+                Button("Open Passwords Settings…") {
+                    browser.show(InternalPage(.settings, SettingsPanel.Page.passwords.rawValue))
+                }
+            }
+        } else {
+            Button(offer.changed ? "Update" : "Save") { browser.keepOffer(offer) }
+        }
+    }
+
+    @ViewBuilder
     private var buttons: some View {
-        Button(offer.changed ? "Update" : "Save") { browser.keepOffer() }
-            .foregroundStyle(Palette.ground)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(Palette.ink, in: Capsule())
+        if offer.needsUsername {
+            TextField("Username or email", text: $username)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 180)
+                .onSubmit { browser.identifyAppleAccount(username, for: offer) }
+                .onChange(of: offer) { _, _ in username = "" }
+        }
+        if apple.state == .paired && !offer.accounts.isEmpty {
+            Menu("Choose account") {
+                ForEach(offer.accounts, id: \.self) { user in
+                    Button(user) { browser.selectAppleAccount(user, for: offer) }
+                }
+            }
+            .fixedSize()
+        } else {
+            saveButton
+                .foregroundStyle(Palette.ground)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(Palette.ink, in: Capsule())
+                .opacity(missingUsername ? 0.5 : 1)
+        }
         Button("Not now") { browser.dropOffer() }
             .foregroundStyle(Palette.muted)
         if !offer.changed {

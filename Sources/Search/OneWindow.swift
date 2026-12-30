@@ -407,6 +407,16 @@ extension Browser {
         return Profiles.shared.list.flatMap { $0.id == profileID ? spaces : Spaces.read(profile: $0.id) }
     }
 
+    /// The spaces the row of space buttons shows: this profile's, or, with
+    /// Spaces of every profile on, every space this window can go to, so
+    /// the ones before and after it are in sight as in Arc's foot.
+    var buttonSpaces: [Space] {
+        guard prefs.spaceButtonsEveryProfile, merges else { return spaces }
+        // everySpace's list, but the other profiles' from what was last read:
+        // the row is drawn on every hover, and everySpace reads the file.
+        return Profiles.shared.list.flatMap { $0.id == profileID ? spaces : Spaces.cached(profile: $0.id) }
+    }
+
     /// With profiles in one window, the profile before this window's (-1) or
     /// after it (1), in the order of the list; nil at either end.
     func profileBeyond(_ step: Int) -> UUID? {
@@ -460,9 +470,11 @@ enum FrameHold {
         }
         held[key] = (frame, until, watch)
         DispatchQueue.main.asyncAfter(deadline: .now() + span) { [weak window] in
-            guard let window, let kept = held[ObjectIdentifier(window)], kept.until <= ProcessInfo.processInfo.systemUptime + 0.01 else { return }
-            restore(window)
-            release(ObjectIdentifier(window))
+            // A window may be gone before the timer fires. Remove its watch
+            // even then, but leave a later hold on the same key alone.
+            guard held[key]?.until == until else { return }
+            if let window { restore(window) }
+            release(key)
         }
     }
 
@@ -479,7 +491,7 @@ enum FrameHold {
         if window.frame != kept.frame { window.setFrame(kept.frame, display: true) }
     }
 
-    static func isHeld(_ window: NSWindow) -> Bool { held[ObjectIdentifier(window)] != nil }
+    static func isHeld(_ key: ObjectIdentifier) -> Bool { held[key] != nil }
 
     private static func release(_ key: ObjectIdentifier) {
         if let watch = held.removeValue(forKey: key)?.watch { NotificationCenter.default.removeObserver(watch) }

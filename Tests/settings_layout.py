@@ -38,7 +38,7 @@ BEFORE = {
     "search.suggest": "suggestions", "search.keywords": "site shortcuts", "links.little": "small window",
     "reader.follows": "reading mode", "float.style": "picture in picture",
     "float.leave": "float", "float.away": "switch apps", "media.click": "autoplay",
-    "fullscreen.escapeTwice": "esc", "fullscreen.keepsWindow": "desktop", "pageZoom": "zoom", "pages.120.mode": "120", "spaces": "spaces",
+    "fullscreen.escapeTwice": "esc", "fullscreen.keepsWindow": "desktop", "fullscreen.inWindow": "in-window", "pageZoom": "zoom", "pages.120.mode": "120", "spaces": "spaces",
     "pins.home": "pins", "pins.peek": "pins", "pins.list": "pinned rows", "newtab.floating": "floating",
     "commandbar": "commands", "start.fresh": "fresh window", "passwords.save": "save passwords",
     "passwords.fill": "fill", "passkeys": "passkeys", "passwords.apple": "apple passwords",
@@ -59,7 +59,7 @@ ALWAYS = {"splitView", "tabs.groups", "panel.sites", "translate.pages", "tabs.ke
           "swipe.history", "pins.home", "pins.peek"}
 # Taken out on 27 Nov 2026: no row finds them any more.
 GONE = {"tabs.reading": "how far", "tabs.give": "pressed", "reader.twins": "markdown",
-        "field.hidesPage": "hide the page", "tabs.clickAddressOnly": "address only", "pages.bounce": "bounce"}
+        "field.hidesPage": "hide the page", "tabs.clickAddressOnly": "address only"}
 
 
 def settings(**f): return sv.cmd({"do": "settings", **f})

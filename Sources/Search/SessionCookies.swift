@@ -246,6 +246,7 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
     private var scrolled: Date?
     /// Raised by forget: a read begun before it writes nothing after it.
     private var generation: [String: Int] = [:]
+    private var clearingSites: Set<String> = []
     /// The last save at quit, begun or done.
     private var quitSave = false
     /// The network process each store was last seen with (its pid; 0 while
@@ -291,6 +292,16 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
         shared.arm(Self.key(store))
     }
 
+    /// Cookies were set in a store from another one (SharedSignIns): read it
+    /// again, as a page finishing does. A store made by identifier announces
+    /// no change of its own, and its session cookies of the last run are
+    /// written only after a read.
+    static func copied(into store: WKWebsiteDataStore) {
+        guard store.isPersistent else { return }
+        shared.changed(Self.key(store))
+        shared.arm(Self.key(store))
+    }
+
     /// A slept tab about to load again into this store: if the network
     /// process its session cookies lived in has ended since (a crash, or the
     /// system taking it back under memory pressure, more likely with many
@@ -300,7 +311,9 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
     /// still being set back at launch: after them, a second at most (#1953).
     static func beforeLoad(in store: WKWebsiteDataStore, _ go: @escaping @MainActor () -> Void) {
         guard store.isPersistent else { return go() }
-        shared.bringBackIfRestarted(Self.key(store), then: go)
+        Store.whenCookiesReady(in: store) {
+            shared.bringBackIfRestarted(Self.key(store), then: go)
+        }
     }
 
     /// The longest a page waits for a restore of its store's cookies.
@@ -324,6 +337,59 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
     /// when it was asked to forget can't put the file back.
     static func forgotten(_ store: WKWebsiteDataStore) {
         shared.drop(Self.key(store))
+    }
+
+    /// WebKit removes the live data. Keep a cleared site's session cookies
+    /// out of the file too, so the next launch can't bring the sign-in back.
+    static func clearingSite(_ site: String, in store: WKWebsiteDataStore, clear: () async -> Void) async {
+        let key = Self.key(store)
+        guard store.isPersistent, shared.watched[key] != nil else { return await clear() }
+        while shared.restores.busy(key) {
+            await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+                shared.afterRestore[key, default: []].append { ready.resume() }
+            }
+        }
+        shared.clearingSites.insert(key)
+        shared.generation[key, default: 0] += 1
+        shared.forgetSaved(site: site, key: key)
+        await clear()
+        shared.clearingSites.remove(key)
+        await shared.save(key)
+    }
+
+    /// A shared site being separated: its cookies leave this store's saved
+    /// session-cookie file too, so a relaunch can't bring them back into a
+    /// space that was just signed out. The live cookies are the caller's to
+    /// clear; this is the file.
+    static func forget(site: String, in store: WKWebsiteDataStore) async {
+        let key = Self.key(store)
+        guard store.isPersistent, shared.watched[key] != nil else { return }
+        await shared.forget(site: site, key: key)
+    }
+
+    private func forget(site: String, key: String) async {
+        while restores.busy(key) {
+            await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+                afterRestore[key, default: []].append { ready.resume() }
+            }
+        }
+        generation[key, default: 0] += 1
+        forgetSaved(site: site, key: key)
+    }
+
+    /// SITE's session cookies out of KEY's saved file, the rest rewritten or
+    /// kept as it was. The caller has stopped restores and raised the
+    /// generation; the live cookies are its own to clear.
+    private func forgetSaved(site: String, key: String) {
+        guard let saved = written[key] ?? Self.read(key) else { return }
+        let kept = saved.cookies.filter { !SiteDataReload.includes($0.domain, in: site) }
+        if kept.isEmpty {
+            Self.remove(key)
+            written[key] = nil
+        } else if kept.count != saved.cookies.count {
+            let rest = SavedCookies(saved: saved.saved, cookies: kept)
+            written[key] = Self.write(rest, key) ? rest : nil
+        }
     }
 
     /// A deleted space's or profile's store, by its id, opened this run or not.
@@ -474,7 +540,7 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
     }
 
     private func save(_ key: String) async {
-        guard let store = watched[key] else { return }
+        guard !clearingSites.contains(key), let store = watched[key] else { return }
         let asked = generation[key, default: 0]
         let all = await store.httpCookieStore.allCookies()
         // Forgotten meanwhile: what was read is what was being cleared.
@@ -499,6 +565,9 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
             Self.remove(key)
             return
         }
+        // A site whose sign-in is shared with the profile's other spaces
+        // (SharedSignIns): what changed here follows to the rest.
+        SharedSignIns.read(all, in: store)
         let now = SavedCookies.keeping(all)
         if let before = written[key], before.same(as: now) { return }
         if now.cookies.isEmpty {
@@ -565,7 +634,8 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
     }
 
     private func bringBackIfRestarted(_ key: String, then go: @escaping @MainActor () -> Void) {
-        guard watched[key] != nil, restarted(key), let back = written[key]?.fresh(), !back.isEmpty else {
+        guard !clearingSites.contains(key), watched[key] != nil, restarted(key),
+              let back = written[key]?.fresh(), !back.isEmpty else {
             return whenRestored(key, go)
         }
         // What to set back, and the generation it belongs to, taken now:

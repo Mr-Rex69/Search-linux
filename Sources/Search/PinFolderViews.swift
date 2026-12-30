@@ -21,6 +21,7 @@ struct PinFolderHeading: View {
 
     @State private var draft = ""
     @State private var hovering = false
+    @State private var choosingColor = false
     @State private var spot = FolderPeek.Spot()
     @FocusState private var focused: Bool
 
@@ -42,9 +43,9 @@ struct PinFolderHeading: View {
         Group {
             if compact { short } else { long }
         }
-        .background(RoundedRectangle(cornerRadius: compact ? 6 : 9, style: .continuous)
+        .background(RoundedRectangle(cornerRadius: compact ? 6 : (prefs.usesArcSidebar ? 10 : 9), style: .continuous)
             .fill(target ? greys.wash : (hovering ? greys.hover : (compact ? greys.tile : .clear))))
-        .contentShape(RoundedRectangle(cornerRadius: compact ? 6 : 9, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: compact ? 6 : (prefs.usesArcSidebar ? 10 : 9), style: .continuous))
         .onTapGesture { if interactive && !editing { browser.togglePinFolder(folder.id) } }
         .onHover { on in
             hovering = interactive && on
@@ -55,7 +56,15 @@ struct PinFolderHeading: View {
         .background { if measured { FolderPeek.Holder(spot: spot) } }
         .onDisappear { if measured { FolderPeek.gone(folder.id, from: browser) } }
         .contextMenu { if interactive { menu } }
+        .popover(isPresented: $choosingColor,
+                 hangingFrom: prefs.sidePosition == .right ? .leading : .trailing) {
+            ColourSwatches(selected: folder.paletteIndex ?? 0) {
+                browser.setPinFolderColor(folder.id, to: $0)
+            }
+            .padding(16)
+        }
         .accessibilityLabel(folder.name)
+        .accessibilityValue(folder.paletteIndex.map { Spaces.colourNames[$0] } ?? "")
         .accessibilityHint(folder.collapsed ? "Folded folder" : "Folder")
     }
 
@@ -79,29 +88,46 @@ struct PinFolderHeading: View {
                 .padding(10)
                 .onAppear {
                     draft = folder.name
-                    DispatchQueue.main.async { focused = true }
                 }
         }
     }
 
     private var long: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "chevron.right")
-                .font(.system(size: prefs.roomyTabs ? 9.5 : 8.5, weight: .semibold))
-                .rotationEffect(.degrees(folder.collapsed ? 0 : 90))
-                .frame(width: 10)
-            HStack(spacing: 8) {
-                // The folder where a tab's icon is, as large; its name as a tab's title.
+        let arc = prefs.usesArcSidebar
+        return HStack(spacing: arc ? 10 : 6) {
+            if arc {
                 Image(systemName: glyph)
-                    .font(.system(size: mark * 0.8))
+                    .font(.system(size: mark * 0.85, weight: .medium))
+                    .foregroundStyle(folder.paletteIndex.map { Spaces.colours[$0] } ?? titleColour(hovering: hovering))
                     .frame(width: mark, height: mark)
                 if editing {
                     field
                 } else {
                     Text(folder.name)
                         .font(.system(size: prefs.sideTitle, weight: .medium))
+                        .foregroundStyle(titleColour(hovering: hovering))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                }
+            } else {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: prefs.roomyTabs ? 9.5 : 8.5, weight: .semibold))
+                    .rotationEffect(.degrees(folder.collapsed ? 0 : 90))
+                    .frame(width: 10)
+                HStack(spacing: 8) {
+                    // The folder where a tab's icon is, as large; its name as a tab's title.
+                    Image(systemName: glyph)
+                        .font(.system(size: mark * 0.8))
+                        .foregroundStyle(folder.paletteIndex.map { Spaces.colours[$0] } ?? titleColour(hovering: false))
+                        .frame(width: mark, height: mark)
+                    if editing {
+                        field
+                    } else {
+                        Text(folder.name)
+                            .font(.system(size: prefs.sideTitle, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -109,19 +135,22 @@ struct PinFolderHeading: View {
         .foregroundStyle(titleColour(hovering: false))
         .padding(.horizontal, 10)
         .padding(.leading, CGFloat(depth) * Self.indent)
+        .overlay(alignment: .leading) {
+            if arc, depth > 0 {
+                PinFolderIndentGuides(depth: depth, mark: mark)
+            }
+        }
         .frame(height: Self.height(prefs, compact: false))
         .frame(maxWidth: .infinity, alignment: .leading)
         .help(tip)
         .onChange(of: editing) { _, now in
             if now {
                 draft = folder.name
-                DispatchQueue.main.async { focused = true }
             }
         }
         .onAppear {
             if editing {
                 draft = folder.name
-                DispatchQueue.main.async { focused = true }
             }
         }
     }
@@ -143,6 +172,7 @@ struct PinFolderHeading: View {
     /// High contrast text, as a tab's title is.
     private func titleColour(hovering: Bool) -> Color {
         if prefs.highContrastText { return Palette.ink }
+        if prefs.usesArcSidebar { return hovering ? Palette.ink.opacity(0.92) : Palette.ink.opacity(0.76) }
         return hovering ? Palette.ink.opacity(0.7) : Palette.muted
     }
 
@@ -157,7 +187,7 @@ struct PinFolderHeading: View {
         TextField("Folder name", text: $draft)
             .textFieldStyle(.plain)
             .font(.system(size: prefs.sideTitle, weight: .medium))
-            .focused($focused)
+            .keepsNameKeys($focused, while: { editing }, end: commit)
             .onSubmit(commit)
             .onExitCommand { browser.editingPinFolder = nil }
     }
@@ -172,6 +202,7 @@ struct PinFolderHeading: View {
         let folders = browser.pinFolders
         Button("Rename Folder") { browser.editingPinFolder = folder.id }
         Button(folder.collapsed ? "Expand Folder" : "Collapse Folder") { browser.togglePinFolder(folder.id) }
+        Button("Colour…") { choosingColor = true }
         if folder.isLive {
             Button("Refresh") { LiveFolders.refresh(folder.id, in: browser.spaceID) }
         } else {
@@ -190,10 +221,100 @@ struct PinFolderHeading: View {
                     .disabled(folder.parent == entry.folder.id || !PinTree.canMove(folder.id, into: entry.folder.id, in: folders))
             }
         }
+        if browser.showsSpaces && browser.prefs.showsPinFolders {
+            Menu("Move Folder to Space") {
+                ForEach(browser.spaces.filter { $0.id != browser.spaceID }) { space in
+                    Button {
+                        browser.move(pinFolder: folder.id, toSpace: space.id)
+                    } label: {
+                        Label(space.name, systemImage: space.symbol)
+                    }
+                }
+                if browser.spaces.count > 1 { Divider() }
+                Button("New Space…") {
+                    browser.askForSpace { space in
+                        browser.move(pinFolder: folder.id, toSpace: space.id) {
+                            browser.switchSpace(to: space.id)
+                        }
+                    }
+                }
+            }
+            .help("Pages moved to a Space with different sign-ins reopen there.")
+        }
         Divider()
         Button("Delete Folder") { browser.deletePinFolder(folder.id) }
         if !folder.isLive && browser.hasPins(inFolder: folder.id) {
             Button("Delete Folder and Pins") { browser.deletePinFolder(folder.id, deletingPins: true) }
+        }
+    }
+}
+
+extension PinFolder {
+    /// An index from a newer palette stays in the file but draws as None.
+    var paletteIndex: Int? {
+        guard let color, color > 0, Spaces.colours.indices.contains(color) else { return nil }
+        return color
+    }
+}
+
+/// Subtle vertical indent lines drawn inside nested Arc-style pin folders.
+struct PinFolderIndentGuides: View {
+    let depth: Int
+    let mark: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            ForEach(0..<depth, id: \.self) { level in
+                Rectangle()
+                    .fill(Palette.hairline.opacity(0.7))
+                    .frame(width: 1)
+                    .padding(.leading, 10 + mark / 2 + CGFloat(level) * PinFolderHeading.indent)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// One piece of a folder's background. As in GroupBand, bridge the gap
+/// between rows without changing the size or hit area of any of them.
+struct PinFolderBand: Equatable {
+    let folder: UUID
+    let color: Int
+    let first: Bool
+    var last = true
+
+    /// Walk the visible rows once. A nested folder with a color of its
+    /// own replaces its parent's tint until the next sibling. Use depth
+    /// rather than parent IDs: a folded branch can still show its active pin.
+    static func pieces(_ lines: [PinRowLine]) -> [UUID: Self] {
+        var stack: [(depth: Int, folder: UUID, color: Int)] = []
+        var pieces: [UUID: Self] = [:]
+        var previous: UUID?
+        for line in lines {
+            while let top = stack.last, top.depth >= line.depth { stack.removeLast() }
+            if case .folder(let folder, let depth) = line, let color = folder.paletteIndex {
+                stack.append((depth, folder.id, color))
+            }
+            guard let top = stack.last else { previous = nil; continue }
+            let joins = previous.flatMap { pieces[$0]?.folder } == top.folder
+            if joins, let previous { pieces[previous]?.last = false }
+            pieces[line.id] = Self(folder: top.folder, color: top.color, first: !joins)
+            previous = line.id
+        }
+        return pieces
+    }
+
+    @ViewBuilder
+    func background(compact: Bool, dark: Bool, gap: CGFloat) -> some View {
+        if let opacity = Spaces.wash(color, dark: dark) {
+            let radius: CGFloat = compact ? 6 : 9
+            UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0,
+                                   bottomLeadingRadius: last ? radius : 0,
+                                   bottomTrailingRadius: last ? radius : 0,
+                                   topTrailingRadius: first ? radius : 0, style: .continuous)
+                .fill(Spaces.colours[color].opacity(opacity))
+                .padding(.bottom, last ? 0 : -gap)
+                .allowsHitTesting(false)
         }
     }
 }
@@ -264,18 +385,6 @@ enum PinFolderMenu {
             guard case .folder(let folder, let depth) = line else { return nil }
             return Entry(folder: folder, title: String(repeating: "    ", count: depth) + folder.name)
         }
-    }
-}
-
-/// Where a carried pin would go beside another: a thin line over or under
-/// that row.
-struct PinFolderMark: View {
-    var body: some View {
-        Capsule()
-            .fill(Color.accentColor)
-            .frame(height: 2)
-            .padding(.horizontal, 6)
-            .allowsHitTesting(false)
     }
 }
 

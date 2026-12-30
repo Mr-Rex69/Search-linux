@@ -113,7 +113,7 @@ enum PinPreview {
     private static func show(_ tab: Tab, in browser: Browser, anchor: NSView?) {
         let why = refusal(tab, in: browser, anchor: anchor)
         last = ["tab": tab.id.uuidString, "shown": why == nil, "why": why ?? "",
-                "unread": glance(tab) ?? "", "picture": tab.keptPicture != nil || !tab.asleep]
+                "unread": glance(tab) ?? "", "picture": !tab.asleep || tab.hasKeptPicture]
         guard why == nil else { return }
         if shownTab === tab, panel != nil { return }
         // The picture first, so the card comes in at its size: the one
@@ -142,7 +142,9 @@ enum PinPreview {
         shownFrom = square.window
         last["pictured"] = picture != nil
 
-        let card = PinPreviewCard(tab: tab, unread: glance(tab), picture: picture)
+        // A snapshot: the card is short-lived and sized once. Its tooltip is empty with this card on, so the meeting is said here.
+        let meeting = Meetings.shows(on: tab, in: browser) ? MeetingClock.shared.next?.label : nil
+        let card = PinPreviewCard(tab: tab, unread: glance(tab), picture: picture, meeting: meeting)
         let host = NSHostingView(rootView: card)
         host.sizingOptions = [.intrinsicContentSize]
         let size = host.fittingSize
@@ -181,13 +183,23 @@ enum PinPreview {
         }
         self.panel = panel
 
-        // Away at any click or key, and as Search goes to the back.
+        // Away at any click or key, and as Search goes to the back — save a
+        // press on a corner speaker, which is the tab's own button: the card
+        // is a glance the pointer hasn't left, not a menu the press dismisses.
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]) { event in
-            MainActor.assumeIsolated { hide() }
+            MainActor.assumeIsolated { if dismisses(event) { hide() } }
             return event
         }
         resign = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil,
                                                         queue: .main) { _ in MainActor.assumeIsolated { hide() } }
+    }
+
+    /// Whether a local event takes a shown card away. The monitor hands it
+    /// only the press, key and scroll kinds; a left press on a corner
+    /// speaker is the tab's own button, and the pointer is still on the tab,
+    /// so it leaves the glance up.
+    static func dismisses(_ event: NSEvent) -> Bool {
+        event.type != .leftMouseDown || CornerSpeaker.hovered.isEmpty
     }
 
     /// Whether a card hanging from `from` is the one that goes with `window`.
@@ -237,6 +249,8 @@ struct PinPreviewCard: View {
     let tab: Tab
     let unread: String?
     let picture: NSImage?
+    /// The next meeting on a calendar pin ("Team sync, in 5 min"), if one shows.
+    var meeting: String? = nil
 
     static let width: CGFloat = 260
 
@@ -255,6 +269,12 @@ struct PinPreviewCard: View {
                     .foregroundStyle(Palette.ink)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
+                if let meeting {
+                    Label(meeting, systemImage: "calendar")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                }
                 HStack(spacing: 6) {
                     if let host = tab.pageAddress.map(SiteCard.site) {
                         Text(host).lineLimit(1)

@@ -35,6 +35,17 @@ private func sameRouteIgnoringFragment(_ leftURL: URL, _ rightURL: URL) -> Bool 
         && left.percentEncodedQuery == right.percentEncodedQuery
 }
 
+/// A history read from the current store's file: reading it runs off the
+/// main queue, so wait for it to land before looking.
+@MainActor
+private func loadedHistory() -> History {
+    let before = ChangePublisher.sent
+    let history = History()
+    let deadline = Date().addingTimeInterval(5)
+    while ChangePublisher.sent == before, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    return history
+}
+
 @MainActor
 private func traces(_ history: History, host: String) -> [History.Trace] {
     history.everything().filter { $0.url.host()?.lowercased() == host.lowercased() }
@@ -131,7 +142,7 @@ private func testLegacyLoadRebuildsIdentityFromStoredURL() {
         fatalError("Could not seed legacy fixture: \(error)")
     }
 
-    let history = History()
+    let history = loadedHistory()
     let pages = traces(history, host: "legacy.example.test").filter { ["/A", "/a"].contains($0.url.path()) }
     let upper = pages.first { $0.url.path() == "/A" }
     let lower = pages.first { $0.url.path() == "/a" }
@@ -176,7 +187,7 @@ private func testRootCreditsKeepOriginAndDirectRootCountsOnce() {
     let normalizedHome = traces(canonical, host: "normalize.example.test").filter { $0.url.path() == "/" }
     Checks.expect(
         normalizedHome.count == 1 && normalizedHome.first?.count == 2
-            && normalizedHome.first?.key == "https://normalize.example.test/",
+            && normalizedHome.first?.key == "https://normalize.example.test",
         "scheme and host case plus an empty/root slash should normalize to one homepage identity"
     )
 }
@@ -261,7 +272,7 @@ private func testCredentialsNeverReachTheFile() {
     Store.use("legacy-credentials")
     let legacy = [LegacyVisit(url: "https://user:secret@oldcred.example.test/page", key: "oldcred.example.test/page", title: "Old", count: 4, last: Date())]
     do { try JSONEncoder().encode(legacy).write(to: Store.file("history.json")) } catch { fatalError("\(error)") }
-    let loaded = History()
+    let loaded = loadedHistory()
     Checks.expect(traces(loaded, host: "oldcred.example.test").first?.count == 4, "a legacy page kept with credentials should survive loading")
     // Written again at once, with nothing else visited.
     Checks.expect(!savedFile().contains("secret"), "a password kept by an older version should leave history.json as soon as it is loaded")
@@ -273,7 +284,7 @@ private func testCredentialsNeverReachTheFile() {
         LegacyVisit(url: "https://neg.example.test/", key: "neg.example.test", title: "Neg", count: -5, last: Date()),
     ]
     do { try JSONEncoder().encode(huge).write(to: Store.file("history.json")) } catch { fatalError("\(error)") }
-    let big = History()
+    let big = loadedHistory()
     big.record(url("https://big.example.test/"), title: "Big")
     Checks.expect(traces(big, host: "big.example.test").first?.count == History.mostVisits, "counts from a hand-edited file are held, added to without overflowing")
     Checks.expect(traces(big, host: "neg.example.test").first?.count == 0, "a negative count from a hand-edited file becomes none")
@@ -299,7 +310,7 @@ private func testLegacyCreditsMoveToTheOriginTheirPagesUsed() {
         LegacyVisit(url: "https://www.titled.example.test/x", key: "titled.example.test/x", title: "X", count: 2, last: now),
     ]
     do { try JSONEncoder().encode(legacy).write(to: Store.file("history.json")) } catch { fatalError("\(error)") }
-    let history = History()
+    let history = loadedHistory()
 
     let site = history.suggestions(for: "site.example", limit: 50).filter { $0.url.path() == "/" }
     Checks.expect(site.count == 1 && site.first?.url.host() == "www.site.example.test", "a legacy credit should move to the www its pages were on")
@@ -433,6 +444,36 @@ private func testTitlesPathsAndSlipsFillWhatTheAddressLeaves() {
     Checks.expect(github.contains { $0.key == "github.com" }, "a known site with a slip should be offered, got \(github.map(\.key))")
 }
 
+@MainActor
+private func testTrailingSlashIsOnePage() {
+    Store.use("trailing-slash")
+    let history = History()
+    for _ in 0..<7 { history.record(url("https://slash.example.test/team/api"), title: "api") }
+    for _ in 0..<6 { history.record(url("https://slash.example.test/team/api/"), title: "api") }
+    let pages = traces(history, host: "slash.example.test").filter { $0.url.path() != "/" }
+    Checks.expect(pages.count == 1 && pages.first?.count == 13, "a path with and without its trailing slash should be one entry, got \(pages.map(\.key))")
+    Checks.expect(pages.first?.key == "https://slash.example.test/team/api", "the identity should leave the trailing slash out")
+    Checks.expect(pages.first?.url.absoluteString == "https://slash.example.test/team/api/", "the page should keep the address last visited")
+    let rows = history.suggestions(for: "api", limit: 10).filter { $0.url.host() == "slash.example.test" && $0.url.path() != "/" }
+    Checks.expect(rows.count == 1, "one page should be one suggestion row, got \(rows.map(\.key))")
+    Checks.expect(History.identity(for: url("https://slash.example.test/")) == History.identity(for: url("https://slash.example.test")),
+                  "the home page with and without its slash is one page")
+    history.record(url("https://slash.example.test/team/api?tab=1"), title: "")
+    history.record(url("https://slash.example.test/team/api/?tab=1"), title: "")
+    Checks.expect(traces(history, host: "slash.example.test").filter { $0.url.query() == "tab=1" }.count == 1, "the slash before a query is dropped too")
+
+    Store.use("legacy-trailing-slash")
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+    let legacy = [
+        LegacyVisit(url: "https://oldslash.example.test/team/api", key: "https://oldslash.example.test/team/api", title: "Repo", count: 7, last: now),
+        LegacyVisit(url: "https://oldslash.example.test/team/api/", key: "https://oldslash.example.test/team/api/", title: "", count: 6, last: now.addingTimeInterval(1)),
+    ]
+    do { try JSONEncoder().encode(legacy).write(to: Store.file("history.json")) } catch { fatalError("\(error)") }
+    let loaded = traces(loadedHistory(), host: "oldslash.example.test").filter { $0.url.path() != "/" }
+    Checks.expect(loaded.count == 1 && loaded.first?.count == 13 && loaded.first?.title == "Repo",
+                  "an older file with both spellings should merge them on load, got \(loaded.map { ($0.key, $0.count) })")
+}
+
 /// A title that keeps changing — an inbox counting its mail — waits for the
 /// next write instead of making one; the first title a page lands with doesn't.
 @MainActor
@@ -458,6 +499,90 @@ private func testTitleChurnWaitsForTheNextWrite() {
     Checks.expect(quit.contains("(3) Inbox"), "quitting should write the latest title")
 }
 
+@MainActor
+private func testEverythingMatchesTitleOrAddress() {
+    Store.use("everything-matching")
+    let history = History()
+    let page = url("https://docs.example.test/q3")
+    history.record(page, title: "Weekly Report")
+    history.record(url("https://travel.example.test/trip"), title: "Straße nach İstanbul")
+    func titles(_ typed: String) -> [String] { history.everything(matching: typed).map(\.title) }
+
+    Checks.expect(titles("REPORT") == ["Weekly Report"], "a title should match whatever its case, got \(titles("REPORT"))")
+    Checks.expect(titles("docs.example") == ["Weekly Report"], "the address should match, got \(titles("docs.example"))")
+    Checks.expect(titles("report docs").isEmpty, "the end of a title and the start of its address are not one match")
+    Checks.expect(titles("İstanbul").count == 1 && titles("straße").count == 1, "a title that lowercases to other bytes should match")
+
+    history.retitle(page, "Monthly Summary")
+    Checks.expect(titles("summary") == ["Monthly Summary"] && titles("weekly").isEmpty, "a new title should replace the old one")
+}
+
+@MainActor
+private func testTraceAtAnAddressAndForgettingABatch() {
+    Store.use("trace-at")
+    let history = loadedHistory()
+    history.record(url("https://docs.example.test/q3#notes"), title: "Report")
+    let stored = history.everything().first { $0.title == "Report" }?.url.absoluteString ?? ""
+    Checks.expect(history.trace(at: stored)?.title == "Report", "the address as kept should find its page")
+    Checks.expect(history.trace(at: "https://DOCS.example.test/q3") == nil, "another spelling of it should not, as before")
+    Checks.expect(history.trace(at: "https://docs.example.test/") == nil, "a front door with no title is not listed, so not found")
+    Checks.expect(history.trace(at: "https://other.example.test/") == nil, "a page never visited is not found")
+
+    func filled(_ name: String) -> History {
+        Store.use(name)
+        // Read first: a page forgotten while the file is still being read
+        // leaves its front door for the read to settle.
+        let made = loadedHistory()
+        made.record(url("https://site.example.test/a"), title: "A")
+        made.record(url("https://site.example.test/b"), title: "B")
+        made.record(url("https://kept.example.test/c"), title: "C")
+        return made
+    }
+    let doomed: Set<String> = ["https://site.example.test/a", "https://site.example.test/b"]
+    let oneByOne = filled("forget-one-by-one"), batch = filled("forget-batch")
+    for key in doomed { oneByOne.forget(key) }
+    batch.forget(keys: doomed)
+    let left = { (h: History) in h.suggestions(for: "site", limit: 5).map(\.key) + h.everything().map(\.key) }
+    Checks.expect(left(oneByOne) == left(batch), "a batch should leave what one by one leaves, got \(left(batch)) and \(left(oneByOne))")
+    Checks.expect(!batch.suggestions(for: "site", limit: 5).contains { $0.kind == .visited }, "the front door those pages credited should go with them")
+}
+
+/// chrome.history.deleteUrl and deleteRange: nothing they name stays, listed or not.
+@MainActor
+private func testForgettingWhatTheListLeavesOut() {
+    let asked = ["https://a.example.test/x?q=a|b", "https://a.example.test/[x]", "https://a.example.test/100%", "https://m\u{fc}nchen.example.test/a#x",
+                 "https://A.example.test:443/b/", "https://a.example.test/c#one"]
+    Store.use("forget-at")
+    let history = loadedHistory()
+    for address in asked { history.record(url(address), title: "Page") }
+    for trace in history.everything() {
+        Checks.expect(history.trace(at: trace.url.absoluteString) == trace, "a page should be found at the address it is listed at: \(trace.url)")
+    }
+    for trace in history.everything() { history.forget(at: trace.url.absoluteString) }
+    Checks.expect(history.everything().isEmpty, "every listed address should be forgotten, left \(history.everything().map(\.key))")
+    Checks.expect(history.suggestions(for: "example.test", limit: 9).allSatisfy { $0.kind != .visited }, "and their front doors with them")
+
+    history.record(url("https://site.example.test/p#one"), title: "P")
+    history.forget(at: "https://site.example.test/p#two")
+    Checks.expect(history.everything().isEmpty, "a page is kept once for every section, so any of them forgets it")
+
+    // A front door visited, forgotten before its title came.
+    history.record(url("https://door.example.test/"), title: "")
+    history.forget(at: "https://door.example.test/")
+    Checks.expect(history.suggestions(for: "door", limit: 5).allSatisfy { $0.kind != .visited }, "a hidden front door should go by its address")
+
+    let then = Date(timeIntervalSinceNow: -7200), before = Date(timeIntervalSinceNow: -90_000)
+    history.record(url("https://old.example.test/kept"), title: "Kept", at: before)
+    history.record(url("https://door.example.test/"), title: "", at: then)
+    history.record(url("https://range.example.test/p"), title: "P", at: then)
+    history.forget(from: then.addingTimeInterval(-60), to: then.addingTimeInterval(60))
+    Checks.expect(history.everything().map(\.title) == ["Kept"], "a range should leave only what is outside it")
+    for gone in ["door", "range"] {
+        Checks.expect(history.suggestions(for: gone, limit: 5).allSatisfy { $0.kind != .visited }, "\(gone) should not be offered after its range went")
+    }
+    Checks.expect(history.suggestions(for: "old", limit: 5).contains { $0.kind == .visited }, "a page outside the range stays offered")
+}
+
 @main
 private struct HistoryRegression {
     @MainActor
@@ -473,6 +598,10 @@ private struct HistoryRegression {
         testCompletionFinishesWWWSitesWithoutTheirWWW()
         testTitlesPathsAndSlipsFillWhatTheAddressLeaves()
         testTitleChurnWaitsForTheNextWrite()
+        testTrailingSlashIsOnePage()
+        testEverythingMatchesTitleOrAddress()
+        testTraceAtAnAddressAndForgettingABatch()
+        testForgettingWhatTheListLeavesOut()
 
         guard Checks.failures.isEmpty else {
             fputs("\(Checks.failures.count) History regression assertion(s) failed.\n", stderr)

@@ -83,6 +83,10 @@ enum WhatsNew {
         Toggle(title: "AI on pages", detail: "Summarize a page or ask about it. Choose where it runs in Settings › AI.",
                since: "1.0.5", get: { $0.ai }, set: { $0.ai = $1 }),
     ] : []) + [
+        Toggle(title: "Open pins stay under a folded folder", detail: "Its pages you have open stay listed under its heading, as in Arc, until ⌘W.",
+               since: "1.0.30", get: { $0.folderKeepsOpen }, set: { $0.folderKeepsOpen = $1 },
+               shown: { $0.sidebar && $0.listsPins }, settingsID: "pins.folderKeepsOpen"),
+
         Toggle(title: "⌘T opens after current too", detail: "With New tab position on After current, ⌘T's new tab goes right after the tab you're on.",
                since: "1.0.27", get: { $0.newTabAfterCurrent }, set: { $0.newTabAfterCurrent = $1 },
                shown: { $0.newTabPlace == .next }, settingsID: "tabs.newAfterCurrent"),
@@ -168,7 +172,7 @@ enum WhatsNew {
         Toggle(title: "Animate downloads", detail: "A new download glides into the downloads button, and a check shows once it's in.",
                since: "1.0.22", get: { $0.animatesDownloads }, set: { $0.animatesDownloads = $1 }),
 
-        Toggle(title: "Double click to rename", detail: "Click on the tab you're on to rename it, as Rename in its menu does, instead of editing its address.",
+        Toggle(title: "Double click to rename", detail: "Double-click a tab to rename it, as Rename in its menu does; a click on the tab you're on still edits its address.",
                since: "1.0.22", get: { $0.tabClickRenames }, set: { $0.tabClickRenames = $1 },
                shown: { !$0.iconColumn }),
 
@@ -186,7 +190,7 @@ enum WhatsNew {
 
         Toggle(title: "Clicking the tab you're on keeps its name", detail: "With the address bar always shown, the address is edited there or with ⌘L.",
                since: "1.0.20", get: { $0.tabClickKeepsName }, set: { $0.tabClickKeepsName = $1 },
-               shown: { $0.addressLine && !$0.iconColumn && !$0.tabClickRenames }),
+               shown: { $0.addressLine && !$0.iconColumn }),
 
         Toggle(title: "Fade scroll bars", detail: "Thin bars over the page that come up as it scrolls and fade when it stops, even with a mouse.",
                since: "1.0.20", get: { $0.scrollbarsFade }, set: { $0.scrollbarsFade = $1 }),
@@ -309,6 +313,112 @@ enum WhatsNew {
 
     /// Newest first. A release fills in its counts, settings and lines.
     static let releases: [Release] = [
+        Release(version: "1.0.31", changes: 29, fixes: 79,
+                settings: [ScrolledPast.key, "translate.automatic", PageLimit.key, "sidebar.expandPlayers",
+                           "bookmarks.side.reuse", "tabs.newRowTop", "window.glass.dark", "pages.bounce",
+                           "tabs.closeAfterApp", "panel.keeps", "spaces.buttons.everyProfile",
+                           "sidebar.liveReflow", "scripting.setURL"],
+                lines: [
+                    "Keeper and Google Sheets work again.",
+                    "Busy tabs in the background cost far less.",
+                    "A video can float when you scroll past it, off until you turn it on.",
+                    "A page cut off by a weak connection tries again by itself.",
+                ],
+                highlights: [
+                    Highlight(symbol: "puzzlepiece.extension", title: "Keeper and Google Sheets",
+                              text: "Keeper fills in on websites again, and Google Sheets saves what you type in a cell."),
+                    Highlight(symbol: "gauge.with.dots.needle.33percent", title: "Lighter with many tabs",
+                              text: "Tabs in the background that keep changing cost Search far less, and switching tabs takes less work."),
+                    Highlight(symbol: "pip", title: "Videos that follow you down",
+                              text: "Off until you turn it on: scroll past a playing video and it floats, then goes back when you return."),
+                    Highlight(symbol: "wifi.exclamationmark", title: "Weak connections",
+                              text: "A page cut off before it came is tried again by itself, and loads once the network is back."),
+                    Highlight(symbol: "arrow.down.circle", title: "Open a download",
+                              text: "A finished download has Open beside Show in Finder."),
+                    Highlight(symbol: "heart", title: "Thanks",
+                              text: "To everyone who wrote in and sent a fix: 79 of them are in this update."),
+                ]),
+        Release(version: "1.0.30", changes: 69, fixes: 155,
+                settings: ["sidebar.arc", "fullscreen.inWindow", "links.peek.mission", "passwords.generate",
+                           "address.pageColour", "sidebar.spotify", "tabs.outPinless", "tabs.numberStays",
+                           "sidebar.icons.crossEvery", "extensions.atTop", "address.panelBeside", "sites.midi"],
+                lines: [
+                    "An Arc-style sidebar, off until you turn it on.",
+                    "Your own sites in View › Side Panel.",
+                    "History › Select removes several pages at once.",
+                    "Search opens again on macOS 15.0.",
+                ],
+                highlights: [
+                    Highlight(symbol: "sidebar.left", title: "Arc-style sidebar",
+                              text: "Off until you turn it on in Settings › Appearance: airier pins, a raised tab and Arc's address pill."),
+                    Highlight(symbol: "rectangle.righthalf.inset.filled", title: "Your sites in the side panel",
+                              text: "Keep This Page in Side Panel adds the site you're on beside Claude, ChatGPT, Gemini and Perplexity."),
+                    Highlight(symbol: "macwindow", title: "Full screen in this window",
+                              text: "Off until you turn it on: a video going full screen stays in Search's window, on the desktop you are on, as in Chrome."),
+                    Highlight(symbol: "clock.arrow.circlepath", title: "History › Select",
+                              text: "Pick several pages, or a range, and remove them together."),
+                    Highlight(symbol: "checkmark.shield", title: "Back on macOS 15.0",
+                              text: "Search opens again on macOS 15.0, and wallet extensions such as MetaMask connect again."),
+                    Highlight(symbol: "heart", title: "Thanks",
+                              text: "To everyone who wrote in and sent a fix: 155 of them are in this update."),
+                ]),
+        Release(version: "1.0.29", changes: 0, fixes: 3,
+                settings: [],
+                lines: [
+                    "The bookmarks bar is under the tabs across the top again.",
+                    "With only the site in the address bar, the site stays in the middle.",
+                ],
+                highlights: [
+                    Highlight(symbol: "bookmark", title: "Bookmarks bar back in place",
+                              text: "With the tabs across the top, the bookmarks bar sits under them again instead of covering them."),
+                    Highlight(symbol: "macwindow", title: "In full screen too",
+                              text: "The tabs and the window's buttons stay clickable, in a window and in full screen."),
+                    Highlight(symbol: "text.aligncenter", title: "The site stays centred",
+                              text: "With Show only the site in the address bar, the site no longer slides right or gets cut off."),
+                    Highlight(symbol: "heart", title: "Thanks",
+                              text: "To everyone who wrote in about the bookmarks bar and sent a fix."),
+                ]),
+        Release(version: "1.0.28", changes: 5, fixes: 3,
+                settings: ["tabs.closeGroupedTabs"],
+                lines: [
+                    "Search opens again on macOS 14 Sonoma.",
+                    "⌘Return in ⌘T's field opens exactly what you typed.",
+                    "View › Clear Site Data and Reload… clears the site you're on, after asking.",
+                    "The + after the last space's button can be turned off.",
+                ],
+                highlights: [
+                    Highlight(symbol: "checkmark.shield", title: "Back on macOS 14",
+                              text: "Search opens again on macOS 14 Sonoma, where 1.0.25 to 1.0.27 stopped at launch."),
+                    Highlight(symbol: "arrow.clockwise", title: "Clear Site Data and Reload",
+                              text: "In the View menu: the site's cookies, storage and cache, after asking."),
+                    Highlight(symbol: "return", title: "Exactly what you typed",
+                              text: "⌘Return in ⌘T's field opens your address or search as typed, in a new tab."),
+                    Highlight(symbol: "square.stack", title: "One ⌘W for a group",
+                              text: "Off until you turn it on in Settings › Tabs: ⌘W closes grouped tabs in one press."),
+                ]),
+        Release(version: "1.0.27", changes: 34, fixes: 47,
+                settings: ["address.siteOnly", "address.paneToolbars", "address.floatingOnCommand", "address.floatingOnClick",
+                           "tabs.newAfterCurrent", "tabs.livePages", "spaces.heading", "spaces.wrap", "motion.snappySpaces",
+                           "keys.singleNavigation", "tabs.pullRequestStatus", "markdown.local"],
+                lines: [
+                    "Split View stacks pages one above the other too, up to four in any mix, as in Arc.",
+                    "View › Show Toolbar puts the address above the page.",
+                    "A + after the last space's button makes a new space, and a space's sign-ins can change after it is made.",
+                    "Auto-play offers Safari's three choices, and pop-unders are refused with Block Ads and Trackers on.",
+                    "File › Export History…, and Clear History… for a time range.",
+                ],
+                highlights: [
+                    Highlight(symbol: "rectangle.split.2x2", title: "Split View as in Arc",
+                              text: "Drop a tab on a page's top or bottom edge to stack them, up to four pages in any mix."),
+                    Highlight(symbol: "menubar.rectangle", title: "An address bar above the page",
+                              text: "View › Show Toolbar, with only the site shown and a toolbar on each page of a split if you like."),
+                    Highlight(symbol: "play.rectangle", title: "Auto-play as in Safari",
+                              text: "Allow All, Stop Media with Sound or Never, in Settings › General."),
+                    Highlight(symbol: "hand.raised", title: "No more pop-unders",
+                              text: "With Block Ads and Trackers on, a first click no longer opens an ad in a new tab."),
+                    Highlight(symbol: "puzzlepiece.extension", title: "Extensions keep up",
+                              text: "LastPass and Proton Pass stay signed in, and All sites no longer runs scripts many times over."),
+                ]),
         Release(version: "1.0.26", changes: 8, fixes: 16,
                 settings: ["spaces.dots", "tabs.sleep.dimWaitingPins"],
                 lines: [
@@ -560,6 +670,101 @@ enum WhatsNew {
 
     /// Newest first.
     static let notes: [Notes] = [
+        Notes(
+            version: "1.0.31", date: "28 December 2026",
+            headline: "Keeper and Google Sheets work again, busy tabs cost far less, and your fixes.",
+            new: [
+                "A video that floats when you scroll past it, pages translated by themselves and a limit on the memory of open pages, off until you turn them on.",
+                "Open on a finished download, and a key for the Extensions list.",
+                "A line to drag through a floating video.",
+                "Toggle Dark Mode in the View menu.",
+            ],
+            better: [
+                "Less work for tabs that keep changing in the background, and for switching between many tabs.",
+                "Tab icons that come as soon as the page names them.",
+                "Split View opens and closes in one smooth move.",
+            ],
+            fixed: [
+                "Keeper missing on websites since 1.0.30, and an error after every cell in Google Sheets.",
+                "Search closing when a coding agent hung up before its answer.",
+                "Bookmarks replaced by an old list from another device.",
+                "Emails written on darkened pages going out in pale text.",
+            ]
+        ),
+        Notes(
+            version: "1.0.30", date: "21 December 2026",
+            headline: "An Arc-style sidebar, full screen in the window, your own sites in the side panel, and your fixes.",
+            new: [
+                "The Arc-style sidebar with Arc's address pill, off until you turn it on.",
+                "Full screen in this window, Mission Control for peeks and the address bar in the page's colour, off until you turn them on.",
+                "Your own sites in View › Side Panel, and a toolbar for the page beside it.",
+                "History › Select, to remove several pages at once.",
+            ],
+            better: [
+                "A redone Developer Mode bar, and an error page of its own for a page that never came.",
+                "Less work and memory for the column with many tabs, groups and spaces.",
+            ],
+            fixed: [
+                "Search stopping as it opened on macOS 15.0.",
+                "Wallet extensions such as MetaMask not connecting on some sites.",
+                "An extension's background staying stuck after it died.",
+                "Search quitting when a page's file chooser went away without an answer.",
+            ]
+        ),
+        Notes(
+            version: "1.0.29", date: "13 December 2026",
+            headline: "The bookmarks bar back under the tabs across the top.",
+            new: [],
+            better: [],
+            fixed: [
+                "The bookmarks bar covering the tabs across the top and the window's buttons since 1.0.27.",
+                "With only the site in the address bar, the site pushed right and cut off at the bar's end.",
+            ]
+        ),
+        Notes(
+            version: "1.0.28", date: "9 December 2026",
+            headline: "Search opens again on macOS 14 Sonoma, and your fixes.",
+            new: [
+                "⌘Return in ⌘T's field opens exactly what you typed, and the empty floating ⌘T menu starts on Open Blank Tab.",
+                "View › Clear Site Data and Reload… clears the site you're on, after asking.",
+                "⌘W closing grouped tabs in one press, off until you turn it on.",
+            ],
+            better: [
+                "The + after the last space's button can be turned off.",
+            ],
+            fixed: [
+                "Search stopping at launch on macOS 14 Sonoma since 1.0.25.",
+                "⇧⌘B bookmarking the page under ⌘T's field instead of the address typed in it.",
+                "Tab numbers covering pinned icons while you take a screenshot.",
+            ]
+        ),
+        Notes(
+            version: "1.0.27", date: "9 December 2026",
+            headline: "Split View laid out as in Arc, an address bar above the page, and your fixes.",
+            new: [
+                "Split View stacks pages one above the other too, up to four in any mix.",
+                "View › Show Toolbar puts the address above the page, with only the site and a toolbar on each page of a split if you like.",
+                "A + after the last space's button makes a new space, and a space's sign-ins can change after it is made.",
+                "Auto-play offers Safari's three choices, and pop-unders are refused with Block Ads and Trackers on.",
+                "File › Export History…, Clear History… for a time range, Bookmark All Tabs… and New Bookmark… for an address you type.",
+                "⌘T after the tab you're on, one live page across windows, wrapping spaces, single-key navigation and more, each off until you turn it on.",
+            ],
+            better: [
+                "Reload Page reloads every tab you picked, and Google Meet's mini window has Back to tab.",
+                "Several coding agents can use Search at once.",
+                "The window no longer lags as it zooms or goes full screen, and a swipe between spaces carries their colours with it.",
+            ],
+            fixed: [
+                "Bookmark names emptied by opening the bookmark list.",
+                "An extension set to All sites running its scripts many times over.",
+                "LastPass and Proton Pass losing their sign-in.",
+                "Developer Tools Full quitting Search on very large numbers, and an extension's shortcut stopping Search at launch.",
+                "YouTube staying black where an ad was taken out.",
+                "Google Sheets refusing edits with dark pages on.",
+                "iCloud sync deleting a space made on the other Mac.",
+                "A pinned Gmail showing another profile's unread count.",
+            ]
+        ),
         Notes(
             version: "1.0.26", date: "6 December 2026",
             headline: "No more quitting on macOS 15, and your fixes.",

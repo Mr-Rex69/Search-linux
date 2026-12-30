@@ -7,9 +7,10 @@ import SwiftUI
 // in the column and in the bar across the top alike — whether the connection
 // is private, and the few things that belong to the page (copy its address,
 // print it, its zoom, whether the blocker works there, whether it may play
-// sound by itself, whether its videos float out). Right-click › Site
-// Information… opens the same. It goes as soon as you type, when the
-// address is left, or when one of its lines is used.
+// sound by itself, whether its videos float out), and, with spaces on,
+// whether its sign-in is shared with the profile's signed-out spaces.
+// Right-click › Site Information… opens the same. It goes as soon as you
+// type, when the address is left, or when one of its lines is used.
 // From #56, whose bar it came with; the bar itself stayed out, since Search
 // has the column or the strip, never a second row over the page.
 
@@ -22,6 +23,11 @@ enum SiteCardPanel {
     private static var resign: Any?
 
     static var isShown: Bool { panel != nil }
+
+    /// Whether the card is up in `window`: the folded column holds itself
+    /// out while the card hangs from one of its squares (see Fold.holding).
+    static func isShown(in window: NSWindow?) -> Bool { panel?.parent === window }
+
     /// The tab the card that is up is about.
     private(set) static weak var shownTab: Tab?
 
@@ -80,7 +86,13 @@ enum SiteCardPanel {
         /// A pinned row rather than a square.
         var row = false
         @State private var me = UUID()
-        @State private var frame = CGRect.zero
+        @State private var registered: Tab.ID?
+
+        // A space can put a different tab at exactly the same place.
+        private struct Position: Equatable {
+            let id: Tab.ID
+            let frame: CGRect
+        }
 
         private func put(_ id: Tab.ID, _ place: (frame: CGRect, owner: UUID)?) {
             if row { rows[id] = place } else { squares[id] = place }
@@ -90,23 +102,22 @@ enum SiteCardPanel {
             row ? rows[id] : squares[id]
         }
 
+        private func update(_ position: Position?) {
+            if registered != position?.id {
+                if let registered, placed(registered)?.owner == me { put(registered, nil) }
+                registered = position?.id
+            }
+            if let position { put(position.id, (position.frame, me)) }
+        }
+
         func body(content: Content) -> some View {
             content
-                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { now in
-                    frame = now
-                    if on { put(id, (now, me)) }
-                }
-                .onChange(of: on) { _, on in
-                    if on { put(id, (frame, me)) } else if placed(id)?.owner == me { put(id, nil) }
-                }
-                // Another tab come into this square (Browser.rowKey).
-                .onChange(of: id) { was, now in
-                    if on, let seen = placed(was), seen.owner == me {
-                        put(was, nil)
-                        put(now, seen)
-                    }
-                }
-                .onDisappear { if placed(id)?.owner == me { put(id, nil) } }
+                // With tab previews off, a loose row has no card. Reading
+                // its global frame would track every step of the scroll.
+                .onGeometryChange(for: Position?.self) { [on, id] proxy in
+                    on ? Position(id: id, frame: proxy.frame(in: .global)) : nil
+                } action: { update($0) }
+                .onDisappear { update(nil) }
         }
     }
 
@@ -148,15 +159,13 @@ enum SiteCardPanel {
     /// the browser's edit rather than any one field, and stands under the one
     /// with the caret.
     private static weak var anchor: NSView?
-    private static var watching: [ObjectIdentifier: AnyCancellable] = [:]
     /// The address as the edit began with it.
     private static var original: String?
 
     static func follow(_ browser: Browser, anchor field: NSView) {
         anchor = field
-        let key = ObjectIdentifier(browser)
-        guard watching[key] == nil else { return }
-        watching[key] = browser.$editingTab.combineLatest(browser.$tabDraft)
+        guard browser.siteCardWatch == nil else { return }
+        browser.siteCardWatch = browser.$editingTab.combineLatest(browser.$tabDraft)
             .receive(on: DispatchQueue.main)
             .sink { [weak browser] editing, draft in
                 MainActor.assumeIsolated {
@@ -442,6 +451,7 @@ struct SiteCard: View {
             Row("Print…", keys: ShortcutStore.shared.key(for: "file.print")?.display ?? "") { after { browser.printPage() } }
             zoom
             blocker
+            signIns
             if let url = tab.pageAddress, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                 Row("Site Permissions", submenu: true) { showingPermissions = true }
             }
@@ -521,7 +531,7 @@ struct SiteCard: View {
     /// from any site since idea 1248), with one of Settings › General's
     /// Float the video switches on, and not in a private tab.
     @ViewBuilder private var grounded: some View {
-        if !tab.shy, browser.prefs.floatsOnLeave || browser.prefs.floatsAway,
+        if !tab.shy, browser.prefs.floatsOnLeave || browser.prefs.floatsAway || browser.prefs.floatsScrolled,
            let url = tab.pageAddress, ["http", "https"].contains(url.scheme?.lowercased()),
            Players.knows(url) || tab.playingVideo || tab.noisy, let host = url.host() {
             Ground(host: host)
@@ -553,6 +563,68 @@ struct SiteCard: View {
               let url = tab.pageAddress, ["http", "https"].contains(url.scheme?.lowercased())
         else { return nil }
         return browser.curtain.host(of: url)
+    }
+
+    /// Sharing this site's sign-in with the profile's signed-out spaces
+    /// (SharedSignIns.swift). Only when spaces are on and one has its own
+    /// cookies: with every space signed in alike there is nothing to share
+    /// into, and a private tab remembers nothing.
+    @ViewBuilder private var signIns: some View {
+        if !tab.shy, browser.prefs.usesSpaces, browser.spaces.count > 1,
+           browser.spaces.contains(where: { Spaces.ownsStore($0.id) }),
+           let site = SharedSignIns.site(of: tab.pageAddress) {
+            ShareSignIn(site: site, browser: browser, tab: tab)
+        }
+    }
+
+    /// Its line: on, this site's sign-in is kept in step with every space's;
+    /// off, it is this space's alone. Turning it on takes the sign-in in
+    /// front, or the first one another space has, and writes it to the rest.
+    private struct ShareSignIn: View {
+        let site: String
+        let browser: Browser
+        let tab: Tab
+        @State private var on: Bool
+
+        init(site: String, browser: Browser, tab: Tab) {
+            self.site = site
+            self.browser = browser
+            self.tab = tab
+            _on = State(initialValue: SharedSignIns.isShared(site, of: browser.profileID))
+        }
+
+        var body: some View {
+            HStack(spacing: 0) {
+                Text("Share This Sign-In")
+                    .font(MenuMetrics.font)
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .fixedSize()
+                Spacer(minLength: 24)
+                Switch(on: Binding(
+                    get: { on },
+                    set: { value in
+                        if value {
+                            on = true
+                            SharedSignIns.share(site, from: tab.store, profile: browser.profileID)
+                        } else {
+                            SharedSignIns.askToUnshare(site, of: browser.profileID,
+                                                       preferring: browser.spaceID)
+                        }
+                    }
+                ))
+            }
+            .padding(.leading, MenuMetrics.text)
+            .padding(.trailing, MenuMetrics.trailing)
+            .frame(height: MenuMetrics.row)
+            .help("Signed-out spaces will use this site's sign-in. Signing in or out here changes it everywhere. Storage other than cookies stays in each space.")
+            .onReceive(NotificationCenter.default.publisher(for: SharedSignIns.changed)) { note in
+                guard (note.object as? UUID) == browser.profileID else { return }
+                on = SharedSignIns.isShared(site, of: browser.profileID)
+            }
+            .onChange(of: site) { _, site in
+                on = SharedSignIns.isShared(site, of: browser.profileID)
+            }
+        }
     }
 
     /// Whether the site may play sound by itself (see Autoplay), a switch at
@@ -724,6 +796,27 @@ struct SiteCard: View {
         @ObservedObject private var mode = DevMode.shared
 
         var body: some View {
+            developer
+            if mode.offersReach(tab.pageAddress, shy: tab.shy) { reach }
+        }
+
+        /// The site's requests to a server on this Mac (LocalServers.swift).
+        private var reach: some View {
+            HStack(spacing: 0) {
+                Text("Reach Servers on This Mac")
+                    .font(MenuMetrics.font)
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .fixedSize()
+                Spacer(minLength: 24)
+                Switch(on: Binding(get: { mode.reachesLocal(tab.pageAddress, shy: tab.shy) }, set: { mode.setReachesLocal($0, for: tab) }))
+            }
+            .padding(.leading, MenuMetrics.text)
+            .padding(.trailing, MenuMetrics.trailing)
+            .frame(height: MenuMetrics.row)
+            .help("Lets this site talk to servers running on your Mac, at localhost or 127.0.0.1. Turn it on only for a site you trust; the page reloads")
+        }
+
+        private var developer: some View {
             HStack(spacing: 0) {
                 Text("Developer Mode")
                     .font(MenuMetrics.font)

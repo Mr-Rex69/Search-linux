@@ -7,7 +7,7 @@ import WebKit
 // reads navigator.globalPrivacyControl finds it true. It is how a browser
 // says you don't want your data sold or shared, and some laws (California's,
 // Colorado's) make a site honour it. WebKit has it from macOS 27, per
-// navigation, set in Browser's policy decision. Reached by selector, so
+// navigation, set in the page's policy decision. Reached by selector, so
 // Search builds against an SDK without it; on a WebKit without it there is
 // nothing to set, nothing is sent and the switch isn't shown.
 //
@@ -24,10 +24,9 @@ import WebKit
 // Both on unless turned off in Settings › Privacy. A private tab always
 // has both, as in Safari's Private Browsing.
 //
-// Pages made through a Tab follow a switch from their next load. The side
-// panel's get the click-ID flag and GPC when they are made, from
-// Web.configuration, and keep them until they are made again; an
-// extension's offscreen documents get neither.
+// Tabs and website side panels follow the GPC switch from their next load.
+// The side panel's click-ID flag comes from Web.configuration when its
+// view is made; an extension's offscreen documents get neither.
 
 /// Settings › Privacy › Tell sites not to sell or share your data.
 enum PrivacySignal {
@@ -36,14 +35,13 @@ enum PrivacySignal {
     /// Whether this Mac's WebKit can send it at all: the setter is there.
     static let possible = WKWebpagePreferences.instancesRespond(to: setter)
 
-    /// For one navigation, from Browser's policy decision, so a switch
-    /// moved in Settings reaches open tabs from their next load.
+    /// For one navigation, from the page's policy decision, so a switch
+    /// moved in Settings reaches open tabs and website panels from their next load.
     @MainActor static func apply(to preferences: WKWebpagePreferences, shy: Bool) {
         set(on || shy, in: preferences)
     }
 
-    /// What a view starts with, for pages whose navigations aren't decided
-    /// by a Browser (the side panel's).
+    /// What a view starts with, before its first navigation is decided.
     @MainActor static func apply(to configuration: WKWebViewConfiguration, shy: Bool) {
         set(on || shy, in: configuration.defaultWebpagePreferences)
     }
@@ -153,5 +151,25 @@ enum HTTPSFirst {
         // An IP address, v4 or v6: no certificate would name it.
         if host.contains(":") || host.allSatisfy({ $0.isNumber || $0 == "." }) { return true }
         return !host.contains(".")
+    }
+}
+
+/// An address typed as a bare name goes to https:// (Address.url). Where the
+/// site has nothing working there, a TLS handshake that fails outright or a
+/// refused connection, it is tried once over http://, as Chrome does for a
+/// typed address and as WebKit's own fallback does for a link with Try
+/// HTTPS first (#2618). Only the very address the field guessed, on the load
+/// it started: a certificate that can't be trusted keeps its own warning
+/// with Continue Anyway, and a link or bookmark to https:// never falls back.
+enum HTTPSGuess {
+    static func fallback(failing: URL?, guess: URL, domain: String, code: Int) -> URL? {
+        guard domain == NSURLErrorDomain,
+              [NSURLErrorSecureConnectionFailed, NSURLErrorCannotConnectToHost].contains(code),
+              let failing, failing.scheme?.lowercased() == "https", guess.scheme?.lowercased() == "https",
+              failing.host()?.lowercased() == guess.host()?.lowercased(),
+              failing.port == guess.port,
+              var parts = URLComponents(url: failing, resolvingAgainstBaseURL: false) else { return nil }
+        parts.scheme = "http"
+        return parts.url
     }
 }

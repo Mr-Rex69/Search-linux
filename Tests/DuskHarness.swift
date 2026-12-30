@@ -64,6 +64,40 @@ private final class DuskHarness: NSObject, NSApplicationDelegate, WKScriptMessag
     <p><img width=80 height=40 src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='40'%3E%3Crect width='40' height='40' fill='%23e53935'/%3E%3Crect x='40' width='40' height='40' fill='%23fdd835'/%3E%3C/svg%3E"> a picture, which keeps its colours</p>
     """
 
+    /// A compose box as a webmail's, under the styles given.
+    private static func compose(_ styles: String, _ name: String = "") -> String {
+        """
+        \(styles)<div id=mail class="\(name)" contenteditable=true><div>First</div><div id=second>Second</div>\
+        <div id=item>Item</div><div>A <b id=word style="color:#c00">red</b> word</div></div>
+        """
+    }
+
+    /// Lines joined, a list made, and a coloured word deleted and typed
+    /// again: none may leave a colour of ours (oklch) in the mail, and the
+    /// word keeps the one it had.
+    private static let edits: [String] = {
+        let clean = "!/oklch/.test(find('#mail').innerHTML.replace(/--office-dusk[^;]*;/g, ''))"
+        let dark = "lum('#mail','color') > 0.3"
+        func edit(_ select: String, _ command: String, _ value: String = "") -> String {
+            "(find('#mail').focus(), \(select), document.execCommand('\(command)', false, '\(value)'), \(clean))"
+        }
+        return [
+            edit("getSelection().collapse(find('#second').firstChild, 0)", "delete"),
+            "/FirstSecond/.test(find('#mail').textContent) && find('#mail').children.length === 3 && \(dark)",
+            edit("getSelection().selectAllChildren(find('#item'))", "insertUnorderedList"),
+            "!!find('#mail li') && \(clean) && \(dark)",
+            edit("getSelection().selectAllChildren(find('#word'))", "delete"),
+            edit("0", "insertText", "blue"),
+            "/A blue.word/.test(find('#mail').textContent) && find('#mail font').style.color === 'rgb(204, 0, 0)' && ok('#mail font','color')[0] > 0.6",
+        ]
+    }()
+
+    /// The event alone, never a real copy, which would replace what is on
+    /// this Mac's clipboard.
+    private static func clipboard(_ event: String, at element: String, reads look: String) -> String {
+        "(find('\(element)').dispatchEvent(new ClipboardEvent('\(event)', { bubbles: true })), \(look))"
+    }
+
     private let fixtures: [Fixture] = [
         Fixture(name: "light", html: "<style>body{background:#fff;color:#222;font:15px -apple-system}</style>" + card,
                 dark: false, shown: true),
@@ -342,6 +376,7 @@ private final class DuskHarness: NSObject, NSApplicationDelegate, WKScriptMessag
             <iframe srcdoc="<title>dark-frame</title><style>body{background:#111;color:#eee}</style><p>Player</p>"></iframe>
             <iframe src="data:text/html,<title>other-origin</title><style>body{background:%23fff}</style><p>Widget</p>"></iframe>
             """, dark: false, shown: true,
+                looks: ["getComputedStyle(document.querySelector('iframe')).colorScheme === 'normal'"],
                 frames: ["light-frame": true, "dark-frame": false, "other-origin": true], settle: 1.2),
         // A frame inside a frame, as W3Schools' "Try it" shows one: an
         // inline ground and a heading with no colour of its own.
@@ -373,6 +408,28 @@ private final class DuskHarness: NSObject, NSApplicationDelegate, WKScriptMessag
                 looks: ["lum('#a','backgroundColor') < 0.05", "lum('#a','color') > 0.4", "lum('#a >>> .in','backgroundColor') < 0.05",
                         "lum('#b >>> .in','backgroundColor') < 0.05", "lum('#b >>> .in','color') > 0.4",
                         "lum('#c >>> .in','backgroundColor') < 0.05"], settle: 2.0),
+        // The same host returns with new rules. Its own adopted sheet must
+        // survive, and the new black text must be made readable.
+        Fixture(name: "returning-shadow", html: """
+            <style>body{background:#fff}</style><div id=host></div>
+            <script>
+            const host = document.querySelector('#host'), root = host.attachShadow({mode:'open'});
+            const own = new CSSStyleSheet();
+            own.replaceSync('p{padding:7px}');
+            root.adoptedStyleSheets = [own];
+            root.innerHTML = '<style>p{background:white}</style><p>Inside</p>';
+            setTimeout(() => {
+              host.remove();
+              document.head.append(document.createElement('style'));
+              setTimeout(() => {
+                root.querySelector('style').textContent = 'p{background:black;color:black}';
+                document.body.append(host);
+              }, 200);
+            }, 500);
+            </script>
+            """, dark: false, shown: true,
+                looks: ["lum('#host >>> p','color') > 0.4",
+                        "getComputedStyle(find('#host >>> p')).paddingTop === '7px'"], settle: 2.5),
         // A sheet from another origin can't be read: what it colours is read
         // off the elements, and taken dark, with nothing asked for again.
         Fixture(name: "colours-unreadable-sheet", html: """
@@ -415,6 +472,30 @@ private final class DuskHarness: NSObject, NSApplicationDelegate, WKScriptMessag
             <html class=cdn-root><link rel=stylesheet href="test-other://cdn/sheet.css"><p id=text>Plain writing</p></html>
             """, dark: false, shown: true,
                 looks: ["lum('#text','color') > 0.4", "lum('html','backgroundColor') < 0.05"], settle: 1.0, served: true),
+        // A mail written on a darkened page (#2769): WebKit puts the colours it
+        // computes into what it edits, and ours are taken out of it again.
+        Fixture(name: "colours-written-mail", html: DuskHarness.compose("<style>body{background:#fff;color:#222}</style>"),
+                dark: false, shown: true, looks: DuskHarness.edits),
+        // The same, its colours from a sheet that can't be read.
+        Fixture(name: "colours-written-mail-unreadable", html: DuskHarness.compose("<link rel=stylesheet href=\"test-other://cdn/sheet.css\">", "cdn-page"),
+                dark: false, shown: true,
+                looks: ["window.__officeDusk.state().colours.unreadable === true"] + DuskHarness.edits, settle: 1.0, served: true),
+        // A copy, a cut and a paste find the site's own colours, and the page
+        // is dark again by the next look. A plain field sets nothing aside.
+        Fixture(name: "colours-copied", html: "<style>body{background:#fff;color:#222}</style><p id=p>Text</p><input id=i>",
+                dark: false, shown: true,
+                looks: [DuskHarness.clipboard("copy", at: "#i", reads: "lum('#p','color') > 0.3")]
+                    + ["copy", "cut", "paste"].flatMap {
+                        [DuskHarness.clipboard($0, at: "#p", reads: "lum('#p','color') < 0.05 && lum('body','backgroundColor') > 0.9"),
+                         "lum('#p','color') > 0.3 && lum('body','backgroundColor') < 0.05"]
+                    }),
+        // The same, its colours from a sheet that can't be read.
+        Fixture(name: "colours-copied-unreadable", html: """
+            <link rel=stylesheet href="test-other://cdn/sheet.css"><div class=cdn-page><p id=p>Text</p></div>
+            """, dark: false, shown: true,
+                looks: ["window.__officeDusk.state().colours.unreadable === true",
+                        DuskHarness.clipboard("copy", at: "#p", reads: "!/oklch/.test(getComputedStyle(find('#p')).color)"),
+                        "lum('#p','color') > 0.3"], settle: 1.0, served: true),
         // The site's own rules are never touched: darkened or let go, each
         // says what the page read before anything was darkened.
         Fixture(name: "colours-leave-the-site-alone", html: """

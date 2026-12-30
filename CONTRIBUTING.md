@@ -40,6 +40,33 @@ Fixes and things every browser is expected to do (Tab moving between a form's fi
 
 Pull requests are reviewed by Drice, usually with Claude Code doing a first pass on the diff before a human look. That means a review can be fast even when nobody's watching the repo in real time, but it isn't a guarantee of a same-day answer — this isn't anyone's full-time job. Pinging a stale PR after a couple of weeks is completely fine.
 
+## Saying something is faster, or touching what must stay fast
+
+Tabs, the column, the address field, launch: put a before and after in the
+pull request, better or worse, from the same Mac. Keep a build of `main`
+beside yours, and run each one twice, in turn:
+
+```
+PERF_APP=/path/to/main/Search.app python3 Tests/perf_many_tabs.py 100
+python3 Tests/perf_many_tabs.py 100
+```
+
+`Tests/busy_tabs.py` does the same for pages that keep changing behind the
+one in front, and `Tests/idle_energy.py` for doing nothing. Each runs in a
+hidden test world of its own and never touches the Search you use. Counts
+and instructions say more than milliseconds, which move with whatever else
+the Mac is doing.
+
 ## Reporting a bug
 
 Open an issue with: what you did, what you expected, what happened instead, and your macOS version. A crash log, if there is one, lives at `~/Library/Application Support/Search/crash.log` — it only ever stays on your Mac unless you paste it into the issue yourself.
+
+### A tab sometimes stays blank for several seconds
+
+If you can still switch tabs while a new or waking tab waits, try the same page in Safari on the same network. One possible cause is **Auto proxy discovery**. When macOS looks for a proxy and the lookup times out, WebKit can spend seconds waiting before it asks for the page. An immediate retry can be fast because macOS remembers the failed lookup for a while.
+
+Check [System Settings › Network › your connection › Details › Proxies](https://support.apple.com/guide/mac-help/change-proxy-settings-on-mac-mchlp2591/mac). Changes here affect every app using that network service. On a work or school network, check with the administrator first.
+
+If Auto proxy discovery is on and you know the network doesn't need it, turn it off briefly and try several fresh tabs over a few minutes. Restore the original setting afterwards.
+
+If you report a delay, include roughly how long the page stayed blank, whether it happened in a new or waking tab and what happened in Safari. Leave out private addresses and raw network logs.

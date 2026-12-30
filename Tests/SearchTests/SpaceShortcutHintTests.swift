@@ -24,10 +24,15 @@ final class SpaceShortcutHintTests: XCTestCase {
         XCTAssertTrue(KeyCombo.holdsSpaceNumbers(.control))
         XCTAssertFalse(KeyCombo.holdsSpaceNumbers(.command))
         XCTAssertTrue(KeyCombo.holdsTabNumbers(.command))
+        let clipboardScreenshot: NSEvent.ModifierFlags = [.command, .shift, .control]
+        XCTAssertFalse(KeyCombo.holdsSpaceNumbers(clipboardScreenshot))
+        XCTAssertFalse(KeyCombo.holdsTabNumbers(clipboardScreenshot))
         Store.settings.set(true, forKey: Preferences.spacesOnCommandKey)
         XCTAssertTrue(KeyCombo.holdsSpaceNumbers(.command), "⌘1–⌘9 on the spaces: ⌘ numbers them")
         XCTAssertFalse(KeyCombo.holdsSpaceNumbers(.control))
         XCTAssertTrue(KeyCombo.holdsTabNumbers(.control))
+        XCTAssertFalse(KeyCombo.holdsSpaceNumbers([.command, .shift]))
+        XCTAssertFalse(KeyCombo.holdsTabNumbers(clipboardScreenshot))
     }
 
     func testNumbersFollowTheSpacesOrder() {
@@ -82,6 +87,26 @@ final class SpaceShortcutHintTests: XCTestCase {
         let again = try picture(browser)
         XCTAssertNotEqual(resting, held, "The number in place of the icon")
         XCTAssertEqual(resting, again)
+    }
+
+    func testCarriedNameClearsTheIconStripOnEitherSide() throws {
+        for right in [false, true] {
+            let strip = Color.clear.frame(width: 52, height: 80)
+                .anchorPreference(key: CarriedSpace.self, value: .center) {
+                    CarriedSpace(name: "Reading", centre: $0)
+                }
+                .clipped()
+                .spaceDragNames(onRight: right)
+                .frame(width: 280, alignment: right ? .trailing : .leading)
+            let host = NSHostingView(rootView: strip)
+            host.frame = NSRect(x: 0, y: 0, width: 280, height: 80)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let scale = rep.pixelsWide / 280
+            let x = (right ? 200 : 80) * scale
+            XCTAssertGreaterThan(rep.colorAt(x: x, y: rep.pixelsHigh / 2)?.alphaComponent ?? 0, 0.9)
+        }
     }
 
     private func picture(_ browser: Browser) throws -> Data {

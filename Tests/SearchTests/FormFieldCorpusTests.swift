@@ -39,6 +39,25 @@ final class FormFieldCorpusTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testUsernameFocusScansForPasswordsOnce() async throws {
+        let web = try await load("urssaf-login")
+        let scans = try await call(web, """
+            const user = document.querySelector('[data-probe]');
+            user.value = 'sample';
+            const query = Document.prototype.querySelectorAll;
+            let count = 0;
+            Document.prototype.querySelectorAll = function(selector) {
+                if (selector.includes('input[type="password"]')) count++;
+                return query.call(this, selector);
+            };
+            try { user.focus(); } finally { Document.prototype.querySelectorAll = query; }
+            return count;
+            """)
+        XCTAssertEqual(scans as? Int, 1)
+        let focus = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(focus?["typed"] as? String, "sample")
+    }
+
     func testEveryFixtureIsOfferedWhatItShouldBe() async throws {
         let all = try Self.corpus()
         XCTAssertGreaterThanOrEqual(all.count, 13, "the corpus is there")
@@ -46,6 +65,8 @@ final class FormFieldCorpusTests: XCTestCase {
             let answer = try await judge(fixture)
             let verdict = answer?["verdict"] as? [String: Any]
             XCTAssertEqual(answer?["code"] as? Bool, fixture.code, "\(fixture.file): offered codes?")
+            let focus = listening?.heard.last { $0["kind"] as? String == "focus" }
+            XCTAssertEqual(focus?["codeFieldID"] is String, fixture.code, fixture.file)
             let got = verdict == nil ? "none" : (verdict?["wide"] as? Bool == true ? "wide" : "exact")
             XCTAssertEqual(got, fixture.expect, "\(fixture.file): offered \(got), expected \(fixture.expect)")
             if let name = fixture.name, verdict != nil {
@@ -160,6 +181,42 @@ final class FormFieldCorpusTests: XCTestCase {
         XCTAssertEqual(answer?["heard"] as? Int, 1)
     }
 
+    func testRemovingAFocusedFormDismissesItsSuggestions() async throws {
+        let web = try await load("urssaf-login-password")
+        _ = try await call(web, "document.querySelector('[data-probe]').focus(); return true;")
+        func offering() -> Bool? {
+            listening?.heard.last { $0["kind"] as? String == "focus" }?["passwords"] as? Bool
+        }
+        XCTAssertEqual(offering(), true)
+        _ = try await call(web, "document.querySelector('main').remove(); return true;")
+        let deadline = Date().addingTimeInterval(2)
+        while offering() == true && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(offering(), false)
+    }
+
+    func testCodePickAfterBlurNeedsTheOriginalBoxOnThePage() async throws {
+        let web = try await load("code-github")
+        _ = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.focus();
+            box.blur();
+            return true;
+            """)
+        let filled = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            return window.__officeForms.code('135790') && box.value === '135790';
+            """)
+        XCTAssertEqual(filled as? Bool, true)
+        let refused = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.replaceWith(box.cloneNode());
+            return !window.__officeForms.code('246801') && box.value === '135790';
+            """)
+        XCTAssertEqual(refused as? Bool, true)
+    }
+
     func testACodeGoesDigitByDigitAcrossARowOfBoxes() async throws {
         let web = try await load("code-cells")
         let answer = try await call(web, """
@@ -192,6 +249,73 @@ final class FormFieldCorpusTests: XCTestCase {
         """) as? [String: Any]
         XCTAssertEqual(answer?["done"] as? Bool, false)
         XCTAssertEqual(answer?["value"] as? String, "")
+    }
+
+    /// A broker's "Client Code/ User Name" (#2831): a pick from the password
+    /// box puts the name in too, the captcha after it stays empty, and the
+    /// sign-in is saved with its name.
+    func testAPickFillsANameBoxThatAlsoSaysCode() async throws {
+        let web = try await load("signin-client-code-name")
+        let answer = try await call(web, """
+        const [name, password, captcha] = document.querySelectorAll('input');
+        password.focus();
+        const done = window.__officeForms.fill('tester', 'fixture-password');
+        document.querySelector('form').dispatchEvent(new Event('submit'));
+        return { done: done, name: name.value, password: password.value, captcha: captcha.value,
+                 captchaOffered: !!window.__officeForms.verdict(captcha) };
+        """) as? [String: Any]
+        XCTAssertEqual(answer?["done"] as? Bool, true)
+        XCTAssertEqual(answer?["name"] as? String, "tester")
+        XCTAssertEqual(answer?["password"] as? String, "fixture-password")
+        XCTAssertEqual(answer?["captcha"] as? String, "")
+        XCTAssertEqual(answer?["captchaOffered"] as? Bool, false)
+        let submitted = listening?.heard.last { $0["kind"] as? String == "submit" }
+        XCTAssertEqual(submitted?["user"] as? String, "tester")
+    }
+
+    /// "Code" beside the words for a user name is a name box; a code that
+    /// only mentions one still isn't.
+    func testOnlyABoxThatNamesTheUserMaySayCode() async throws {
+        let web = try await load("signin-client-code-name")
+        func offered(_ placeholder: String) async throws -> Bool? {
+            try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.placeholder = \(String(reflecting: placeholder));
+            return !!window.__officeForms.verdict(box);
+            """) as? Bool
+        }
+        for name in ["Client Code/ User Name", "Username or employee code", "Dealer code / User ID", "Login ID (branch code first)",
+                     "Kundencode / Benutzername", "Code client ou nom d'utilisateur", "Klantcode of gebruikersnaam"] {
+            let got = try await offered(name)
+            XCTAssertEqual(got, true, name)
+        }
+        for other in ["Verification code sent to your username", "Promo code for this username", "Username country code",
+                      "Captcha code (not your username)", "One-time code for your user ID", "User code",
+                      "Enter the code we sent to your user name", "Code for login ID", "Confirmation code for username",
+                      "6-digit client code for your username", "Client code sent by SMS to your user name",
+                      "Username: enter code", "Code pour le nom d'utilisateur", "Code f\u{fc}r Benutzername",
+                      "Code voor gebruikersnaam", "Code enviado: nombre de usuario", "Gift code, username"] {
+            let got = try await offered(other)
+            XCTAssertEqual(got, false, other)
+        }
+    }
+
+    /// A real code's box that mentions a user name is still offered codes,
+    /// never the name, alone in its form for digits as such a step is.
+    func testACodeBoxThatMentionsTheUserNameStaysOne() async throws {
+        let web = try await load("signin-client-code-name")
+        for (said, attributes) in [("Enter the code we sent to your user name", "inputmode=\"numeric\""),
+                                   ("Verification code for your username", ""), ("Client code / user name", "autocomplete=\"one-time-code\""),
+                                   ("Code envoy\u{e9} au nom d'utilisateur", "maxlength=\"6\""), ("Best\u{e4}tigungscode f\u{fc}r Benutzername", "")] {
+            let got = try await call(web, """
+            document.body.innerHTML = '<form action="/login"><input type="text" id="only" \(attributes)><button>Sign in</button></form>';
+            const box = document.getElementById('only');
+            box.placeholder = \(String(reflecting: said));
+            return { code: !!window.__officeForms.coded(box), name: !!window.__officeForms.verdict(box) };
+            """) as? [String: Any]
+            XCTAssertEqual(got?["code"] as? Bool, true, said)
+            XCTAssertEqual(got?["name"] as? Bool, false, said)
+        }
     }
 
     /// The fixtures the brief names are all there, so the corpus can't
@@ -241,12 +365,209 @@ final class FormFieldCorpusTests: XCTestCase {
         }
     }
 
+    func testMaskedCodeIsNeverFilledOrSavedAsAPassword() async throws {
+        let web = try await load("code-masked-mixed")
+        let result = try await call(web, """
+            const [password, code] = document.querySelectorAll('input');
+            password.focus();
+            if (!window.__officeForms.fill('tester', 'fixture-password')) return false;
+            code.focus();
+            if (window.__officeForms.fill('tester', 'wrong-target')) return false;
+            if (!window.__officeForms.code('001234')) return false;
+            document.querySelector('form').dispatchEvent(new Event('submit'));
+            return password.value === 'fixture-password' && code.value === '001234';
+            """)
+        XCTAssertEqual(result as? Bool, true)
+        let submitted = listening?.heard.filter { $0["kind"] as? String == "submit" }
+        XCTAssertEqual(submitted?.compactMap { $0["password"] as? String }, ["fixture-password"])
+    }
+
+    func testRevealingAPasswordKeepsOnlyItsSuggestionsUntilBlur() async throws {
+        let web = try await load("notcode-numeric-password")
+        _ = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.focus();
+            box.value = '1234';
+            box.type = 'text';
+            return true;
+            """)
+        let refused = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            return !window.__officeForms.fill('tester', 'wrong-target') && box.value === '1234';
+            """)
+        XCTAssertEqual(refused as? Bool, true)
+        let focus = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(focus?["passwords"] as? Bool, true)
+        XCTAssertEqual(focus?["typed"] as? String, "")
+        XCTAssertEqual(focus?["code"] as? Bool, false)
+        XCTAssertNil(focus?["codeFieldID"] as? String)
+
+        _ = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.blur();
+            box.focus();
+            return true;
+            """)
+        _ = try await call(web, "return true")
+        let refocused = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(refocused?["passwords"] as? Bool, false)
+    }
+
+    func testReusedPasswordFieldChangesSuggestionsWithoutLosingFocus() async throws {
+        let web = try await load("notcode-numeric-password")
+        _ = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.focus();
+            box.autocomplete = 'one-time-code';
+            return true;
+            """)
+        _ = try await call(web, "return true")
+        var focus = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(focus?["passwords"] as? Bool, false)
+        XCTAssertNotNil(focus?["codeFieldID"] as? String)
+        let keptFocus = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.autocomplete = 'current-password';
+            return document.activeElement === box;
+            """)
+        _ = try await call(web, "return true")
+        focus = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(keptFocus as? Bool, true)
+        XCTAssertEqual(focus?["passwords"] as? Bool, true)
+        XCTAssertNil(focus?["codeFieldID"] as? String)
+    }
+
+    func testMessageCodeFieldMatrix() async throws {
+        let web = try await load("code-github")
+        let fixture = try String(contentsOf: Self.fixtures.appendingPathComponent("message-code-cases.js"), encoding: .utf8)
+        let names = try await call(web, fixture + "\nreturn messageCodeCases.names;") as? [String]
+        for name in try XCTUnwrap(names) {
+            _ = try await call(web, "messageCodeCases.prepare('\(name)'); return true;")
+            let field = try XCTUnwrap(listening?.heard.last { $0["kind"] as? String == "focus" }?["codeFieldID"] as? String, name)
+            _ = try XCTUnwrap(UUID(uuidString: field))
+            let passed = try await call(web, "return messageCodeCases.check('\(name)', '\(field)');")
+            XCTAssertEqual(passed as? Bool, true, name)
+        }
+    }
+
+    /// The macOS input client must be the site itself. Drive that client's
+    /// public insertion method with synthetic text; no SMS or system menu is faked.
+    func testInlineCodeUsesWebKitsTextInputClient() async throws {
+        TestWorld.enter()
+        for name in ["code-github", "code-cells", "code-masked-sms"] {
+            let fixture = try XCTUnwrap(try Self.corpus().first { $0.file == name })
+            let loaded = try await load(fixture, inline: true)
+            let web = try XCTUnwrap(loaded as? PageView)
+            if name == "code-github", ProcessInfo.processInfo.environment["SEARCH_ACCOUNT_SHOTS"] != nil {
+                web.frame.size = CGSize(width: 560, height: 290)
+                _ = try await call(web, """
+                    document.body.innerHTML = `<main><h1>Verify your phone number</h1><p>Enter the 6-digit code we sent to your phone.</p>
+                      <label>Verification code<input data-probe maxlength="6" autocomplete="one-time-code" inputmode="numeric"></label></main>`;
+                    const style = document.createElement('style');
+                    style.textContent = `*{box-sizing:border-box}body{margin:0;background:#191e21;color:#f0f3f5;font:16px -apple-system,sans-serif}
+                      main{margin:32px}h1{font-size:28px;margin:0 0 10px}p{margin:0 0 28px;color:#c1c9cf}
+                      label{display:block;border:2px solid #2685a8;background:#303a3e;padding:9px 16px;border-radius:12px;color:#b9c4c9;font-size:13px}
+                      input{display:block;outline:0;border:0;background:transparent;color:white;width:100%;font:21px -apple-system,sans-serif}`;
+                    document.head.appendChild(style); return true;
+                    """)
+            }
+            let window = InlineTestWindow(contentRect: web.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = web
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil) }
+            window.makeFirstResponder(web)
+            _ = try await call(web, "document.querySelector('[data-probe]').focus(); return true;")
+            let field = try XCTUnwrap(listening?.heard.last { $0["kind"] as? String == "focus" }?["codeFieldID"] as? String)
+            let frame = try XCTUnwrap(listening?.focusFrame)
+            let tab = UUID()
+            let target = try XCTUnwrap(MessageCodeTarget(tab: tab, active: tab, document: 1, committed: fixture.url,
+                                                         field: field, enabled: true, privateTab: false, agent: false))
+            XCTAssertNil(web.contentType)
+            var eligible = true
+            // The fixture has no network connection or TLS chain.
+            web.updateMessageCodeHint(target, frame: frame, checkTrust: { _, _ in true }, current: { eligible })
+            for _ in 0..<100 where web.contentType == nil || web.inputContext == nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let client = try XCTUnwrap(web.inputContext?.client)
+            XCTAssertTrue(client as AnyObject === web)
+            let text = try XCTUnwrap(client as? NSTextContent)
+            XCTAssertEqual(text.contentType, .oneTimeCode)
+            window.testKey = false
+            XCTAssertNil(text.contentType)
+            window.testKey = true
+            eligible = false
+            XCTAssertNil(text.contentType, "stale focus cannot advertise a code")
+            eligible = true
+            XCTAssertNil(window.attachedSheet)
+            let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+            let shots = ProcessInfo.processInfo.environment["SEARCH_ACCOUNT_SHOTS"].map { URL(fileURLWithPath: $0) }
+            if name == "code-github", let shots {
+                try await snapshot(web, to: shots.appendingPathComponent("inline-empty.png"))
+            }
+            client.insertText("001234", replacementRange: NSRange(location: NSNotFound, length: 0))
+            let result = try await call(web, "return Array.from(document.querySelectorAll('input:not([type=hidden])'), b => b.value).join('');")
+            XCTAssertEqual(result as? String, "001234", name)
+            if name == "code-github", let shots {
+                try await snapshot(web, to: shots.appendingPathComponent("inline-filled.png"))
+            }
+            _ = try await call(web, """
+                window.escapeCount = 0;
+                document.addEventListener('keydown', e => {
+                    if (e.key === 'Escape') { ++window.escapeCount; e.preventDefault(); }
+                });
+                return true;
+                """)
+            XCTAssertTrue(web.handleMessageCodeEscape(escape))
+            XCTAssertNil(text.contentType)
+            let afterEscape = try await call(web, """
+                return { count: window.escapeCount, focused: document.activeElement.matches('[data-probe]'),
+                    value: Array.from(document.querySelectorAll('input'), b => b.value).join('') };
+                """) as? [String: Any]
+            XCTAssertEqual(afterEscape?["count"] as? Int, 1)
+            XCTAssertEqual(afterEscape?["focused"] as? Bool, true)
+            XCTAssertEqual(afterEscape?["value"] as? String, "001234")
+            web.updateMessageCodeHint(target, frame: frame, checkTrust: { _, _ in
+                XCTFail("Moving the same field must not reopen a dismissed hint"); return false
+            }, current: { true })
+            XCTAssertFalse(web.handleMessageCodeEscape(escape))
+            web.clearMessageCodeHint()
+            _ = try await call(web, """
+                const box = document.querySelector('[data-probe]');
+                box.blur(); box.focus(); return true;
+                """)
+            let newField = try XCTUnwrap(listening?.heard.last { $0["kind"] as? String == "focus" }?["codeFieldID"] as? String)
+            XCTAssertNotEqual(field, newField)
+            let refocused = try XCTUnwrap(MessageCodeTarget(tab: tab, active: tab, document: 1, committed: fixture.url,
+                                                             field: newField, enabled: true, privateTab: false, agent: false))
+            let denied = expectation(description: "Trust was checked")
+            web.updateMessageCodeHint(refocused, frame: frame, checkTrust: { _, _ in denied.fulfill(); return false }, current: { true })
+            await fulfillment(of: [denied], timeout: 2)
+            XCTAssertNil(text.contentType, "a denied connection must not annotate the input")
+        }
+    }
+
+    private func snapshot(_ web: WKWebView, to file: URL) async throws {
+        let image = try await web.takeSnapshot(configuration: nil)
+        let bitmap = try XCTUnwrap(image.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) })
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: file)
+    }
+
+    // NoWindows prohibits app activation. Vary only key-window status; the
+    // WKWebView, its first responder, input context and DOM events are real.
+    private final class InlineTestWindow: NSWindow {
+        var testKey = true
+        override var isKeyWindow: Bool { testKey }
+    }
+
     private func load(_ file: String) async throws -> WKWebView {
         let fixture = try XCTUnwrap(try Self.corpus().first { $0.file == file })
         return try await load(fixture)
     }
 
-    private func load(_ fixture: Fixture) async throws -> WKWebView {
+    private func load(_ fixture: Fixture, inline: Bool = false) async throws -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         let quiet = Quiet()
@@ -254,7 +575,8 @@ final class FormFieldCorpusTests: XCTestCase {
         configuration.userContentController.add(quiet, contentWorld: Web.world, name: FormRelay.name)
         configuration.userContentController.addUserScript(
             WKUserScript(source: FormRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world))
-        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 900), configuration: configuration)
+        let frame = NSRect(x: 0, y: 0, width: 1200, height: 900)
+        let web = inline ? PageView(frame: frame, configuration: configuration) : WKWebView(frame: frame, configuration: configuration)
         let loaded = Loaded()
         holding += [loaded, quiet, web]
         web.navigationDelegate = loaded
@@ -271,6 +593,7 @@ final class FormFieldCorpusTests: XCTestCase {
         var el = document.querySelector('[data-probe]');
         if (!el) return 'missing';
         try { el.focus(); } catch (e) {}
+        document.dispatchEvent(new Event('focusin'));
         if (!window.__officeForms) return 'no script';
         return { verdict: window.__officeForms.verdict(el), code: window.__officeForms.coded(el) };
         """)
@@ -288,9 +611,13 @@ final class FormFieldCorpusTests: XCTestCase {
 
     private final class Quiet: NSObject, WKScriptMessageHandler {
         private(set) var heard: [[String: Any]] = []
+        private(set) var focusFrame: WKFrameInfo?
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            if let body = message.body as? [String: Any] { heard.append(body) }
+            if let body = message.body as? [String: Any] {
+                heard.append(body)
+                if body["kind"] as? String == "focus" { focusFrame = message.frameInfo }
+            }
         }
     }
 

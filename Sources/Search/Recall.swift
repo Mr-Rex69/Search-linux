@@ -54,6 +54,8 @@ struct HistoryPanel: View {
     @State private var clearsSpan: History.Span = .all
     /// The date and time Custom… clears from, initially the start of today.
     @State private var customStart = Calendar.current.startOfDay(for: Date())
+    @State private var picked = Set<String>()
+    @State private var pickAnchor: String?
     private var clearing: Bool { browser.recallMode == .clearing }
 
     var body: some View {
@@ -83,6 +85,8 @@ struct HistoryPanel: View {
                                         if !first { Rule() }
                                         Row(
                                             trace: trace,
+                                            picked: picked.contains(trace.key),
+                                            choosing: !picked.isEmpty,
                                             go: {
                                                 // In this tab, as Chrome's
                                                 // history does: Back returns here.
@@ -101,7 +105,9 @@ struct HistoryPanel: View {
                                             forget: {
                                                 browser.history.forget(trace.key)
                                                 refresh()
-                                            }
+                                            },
+                                            togglePick: { togglePick(trace.key) },
+                                            rememberAnchor: { pickAnchor = trace.key }
                                         )
                                     }
                                     // A day's card, drawn a line at a time.
@@ -128,6 +134,18 @@ struct HistoryPanel: View {
         } foot: {
             if clearing {
                 sweeps
+            } else if !picked.isEmpty {
+                HStack {
+                    Text(picked.count == 1 ? "1 selected" : "\(picked.count) selected")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.muted)
+                    Spacer()
+                    if picked.count < traces.count {
+                        Pill("Select All") { picked = Set(traces.map(\.key)) }
+                    }
+                    Pill("Remove", tint: .red) { forgetPicked() }
+                    Pill("Clear Selection") { clearSelection() }
+                }
             } else {
                 HStack {
                     Text(traces.count == 1 ? "1 page" : "\(traces.count) pages")
@@ -143,10 +161,60 @@ struct HistoryPanel: View {
         .onAppear {
             hunting = true
             refresh()
+            syncPickKeys()
+            HistoryPickKeys.began()
         }
+        .onDisappear { HistoryPickKeys.ended() }
         .onChange(of: browser.recallHunt) { _, _ in refresh() }
         // Another space may keep a history of its own (Spaces.history).
         .onChange(of: browser.spaceID) { _, _ in refresh() }
+        .onChange(of: clearing) { _, clearing in
+            if clearing { clearSelection() }
+            syncPickKeys()
+        }
+        .onChange(of: picked) { _, _ in syncPickKeys() }
+        .onChange(of: traces.count) { _, _ in syncPickKeys() }
+        .onChange(of: hunting) { _, _ in syncPickKeys() }
+    }
+
+    private func syncPickKeys() {
+        HistoryPickKeys.handlers = HistoryPickKeys.Handlers(
+            active: { !clearing && !traces.isEmpty },
+            window: { [weak browser] in browser?.window },
+            picked: { !picked.isEmpty },
+            searchFocused: { hunting },
+            selectAll: { picked = Set(traces.map(\.key)) },
+            remove: { forgetPicked() },
+            cancel: { clearSelection() }
+        )
+    }
+
+    private func togglePick(_ key: String) {
+        let order = traces.map(\.key)
+        let flags = TabClick.flags
+        HistoryPick.checkbox(
+            order: order,
+            key: key,
+            command: flags.contains(.command),
+            shift: flags.contains(.shift),
+            picked: &picked,
+            anchor: &pickAnchor
+        )
+    }
+
+    private func clearSelection() {
+        withAnimation(Motion.quick) {
+            picked.removeAll()
+            pickAnchor = nil
+        }
+    }
+
+    private func forgetPicked() {
+        let keys = picked
+        guard !keys.isEmpty else { return }
+        browser.history.forget(keys: keys)
+        clearSelection()
+        refresh()
     }
 
     /// Three separate things, worded so nobody has to guess which one signs
@@ -239,6 +307,9 @@ struct HistoryPanel: View {
             }
         }
         lines = made
+        if !picked.isEmpty {
+            picked = picked.intersection(Set(traces.map(\.key)))
+        }
     }
 
     /// One line of the list: a day's name, or a page under it.
@@ -276,51 +347,87 @@ struct HistoryPanel: View {
     /// scan for, in the order you scan them.
     private struct Row: View {
         let trace: History.Trace
+        let picked: Bool
+        /// Something in the list is picked: every row shows its check.
+        let choosing: Bool
         let go: () -> Void
         let newTab: (_ front: Bool) -> Void
         let forget: () -> Void
+        let togglePick: () -> Void
+        let rememberAnchor: () -> Void
 
         @State private var hovering = false
 
         var body: some View {
             HStack(spacing: 12) {
-                Mark(icon: Favicons.shared.cached(for: trace.url),
-                     letter: trace.address.first.map { String($0).uppercased() } ?? "•", size: 16)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(trace.title.isEmpty ? Address.withoutWWW(trace.address) : trace.title)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Palette.ink)
-                        .lineLimit(1)
-                    Text(Address.withoutWWW(trace.address))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Palette.muted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                // The site's mark, or the row's check: under the pointer,
+                // and on every row once one is picked. A click there picks
+                // the row; anywhere else opens the page.
+                ZStack {
+                    if picked || choosing || hovering {
+                        Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(picked ? Palette.ink : Palette.muted)
+                    } else {
+                        Mark(icon: Favicons.shared.cached(for: trace.url),
+                             letter: trace.address.first.map { String($0).uppercased() } ?? "•", size: 16)
+                    }
                 }
-                Spacer(minLength: 8)
-                if hovering {
-                    Quick("Remove", tint: .red.opacity(0.75), act: forget)
-                } else {
-                    Text(When.clock(trace.last))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Palette.muted)
-                        .monospacedDigit()
+                .frame(width: 16, height: 16)
+                .padding(8)
+                .contentShape(Rectangle())
+                .onTapGesture { togglePick() }
+                .padding(-8)
+                .accessibilityElement()
+                .accessibilityLabel(picked ? "Deselect" : "Select")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { togglePick() }
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(trace.title.isEmpty ? Address.withoutWWW(trace.address) : trace.title)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Palette.ink)
+                            .lineLimit(1)
+                        Text(Address.withoutWWW(trace.address))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Palette.muted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 8)
+                    if hovering {
+                        Quick("Remove", tint: .red.opacity(0.75), act: forget)
+                    } else {
+                        Text(When.clock(trace.last))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Palette.muted)
+                            .monospacedDigit()
+                    }
                 }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    let flags = TabClick.flags
+                    if flags.contains(.shift), !flags.contains(.command) {
+                        togglePick()
+                        return
+                    }
+                    if flags.contains(.command) {
+                        rememberAnchor()
+                        newTab(flags.contains(.shift))
+                        return
+                    }
+                    rememberAnchor()
+                    go()
+                }
+                .overlay { MiddleClick { newTab(false) } }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(hovering ? Palette.hover : .clear)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                // ⌘-click opens it in a tab behind, as Chrome's history does,
-                // ⇧⌘-click in a tab in front, as a link's does. The keys are
-                // the click's own (TabClick): a tap ends after AppKit has let
-                // go of its event.
-                let flags = TabClick.flags
-                if flags.contains(.command) { newTab(flags.contains(.shift)) } else { go() }
-            }
+            .background(picked || hovering ? Palette.hover : .clear)
             .onHover { hovering = $0 }
             .animation(Motion.quick, value: hovering)
+            .animation(Motion.quick, value: picked)
+            .accessibilityAddTraits(picked ? .isSelected : [])
         }
     }
 }
@@ -379,7 +486,7 @@ struct DownloadsPanel: View {
     }
 
     private var plate: some View {
-        Plate("Downloads", width: 560, close: close ?? { browser.hoarding = false }) {
+        Plate("Downloads", width: 600, close: close ?? { browser.hoarding = false }) {
             list
         } foot: {
             HStack {
@@ -434,6 +541,7 @@ struct DownloadsPanel: View {
                                     KeptRow(
                                         keep: keep,
                                         prefs: browser.prefs,
+                                        compact: compact,
                                         open: { loot.open(keep) },
                                         reveal: { loot.reveal(keep) },
                                         forget: { loot.forget(keep) }
@@ -574,12 +682,20 @@ struct DownloadsPanel: View {
                                 }
                                 .frame(width: 68, height: 3)
                         }
-                        // A row with three buttons has little room left: say
-                        // less rather than cut the amount out of the middle.
-                        ViewThatFits(in: .horizontal) {
-                            status("\(stateLabel) · \(bytes)")
-                            status("\(stateLabel) · \(received)")
-                            status(stateLabel)
+                        // Keep the rate visible even in the narrow side panel.
+                        if prefs.showsDownloadSpeed, let speed = entry.speedLabel {
+                            ViewThatFits(in: .horizontal) {
+                                status("\(stateLabel) · \(bytes) · \(speed)")
+                                status("\(bytes) · \(speed)")
+                                status("\(received) · \(speed)")
+                                status(speed)
+                            }
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                status("\(stateLabel) · \(bytes)")
+                                status("\(stateLabel) · \(received)")
+                                status(stateLabel)
+                            }
                         }
                     }
                     if case .failed = entry.state {
@@ -610,6 +726,9 @@ struct DownloadsPanel: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            // Its link clicked again while it comes in: this one (idea 512).
+            .background(Palette.ink.opacity(entry.spotlit ? 0.07 : 0))
+            .animation(.easeOut(duration: 0.3), value: entry.spotlit)
             .contentShape(Rectangle())
             .contextMenu { if let address = entry.address { CopyAddress(address: address) } }
         }
@@ -672,6 +791,7 @@ struct DownloadsPanel: View {
     private struct KeptRow: View {
         let keep: Keep
         @ObservedObject var prefs: Preferences
+        let compact: Bool
         let open: () -> Void
         let reveal: () -> Void
         let forget: () -> Void
@@ -697,12 +817,15 @@ struct DownloadsPanel: View {
                 }
                 Spacer(minLength: 8)
                 if hovering {
-                    if prefs.downloadIcons {
+                    // Three words leave the name no room in the narrow list.
+                    if prefs.downloadIcons || compact {
                         HStack(spacing: 2) {
+                            if keep.stillThere { QuickIcon("arrow.up.forward.app", "Open", act: open) }
                             if keep.stillThere { QuickIcon("folder", "Show in Finder", act: reveal) }
                             QuickIcon("xmark", "Remove", tint: .red, act: forget)
                         }
                     } else {
+                        if keep.stillThere { Quick("Open", act: open) }
                         if keep.stillThere { Quick("Show in Finder", act: reveal) }
                         Quick("Remove", tint: .red.opacity(0.75), act: forget)
                     }

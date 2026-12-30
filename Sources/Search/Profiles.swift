@@ -18,9 +18,9 @@ import WebKit
 // moves. Until a second one is made in Settings › Tabs › Profiles, nothing
 // about profiles shows anywhere.
 //
-// Shared by every profile, on purpose: the settings, the extensions (one
-// WKWebExtensionController for the app; one per profile would run each
-// extension's worker once per profile), the passwords in the keychain (as
+// Extensions share one controller until separate extensions are chosen.
+// Each opened profile then loads just its own enabled extensions.
+// Shared by every profile: settings and passwords in the keychain (as
 // Safari's profiles share theirs), and the icons of sites. Each has its own
 // downloads list and downloads button (Loot.of, Fetches.gauge), and each but
 // Personal may have a folder of its own for them (Settings › General › Save
@@ -87,6 +87,7 @@ final class Profiles: ObservableObject {
     }
 
     private func write() {
+        Spaces.forgetCached()
         let snapshot = list
         // A list with only Personal, named as it always was, is no file at all.
         if snapshot.count == 1, snapshot[0] == .personal {
@@ -111,19 +112,35 @@ final class Profiles: ObservableObject {
     static func store(_ id: UUID) -> WKWebsiteDataStore {
         if id == Profile.personalID {
             let shared = Store.websites
-            BrowserProxy.shared.attach(shared)
+            BrowserProxy.shared.attach(shared, profile: id)
             return shared
         }
         if let made = stores[id] { return made }
         let made = WKWebsiteDataStore(forIdentifier: id)
         if Store.keepsSignIns { Store.followSignIns(made) } else { Store.followCookies(made) }
-        BrowserProxy.shared.attach(made)
+        BrowserProxy.shared.attach(made, profile: id)
         stores[id] = made
         return made
     }
 
     /// The profile stores made so far, Personal's aside.
     static var madeStores: [WKWebsiteDataStore] { Array(stores.values) }
+
+    /// The profile whose own store this is, if it is one: Personal's is the
+    /// store there always was, any other's is held by identifier. A test
+    /// run's Personal store is made by identifier each time it is asked for,
+    /// so it is recognised by that too, not by the object alone.
+    static func profile(of store: WKWebsiteDataStore) -> UUID? {
+        guard store.isPersistent else { return nil }
+        if let id = store.identifier {
+            if Store.testing, !Store.ownContainer, id == Store.probeStore(1) { return Profile.personalID }
+            if let profile = stores.first(where: { $0.value === store })?.key { return profile }
+            return Profiles.shared.list.first { $0.id == id }?.id
+        }
+        // The default store: there was one before profiles, and it is
+        // Personal's still.
+        return Profile.personalID
+    }
 
     private static var histories: [UUID: History] = [:]
     private static var bookmarkLists: [UUID: Bookmarks] = [:]
@@ -209,28 +226,34 @@ final class Profiles: ObservableObject {
         }
         for browser in Browsers.all where browser.profileID == id { Browsers.discard(browser) }
         OneWindow.tidy()
+        SidePanelPages.shared.forgetKept()
         let all = Spaces.read()
         let gone = all.filter { $0.profileID == id }
         Spaces.write(all.filter { $0.profileID != id })
         for space in gone {
             Session.erase(space: space.id, .forGood)
             Pins.forget(space.id)
+            Twins.forget(space.id)
             // A space with sign-ins of its own has a store of its own.
             if space.sharesSignIns != true { Spaces.erase(space.id) }
         }
         Pins.forgetShared(of: id)
         // Their tabs and pins as Backups kept them go too.
         Backups.forget(spaces: gone.map(\.id))
+        if #available(macOS 15.4, *) { Extensions.forgetProfile(id) }
         Spaces.eraseStore(Profiles.stores.removeValue(forKey: id), id: id)
+        SharedSignIns.forget(profile: id)
         Profiles.histories.removeValue(forKey: id)?.retire()
         Profiles.bookmarkLists.removeValue(forKey: id)?.retire()
         Archive.forget(profile: id)
+        ClosedWindows.forget(profileID: id)
         // Never opened this run: their files go all the same.
         for name in ["history-\(id.uuidString).json", "bookmarks-\(id.uuidString).json"] {
             Disk.remove(Store.file(name))
         }
         Shared.forgetDownloadAddresses(of: id)
         Loot.forget(profile: id)
+        Shared.fetches.forgetGauge(of: id)
         Store.settings.removeObject(forKey: "space.current.\(id.uuidString)")
         list.removeAll { $0.id == id }
         write()
@@ -323,7 +346,8 @@ struct ProfileBadge: View {
     }
 }
 
-/// The badge's menu: every profile, this window's checked, then New Profile….
+/// The badge's menu: every profile, this window's checked, then New Profile…
+/// and Manage Profiles….
 @MainActor
 enum ProfileMenu {
     private final class Action: NSObject {
@@ -345,13 +369,17 @@ enum ProfileMenu {
     /// Its items, for the badge's menu and the dot's.
     static func items(for browser: Browser) -> [NSMenuItem] {
         var items: [NSMenuItem] = []
+        let current = browser.profileID
         for profile in Profiles.shared.list {
-            items.append(item(profile.name, checked: profile.id == browser.profileID) {
-                if profile.id != browser.profileID { Browsers.open(profile: profile.id) }
+            items.append(item(profile.name, checked: profile.id == current) {
+                if profile.id != current { Browsers.open(profile: profile.id) }
             })
         }
         items.append(.separator())
         items.append(item("New Profile…") { askNew() })
+        items.append(item("Manage Profiles…") { [weak browser] in
+            if let browser { manage(in: browser) }
+        })
         return items
     }
 
@@ -360,6 +388,13 @@ enum ProfileMenu {
         let menu = NSMenu()
         for entry in items(for: browser) { menu.addItem(entry) }
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    /// Settings › Spaces & Pins, where profiles are ordered, renamed and deleted.
+    static func manage(in browser: Browser) {
+        if let open = browser.pageTab(.settings) { browser.settingsQueries.removeValue(forKey: open.id) }
+        browser.settingsPage = .spaces
+        browser.tuning = true
     }
 
     /// Its name, then a window of its own.
@@ -456,7 +491,7 @@ struct ProfilesSettings: View {
 
     var body: some View {
         Card {
-            Line("Profiles", "Separate sets of spaces, each with its own sign-ins, history and bookmarks, in windows of their own. Extensions, passwords and settings are shared.") {
+            Line("Profiles", "Separate sets of spaces, each with its own sign-ins, history and bookmarks, in windows of their own. Passwords and settings are shared. Extensions can be kept separate.") {
                 Pill("New Profile…") { ProfileMenu.askNew() }
             }
             ProfileList(browser: browser)

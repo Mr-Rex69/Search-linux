@@ -26,6 +26,7 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
     /// to the browser's window — Chrome gives a popup no window of its own,
     /// so "the current window" from a popup is the browser's, and so is the
     /// last focused one.
+    private(set) weak var owner: Extensions?
     private var page: PopupPage?
     private var measuring: Timer?
     private(set) var extensionID: String?
@@ -49,7 +50,7 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        guard let browser = Browsers.front else { return decisionHandler(.deny) }
+        guard let browser = owner?.browser else { return decisionHandler(.deny) }
         browser.askedForCapture(webView, origin: origin, frame: frame, type: type, decisionHandler: decisionHandler)
     }
 
@@ -78,9 +79,16 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
         return ["id": "popup", "url": url.absoluteString, "visible": isUp, "focused": isUp && web?.window?.isKeyWindow == true]
     }
 
+    /// The popup's live view when it is shown on screen for `id` in `owner`.
+    func webView(for id: String, owner: Extensions) -> WKWebView? {
+        guard self.owner === owner, extensionID == id, isUp else { return nil }
+        return web
+    }
+
     func show(_ url: URL, for context: WKWebExtensionContext, from anchor: NSView?, in browser: Browser? = nil) {
         close()
-        guard let configuration = context.webViewConfiguration else { return }
+        guard let configuration = context.webViewConfiguration, let owner = Extensions.owner(of: context) else { return }
+        self.owner = owner
         ExtensionSandbox.attach(configuration, for: context)
         // Sized the way Chrome sizes a popup (see preferred), unseen, while
         // the popover already stands at the size this popup had last time;
@@ -116,11 +124,11 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
         self.web = web
         self.popover = popover
         extensionID = context.uniqueIdentifier
-        button = anchor != nil && Extensions.shared.isOwnButton(anchor, for: context.uniqueIdentifier) ? anchor : nil
+        button = anchor != nil && owner.isOwnButton(anchor, for: context.uniqueIdentifier) ? anchor : nil
         let targetBrowser = browser ?? anchor?.window.flatMap(Browsers.browser(for:))
         let page = PopupPage(web: web, browser: targetBrowser)
         self.page = page
-        Extensions.shared.controller.didOpenTab(page)
+        owner.controller.didOpenTab(page)
 
         shown = false
         placement = anchor.map(ExtensionPopup.describe) ?? ["from": "window"]
@@ -138,7 +146,7 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
             // The column's foot is on the side the column is on, and the
             // popup hangs inward from it.
             let bounds = content.bounds, flipped = content.isFlipped
-            let prefs = (targetBrowser ?? Extensions.shared.browser)?.prefs
+            let prefs = (targetBrowser ?? owner.browser)?.prefs
             let column = prefs?.sidebar == true, right = prefs?.sidePosition == .right
             let spot = column
                 ? NSRect(x: right ? bounds.maxX - 24 : bounds.minX + 24, y: flipped ? bounds.maxY - 24 : bounds.minY + 24, width: 1, height: 1)
@@ -182,7 +190,8 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
     static var lastSize: [String: NSSize] {
         get {
             let kept = Store.settings.dictionary(forKey: "extensionPopupSizes") as? [String: [Double]] ?? [:]
-            return kept.compactMapValues { $0.count == 2 ? bounded(NSSize(width: $0[0], height: $0[1])) : nil }
+            // A strip kept by an earlier version is not one to start from.
+            return kept.compactMapValues { $0.count == 2 ? bounded(NSSize(width: $0[0], height: $0[1])) : nil }.filter { !isEmpty($0.value) }
         }
         set {
             Store.settings.set(newValue.mapValues { [Double($0.width), Double($0.height)] }, forKey: "extensionPopupSizes")
@@ -197,6 +206,14 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
         guard size.width.isFinite, size.height.isFinite else { return nil }
         return NSSize(width: min(800, max(25, size.width.rounded(.up))), height: min(600, max(25, size.height.rounded(.up))))
     }
+
+    /// The size of a page with nothing in it yet: no width of its own, or
+    /// a margin's. Its height says nothing: an empty page as tall as its
+    /// view (`min-height: 100vh`, or a set height) measures 25 × 600, and came up as a
+    /// tall white strip over the column, kept for every opening after
+    /// (23 Dec 2026). Or no height: measured at a popover's width, it
+    /// became a line 25 points tall. No popup anyone can read is either.
+    static func isEmpty(_ size: NSSize) -> Bool { size.width < 50 || size.height <= 25 }
 
     /// Forgotten with its extension.
     static func forget(_ id: String) { lastSize[id] = nil }
@@ -242,7 +259,8 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
 
     /// Tells WebKit the popup's window and tab are gone.
     private func forget() {
-        if let page { Extensions.shared.controller.didCloseTab(page, windowIsClosing: false) }
+        if let page { owner?.controller.didCloseTab(page, windowIsClosing: false) }
+        owner = nil
         page = nil
         popover = nil
         web = nil
@@ -416,12 +434,13 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
                 let wanted = NSSize(width: pair[0], height: pair[1])
                 // Still empty when measured regardless, a second after it
                 // loaded or later: shown at the size it stands at, not shrunk
-                // to the 25-point square. NordPass's popup is empty until its
+                // to the 25-point square, or to a strip. Already shown, it
+                // keeps its size until there is something in it. NordPass's popup is empty until its
                 // worker answers: it came up at its old size, then as a
                 // speck that looked like no popup at all, kept for every
                 // opening after (idea 1179).
-                if !self.shown, max(wanted.width, wanted.height) <= 25 {
-                    if force { self.reveal() }
+                if ExtensionPopup.isEmpty(wanted) {
+                    if force, !self.shown { self.reveal() }
                     return
                 }
                 let now = popover.contentSize
@@ -440,8 +459,8 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
             popover.contentViewController?.view.setFrameSize(size)
             if shown { web?.frame = NSRect(origin: .zero, size: size) }
         }
-        // The 25-point square is an empty page's, never one to start from.
-        if let id = extensionID, ExtensionPopup.lastSize[id] != size, max(size.width, size.height) > 25 { ExtensionPopup.lastSize[id] = size }
+        // An empty page's size is never one to start from.
+        if let id = extensionID, ExtensionPopup.lastSize[id] != size, !ExtensionPopup.isEmpty(size) { ExtensionPopup.lastSize[id] = size }
         reveal()
     }
 
@@ -502,7 +521,7 @@ final class ExtensionPopup: NSObject, WKUIDelegate, WKNavigationDelegate, NSPopo
     private func leave(for url: URL?) {
         // The same rule as tabs.create: never a file on this Mac, never javascript:.
         if let url, (try? Extensions.mayOpen(url)) != nil {
-            Extensions.shared.browser?.open(url, foreground: true)
+            owner?.browser?.open(url, foreground: true)
         }
         close()
     }
@@ -542,7 +561,8 @@ final class PopupPage: NSObject, WKWebExtensionTab {
     }
 
     func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? {
-        (browser ?? Extensions.shared.browser).map(Extensions.shared.window(of:))
+        guard let owner = Extensions.owner(of: context) else { return nil }
+        return (browser ?? owner.browser).map(owner.window(of:))
     }
     func indexInWindow(for context: WKWebExtensionContext) -> Int { NSNotFound }
     func webView(for context: WKWebExtensionContext) -> WKWebView? { web }

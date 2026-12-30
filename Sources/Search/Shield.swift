@@ -6,7 +6,8 @@ import WebKit
 //
 // A content rule list is enforced inside WebKit's networking, before a request
 // is made and before a stylesheet is applied, so this costs nothing at run time
-// in the way a JavaScript blocker does.
+// in the way a JavaScript blocker does. Local responses for custom rules
+// are installed only on matching sites (FilterResponses).
 
 @MainActor
 final class Shield: ObservableObject {
@@ -27,6 +28,8 @@ final class Shield: ObservableObject {
 
     private(set) var list: WKContentRuleList?
     private var customLists: [WKContentRuleList] = []
+    private var responses = FilterResponses()
+    private let responding = NSHashTable<WKWebView>.weakObjects()
     private var preparing = false
     private var restoringCustomFilters = false
 
@@ -150,7 +153,26 @@ final class Shield: ObservableObject {
         }
     }
 
-    func setCustomList(_ lists: [WKContentRuleList]) {
+    func responseScript(for url: URL?, in web: WKWebView) -> WKUserScript? {
+        guard enabled, let url, url.scheme == "https" || url.scheme == "http",
+              let host = url.host()?.lowercased(), !isPaused(on: host),
+              let source = responses.script(for: host) else { return nil }
+        responding.add(web)
+        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page)
+    }
+
+    private func disableResponses(in web: WKWebView) {
+        // A page may have saved the wrapper. Retire it without replacing
+        // whatever the site has since assigned to window.fetch.
+        web.evaluateJavaScript("window.dispatchEvent(new Event('search-disable-filter-responses'))", completionHandler: nil)
+        responding.remove(web)
+    }
+
+    func setCustomList(_ lists: [WKContentRuleList], responses: FilterResponses = FilterResponses()) {
+        if self.responses != responses {
+            for web in responding.allObjects { disableResponses(in: web) }
+            self.responses = responses
+        }
         guard !customLists.elementsEqual(lists, by: { $0 === $1 }) else { return }
         customLists = lists
         apply()
@@ -320,6 +342,13 @@ final class Shield: ObservableObject {
         }
     }
 
+    /// The site a page's controller is tuned for, and whether the blocker
+    /// has it at all: a page it never had blocks nothing (#2660).
+    func tuned(_ controller: WKUserContentController) -> (watched: Bool, host: String?) {
+        let page = pages.object(forKey: controller)
+        return (page != nil, page?.host)
+    }
+
     /// Register new tabs even if neither list is ready yet.
     func protect(_ controller: WKUserContentController) {
         tune(controller, for: pages.object(forKey: controller)?.host)
@@ -327,6 +356,9 @@ final class Shield: ObservableObject {
 
     /// Reuse each controller's main-frame host across all windows and spaces.
     func apply() {
+        for web in responding.allObjects where !enabled || isPaused(on: web.url?.host()) {
+            disableResponses(in: web)
+        }
         for controller in pages.keyEnumerator().allObjects.compactMap({ $0 as? WKUserContentController }) {
             guard let page = pages.object(forKey: controller) else { continue }
             set(controller, page: page, on: enabled && !isPaused(on: page.host))

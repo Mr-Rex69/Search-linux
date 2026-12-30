@@ -31,10 +31,100 @@ final class LittleWindowFrameTests: XCTestCase {
         XCTAssertTrue(window.collectionBehavior.contains(.fullScreenDisallowsTiling))
         XCTAssertFalse(window.collectionBehavior.contains(.fullScreenPrimary))
         XCTAssertFalse(window.collectionBehavior.contains(.canJoinAllSpaces))
-        // Ordered in, it joins the desktop on screen, and keeps its own after.
+        // Ordered in, it joins the desktop on screen.
         let joining = OneWindow.joiningActiveSpace(LittleWindow.behavior)
         XCTAssertTrue(joining.contains(.moveToActiveSpace))
         XCTAssertTrue(joining.contains(.fullScreenAuxiliary))
+    }
+
+    /// Over another app in full screen it is a panel that leaves that app in
+    /// front, with the keys all the same; anywhere else a plain window
+    /// (reported by email: it still switched desktops in 1.0.30).
+    func testOverAFullScreenAppItIsAPanelThatDoesNotActivate() throws {
+        let panel = try XCTUnwrap(LittleWindow.make(overFullScreen: true) as? NSPanel)
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(panel.styleMask.isSuperset(of: [.titled, .closable, .resizable, .miniaturizable]))
+        XCTAssertTrue(panel.canBecomeKey)
+        XCTAssertTrue(panel.canBecomeMain)
+        XCTAssertFalse(panel.hidesOnDeactivate, "it stays when another app is clicked")
+        XCTAssertFalse(panel.becomesKeyOnlyIfNeeded)
+        let plain = LittleWindow.make(overFullScreen: false)
+        XCTAssertFalse(plain is NSPanel)
+        XCTAssertFalse(plain.styleMask.contains(.nonactivatingPanel))
+    }
+
+    /// What counts as an app in full screen: its window over the whole of a
+    /// screen, but for the strip beside a notch.
+    func testAFullScreenWindowFillsItsScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let fills = { StayBehind.fillsScreen($0, screen: screen, notch: $1) }
+        XCTAssertTrue(fills(screen, 0))
+        XCTAssertTrue(fills(CGRect(x: 0, y: 32, width: 1512, height: 950), 32))
+        XCTAssertFalse(fills(CGRect(x: 0, y: 25, width: 1512, height: 957), 0), "under the menu bar")
+        XCTAssertFalse(fills(CGRect(x: 0, y: 0, width: 756, height: 982), 0), "half of it")
+        XCTAssertFalse(fills(CGRect(x: 0, y: 32, width: 1512, height: 880), 32), "above the Dock")
+        let second = CGRect(x: 1512, y: -200, width: 1920, height: 1080)
+        XCTAssertTrue(StayBehind.fillsScreen(second, screen: second, notch: 0))
+    }
+
+    /// Made active a moment after it is ordered in, it still comes to the
+    /// desktop on screen rather than sliding you to another one: the move
+    /// to the active desktop is its own, not only the order-in's, so
+    /// onActiveSpace has nothing to take back once the window is placed
+    /// (reported by email: a link from an app in full screen switched
+    /// desktops).
+    func testMadeActiveItMovesToTheDesktopOnScreenRatherThanSwitching() throws {
+        let browser = Browser(record: WindowRecord())
+        let (little, window) = try preview(for: browser)
+        defer { little.close() }
+        XCTAssertTrue(window.collectionBehavior.contains(.moveToActiveSpace))
+        XCTAssertFalse(window.collectionBehavior.contains(.stationary))
+        XCTAssertEqual(OneWindow.joiningActiveSpace(LittleWindow.behavior), LittleWindow.behavior)
+        // What onActiveSpace puts back once macOS has placed it keeps the move.
+        OneWindow.onActiveSpace(window, after: nil) {}
+        let restored = expectation(description: "put back")
+        DispatchQueue.main.async { restored.fulfill() }
+        wait(for: [restored], timeout: 1)
+        XCTAssertTrue(window.collectionBehavior.contains(.moveToActiveSpace))
+        XCTAssertTrue(window.collectionBehavior.contains(.fullScreenAuxiliary))
+    }
+
+    /// Closed, a small window opened over another app for a link hands the
+    /// front back to that app, rather than leave the Mac to bring the
+    /// browser's window over it (reported by email) — unless the browser
+    /// was used meanwhile, another small window is still on screen, or it
+    /// isn't the window in use.
+    func testClosingHandsTheFrontBackToTheAppItCameOver() throws {
+        let own = ProcessInfo.processInfo.processIdentifier
+        XCTAssertEqual(LittleWindow.handBack(cameOver: 4242, own: own, inUse: true, othersShown: false), 4242)
+        XCTAssertNil(LittleWindow.handBack(cameOver: nil, own: own, inUse: true, othersShown: false))
+        XCTAssertNil(LittleWindow.handBack(cameOver: 4242, own: own, inUse: false, othersShown: false))
+        XCTAssertNil(LittleWindow.handBack(cameOver: 4242, own: own, inUse: true, othersShown: true))
+        XCTAssertNil(LittleWindow.handBack(cameOver: own, own: own, inUse: true, othersShown: false))
+
+        // Its button closes it: the app it came over is handed the front.
+        let browser = Browser(record: WindowRecord())
+        let (little, _) = try preview(for: browser)
+        little.came(over: 4242)
+        little.close()
+        XCTAssertEqual(LittleWindow.handedBack, 4242)
+        XCTAssertFalse(LittleWindow.all.contains { $0 === little })
+    }
+
+    func testClosingAfterTheBrowserWasUsedLeavesSearchInFront() throws {
+        let browser = Browser(record: WindowRecord())
+        let (little, _) = try preview(for: browser)
+        defer { little.close() }
+        let now = ProcessInfo.processInfo.systemUptime
+        little.came(over: 4343, at: now)
+        // The browser's window made key as the small window comes in: kept.
+        LittleWindow.browserWindowBecameKey(now: now + 0.2)
+        XCTAssertEqual(little.cameOver, 4343)
+        // Made key later, by the person going to it: closing leaves Search be.
+        LittleWindow.browserWindowBecameKey(now: now + StayBehind.window + 1)
+        XCTAssertNil(little.cameOver)
+        XCTAssertNil(LittleWindow.handBack(cameOver: little.cameOver, own: ProcessInfo.processInfo.processIdentifier,
+                                           inUse: true, othersShown: false))
     }
 
     /// Brought forward alone (idea 1675): the app's activation brought

@@ -48,6 +48,9 @@ final class DownloadLifecycleTests: XCTestCase {
         try FileManager.default.createDirectory(at: downloadFolder, withIntermediateDirectories: true)
         browser.prefs.downloads = downloadFolder
         browser.prefs.asksWhereToSave = false
+        // These ask for the same fixture again and again, some at once:
+        // the warning before a second download (DownloadTwiceTests) is off.
+        browser.prefs.warnsDownloadingTwice = false
 
         window = NSWindow(
             contentRect: NSRect(x: -20000, y: -20000, width: 700, height: 680),
@@ -224,6 +227,74 @@ final class DownloadLifecycleTests: XCTestCase {
         XCTAssertTrue(browser.loot.kept.allSatisfy { $0.path.hasPrefix(picked.path) })
     }
 
+    /// The server hung up while you were choosing where to save the file: it
+    /// is asked for once more, and arrives under the name picked (#2767).
+    func testAServerThatHungUpDuringTheSavePanelIsAskedAgain() async throws {
+        browser.prefs.asksWhereToSave = true
+        defer { browser.prefs.asksWhereToSave = false }
+        let picked = downloadFolder.appendingPathComponent("picked.bin")
+        Browser.picksForTest = { _ in
+            Thread.sleep(forTimeInterval: 2.5)
+            return picked
+        }
+        let tab = try await openFixturePage()
+        _ = try await startDownload("/impatient.bin", in: tab)
+        try await waitUntil { self.browser.loot.kept.contains { $0.path == picked.path } }
+        XCTAssertEqual(fixture.count("/impatient.bin"), 2)
+        XCTAssertEqual(try Data(contentsOf: picked), fixture.expectedBytes())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: downloadFolder.path), ["picked.bin"],
+                       "nothing half-written beside it")
+        XCTAssertTrue(browser.fetches.entries.isEmpty)
+    }
+
+    /// With no question to wait on, or well under way, a lost line stays
+    /// failed, for Resume or Retry.
+    func testOnlyADownloadHeldForAnAnswerIsAskedAgain() throws {
+        let lost = URLError(.networkConnectionLost)
+        let web = WKWebView()
+        let entry = FetchEntry(name: "a.bin", request: URLRequest(url: URL(string: "https://a.example/a.bin")!), webView: web)
+        entry.failed(lost, resumeData: nil)
+        XCTAssertFalse(Browser.asksAgainAfterAnswer(entry, lost))
+        entry.heldForAnswer = true
+        XCTAssertTrue(Browser.asksAgainAfterAnswer(entry, lost))
+        XCTAssertFalse(Browser.asksAgainAfterAnswer(entry, URLError(.cannotWriteToFile)))
+        let progress = Progress(totalUnitCount: 100 << 20)
+        progress.completedUnitCount = 20 << 20
+        entry.record(progress)
+        XCTAssertFalse(Browser.asksAgainAfterAnswer(entry, lost), "20 MB in is worth resuming, not starting over")
+    }
+
+    /// An exFAT or FAT drive numbers a file only with its first byte: the
+    /// empty one macOS showed a moment before is the same file.
+    func testAFileOnAnExternalDriveKeepsItsIdentityPastItsFirstByte() {
+        typealias Version = FetchEntry.PartialFileVersion
+        let now = Date()
+        let empty = Version(volume: 1, inode: 18_446_744_073_709_551_612, size: 0, modified: now)
+        let begun = Version(volume: 1, inode: 9, size: 1000, modified: now)
+        XCTAssertTrue(empty.isSameFile(as: begun))
+        XCTAssertFalse(begun.isSameFile(as: Version(volume: 1, inode: 10, size: 2000, modified: now)), "another file put there")
+        XCTAssertFalse(Version(volume: 1, inode: 8, size: 0, modified: now).isSameFile(as: begun), "on a Mac's own disk an empty file has its number")
+        XCTAssertFalse(empty.isSameFile(as: Version(volume: 2, inode: 9, size: 1000, modified: now)))
+    }
+
+    /// The same on a real one, by hand: SEARCH_DOWNLOAD_VOLUME names a folder
+    /// on an exFAT disk image. A failed download there resumes in place.
+    func testAFailedDownloadOnAnExFATVolumeResumes() async throws {
+        guard let volume = ProcessInfo.processInfo.environment["SEARCH_DOWNLOAD_VOLUME"], !volume.isEmpty else {
+            throw XCTSkip("no volume given")
+        }
+        browser.prefs.downloads = URL(fileURLWithPath: volume, isDirectory: true)
+        let tab = try await openFixturePage()
+        let entry = try await startDownload("/failure.bin", in: tab)
+        try await waitUntil { entry.state == .failed }
+        let destination = try XCTUnwrap(entry.destination)
+        XCTAssertTrue(entry.partialFileIsOurs, "the file it began is still its own")
+        browser.resumeDownload(entry)
+        try await waitUntil { self.browser.loot.kept.contains { $0.path == destination.path } }
+        XCTAssertEqual(try Data(contentsOf: destination), fixture.expectedBytes())
+        try? FileManager.default.removeItem(at: destination)
+    }
+
     func testDeletedSpaceTakesItsRunningDownloadWithIt() async throws {
         let tab = try await openFixturePage()
         let entry = try await startDownload("/cancel.bin", in: tab)
@@ -356,6 +427,21 @@ final class DownloadLifecycleTests: XCTestCase {
         XCTAssertTrue(fixture.cookies("/private.bin").contains { $0?.contains("download-session=fixture-cookie") == true })
     }
 
+    func testLineMarksADownloadComingInThenSaved() async throws {
+        let tab = try await openFixturePage()
+        let entry = try await startDownload("/range.bin", in: tab)
+        try await waitUntil { entry.destination != nil }
+        XCTAssertEqual(browser.announcedSymbol, "arrow.down.circle.fill")
+        XCTAssertNil(browser.announcedFile)
+
+        try await waitUntil { !browser.loot.kept.isEmpty }
+        XCTAssertEqual(browser.announcedSymbol, "checkmark.circle.fill")
+        XCTAssertEqual(browser.announcedFile?.path, browser.loot.kept.first?.path)
+
+        browser.announce("Address copied")
+        XCTAssertNil(browser.announcedSymbol, "only a download's line is marked")
+    }
+
     func testPDFSavedFromPrivatePageIsAnnouncedButNeverListed() async throws {
         let address = URL(string: "https://example.test/paper.pdf")
         let pdf = Data("%PDF".utf8)
@@ -365,12 +451,16 @@ final class DownloadLifecycleTests: XCTestCase {
         browser.webView(ordinary.web, saveDataToFile: pdf, suggestedFilename: "kept.pdf",
                         mimeType: "application/pdf", originatingURL: address)
         XCTAssertEqual(browser.loot.kept.map(\.name), ["kept.pdf"])
+        XCTAssertEqual(browser.announcedFile?.lastPathComponent, "kept.pdf")
+        XCTAssertEqual(browser.announcedSymbol, "checkmark.circle.fill")
         browser.loot.forgetAll()
 
         let shy = browser.open(URL(string: "about:blank")!, foreground: true, from: Tab(shy: true))
         browser.webView(shy.web, saveDataToFile: pdf, suggestedFilename: "shy.pdf",
                         mimeType: "application/pdf", originatingURL: address)
         XCTAssertEqual(browser.announcement, "Saved shy.pdf")
+        XCTAssertEqual(browser.announcedSymbol, "checkmark.circle.fill")
+        XCTAssertNil(browser.announcedFile)
         XCTAssertTrue(FileManager.default.fileExists(atPath: downloadFolder.appendingPathComponent("shy.pdf").path))
         XCTAssertTrue(browser.loot.kept.isEmpty, "a private tab's PDF left its name and host in downloads.json")
         browser.close(shy)
@@ -605,6 +695,24 @@ final class DownloadLifecycleTests: XCTestCase {
 /// gets no downloads file back when it lands.
 @MainActor
 final class DeletedProfileDownloadsTests: XCTestCase {
+    override class func setUp() {
+        TestWorld.enter()
+        super.setUp()
+    }
+
+    func testDeletingAProfileReleasesOnlyItsButtonEvenAfterALateLookup() {
+        let profile = Profiles.shared.add(named: "Downloads test")
+        let fetches = Shared.fetches
+        let personal = fetches.gauge(of: Profile.personalID)
+        weak var gauge = fetches.gauge(of: profile.id)
+        XCTAssertNotNil(gauge)
+        Profiles.shared.delete(profile.id)
+        XCTAssertNil(gauge)
+        gauge = fetches.gauge(of: profile.id)
+        XCTAssertNil(gauge, "a late lookup cannot restore the cached button")
+        XCTAssertTrue(fetches.gauge(of: Profile.personalID) === personal)
+    }
+
     func testADeletedProfilesListIsNeverWrittenAgain() {
         let kept = UUID(), gone = UUID()
         XCTAssertTrue(Loot.of(kept).persists)

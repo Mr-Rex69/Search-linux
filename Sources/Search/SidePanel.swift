@@ -51,6 +51,78 @@ enum PanelSites {
         guard let scheme = url?.scheme?.lowercased() else { return false }
         return scheme == "https" || scheme == "http"
     }
+
+    /// Your own sites in View › Side Panel, under the offered ones (#2681):
+    /// kept from the menu with the page you're on, none until you keep one.
+    struct Own: Equatable {
+        var name: String
+        var url: URL
+
+        var plist: [String: String] { ["name": name, "url": url.absoluteString] }
+
+        init(name: String, url: URL) {
+            self.name = name
+            self.url = url
+        }
+
+        init?(plist: Any) {
+            guard let fields = plist as? [String: String], let name = fields["name"], !name.isEmpty,
+                  let url = fields["url"].flatMap(URL.init(string:)), PanelSites.allowed(url) else { return nil }
+            self.init(name: name, url: url)
+        }
+    }
+
+    nonisolated static let ownKey = "panel.ownSites"
+
+    /// One site, as the panel tells them apart (Browser.showSiteInPanel):
+    /// by host, www. or not.
+    private static func site(_ url: URL?) -> String? {
+        guard let host = url?.host()?.lowercased(), !host.isEmpty else { return nil }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    /// Whether two addresses are one site: host, www. or not, and port.
+    /// A page on plain http never stands in for the https one asked for.
+    static func same(_ page: URL?, as asked: URL?) -> Bool {
+        guard let page, let asked, let site = site(page), site == Self.site(asked), page.port == asked.port else { return false }
+        return page.scheme?.lowercased() == "https" || asked.scheme?.lowercased() == "http"
+    }
+
+    /// Whether a page's site is already in the menu, offered or yours.
+    static func listed(_ url: URL?, own: [Own]) -> Bool {
+        guard let site = site(url) else { return false }
+        return (offered.map(\.url) + own.map(\.url)).contains { Self.site($0) == site }
+    }
+
+    /// The menu's name for a page: its title, else its site; short enough
+    /// for a menu.
+    static func name(for url: URL, title: String) -> String {
+        // A page names itself: no line breaks, control or direction
+        // characters in a menu item, which could make it read as another.
+        let plain = String(String.UnicodeScalarView(title.unicodeScalars.map { scalar in
+            CharacterSet.controlCharacters.contains(scalar) || CharacterSet.newlines.contains(scalar) ? " " : scalar
+        }.filter { !(0x200E...0x200F).contains($0.value) && !(0x202A...0x202E).contains($0.value) && !(0x2066...0x2069).contains($0.value) }))
+        let trimmed = plain.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let name = trimmed.isEmpty ? site(url) ?? url.absoluteString : trimmed
+        return name.count > 40 ? String(name.prefix(39)) + "…" : name
+    }
+
+    /// The list with a page kept at its end: only the web, and once per
+    /// site, offered ones included.
+    static func keeping(_ url: URL, title: String, in own: [Own]) -> [Own] {
+        guard allowed(url), !listed(url, own: own) else { return own }
+        // Kept without a name and password in the address, if it had one.
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        parts?.user = nil
+        parts?.password = nil
+        return own + [Own(name: name(for: url, title: title), url: parts?.url ?? url)]
+    }
+
+    /// Yours, of the site a page is on: the one Remove takes out.
+    static func own(_ url: URL?, in own: [Own]) -> Own? {
+        guard let site = site(url) else { return nil }
+        return own.first { Self.site($0.url) == site }
+    }
 }
 
 extension Preferences {
@@ -83,9 +155,7 @@ extension Browser {
         // (Extensions' `hidden`): no address, no title, no view to run a
         // script in. A panel of its own beside that page would be a panel
         // about a page it cannot see, so it doesn't open there.
-        guard !Browser.holdsPanel(shy: panelPanes(tab).contains { $0.shy },
-                                  letIn: Extensions.mayGoPrivate(context))
-        else { return .notHere }
+        guard !holdsPanel(of: context, for: tab) else { return .notHere }
         let content = SidePanelContent.page(extensionID: context.uniqueIdentifier, url: url, tab: tab)
         guard SidePanelPages.shared.load(url, from: context, in: self, for: tab) else { return .noPanel }
         if let tab { SidePanelPages.shared.bind(content, to: tab, in: self) }
@@ -117,19 +187,61 @@ extension Browser {
     /// A website in this window's side panel, signed in as this space's tabs
     /// are (Settings › General › Websites in the side panel). The same site
     /// again closes it, as a second press on an extension's button does.
+    /// `resuming`: the site's page kept since it was closed will do, wherever
+    /// it was left. `last`: where to open it when there is none.
     @discardableResult
-    func showSiteInPanel(_ url: URL) -> Bool {
+    func showSiteInPanel(_ url: URL, resuming: Bool = false, at last: URL? = nil) -> Bool {
         guard prefs.sitesInPanel, PanelSites.allowed(url), !isPopup else { return false }
         if sidePanelShown, case .site = sidePanel, SidePanelPages.shared.siteArrived(in: self)?.host() == url.host() {
             closeSidePanel()
             return true
         }
         if case .page(_, _, let tab?) = sidePanel { SidePanelPages.shared.unbind(tab, in: self) }
-        SidePanelPages.shared.loadSite(url, space: spaceID, in: self)
-        sidePanel = .site(url: url, space: spaceID)
-        sidePanelShown = true
+        if !resuming || !resumeSitePanel(on: url) {
+            let start = last ?? url
+            SidePanelPages.shared.loadSite(start, space: spaceID, in: self)
+            sidePanel = .site(url: start, space: spaceID)
+            sidePanelShown = true
+        }
         prefs.panelSite = url.absoluteString
         return true
+    }
+
+    /// The website kept since the panel closed, back as it was left. False
+    /// with none for these sign-ins, or one on another site than `url`.
+    private func resumeSitePanel(on url: URL? = nil) -> Bool {
+        guard let arrived = SidePanelPages.shared.resumeSite(on: url, in: self) else { return false }
+        sidePanel = .site(url: arrived, space: spaceID)
+        sidePanelShown = true
+        return true
+    }
+
+    /// Whose sign-ins the panel's last address belongs to: it only opens
+    /// again in the same profile and space.
+    private var panelPlace: String { "\(profileID.uuidString)/\(spaceID.uuidString)" }
+
+    /// View › Side Panel › Keep This Page in Side Panel (#2681): the page in
+    /// front, under the offered sites from then on. Never a private tab's.
+    var canKeepInPanel: Bool {
+        guard let tab = active, tab.isWeb, !tab.shy, let url = tab.address else { return false }
+        return PanelSites.allowed(url) && !PanelSites.listed(url, own: prefs.panelOwnSites)
+    }
+
+    func keepInPanel() {
+        guard canKeepInPanel, let tab = active, let url = tab.address else { return }
+        prefs.panelOwnSites = PanelSites.keeping(url, title: tab.title, in: prefs.panelOwnSites)
+        announce("In View › Side Panel")
+    }
+
+    /// Yours, of the site in the panel now: what Remove offers to take out.
+    var panelOwnSite: PanelSites.Own? {
+        guard sidePanelShown, case .site(let url, _) = sidePanel else { return nil }
+        return PanelSites.own(SidePanelPages.shared.siteArrived(in: self) ?? url, in: prefs.panelOwnSites)
+            ?? PanelSites.own(url, in: prefs.panelOwnSites)
+    }
+
+    func removeFromPanel(_ site: PanelSites.Own) {
+        prefs.panelOwnSites.removeAll { $0 == site }
     }
 
     /// View › Side Panel › Show Side Panel: the site last there, or Claude,
@@ -137,8 +249,12 @@ extension Browser {
     func toggleSitePanel() {
         guard prefs.sitesInPanel else { return }
         if sidePanelShown { return closeSidePanel() }
-        let last = URL(string: prefs.panelSite).flatMap { PanelSites.allowed($0) ? $0 : nil }
-        showSiteInPanel(last ?? PanelSites.offered[0].url)
+        if !isPopup, resumeSitePanel() { return }
+        let site = URL(string: prefs.panelSite).flatMap { PanelSites.allowed($0) ? $0 : nil } ?? PanelSites.offered[0].url
+        // Where it was left, unless it had wandered off to another site; and
+        // never in the private window, told nothing of the others'.
+        let last = !privateWindow && prefs.panelLast["place"] == panelPlace ? prefs.panelLast["url"].flatMap(URL.init(string:)) : nil
+        showSiteInPanel(site, at: PanelSites.same(last, as: site) ? last : nil)
     }
 
     /// The store this window's tabs use in `space`: that space's, inside the
@@ -174,7 +290,7 @@ extension Browser {
     func sitePanelToTab() {
         guard case .site(let first, _) = sidePanel else { return }
         let url = SidePanelPages.shared.siteArrived(in: self) ?? first
-        closeSidePanel()
+        closeSidePanel(keeping: false)
         open(url, foreground: true)
     }
 
@@ -196,9 +312,16 @@ extension Browser {
         sidePanel = .site(url: url, space: spaceID)
     }
 
-    /// Closed: an extension's page is let go, as Chrome does.
-    func closeSidePanel() {
+    /// Closed: an extension's page is let go, as Chrome does. A website's is
+    /// kept for next time if Settings says so (SidePanelPages.keepSite),
+    /// unless not `keeping`, and never in the private window: nothing of
+    /// it is written down.
+    func closeSidePanel(keeping: Bool = true) {
         if case .page(_, _, let tab?) = sidePanel { SidePanelPages.shared.unbind(tab, in: self) }
+        if case .site = sidePanel, keeping, !privateWindow, prefs.keepsPanelSite, let url = SidePanelPages.shared.keepSite(in: self) {
+            // For once the page is gone. Never a password in an address.
+            prefs.panelLast = url.user == nil ? ["place": panelPlace, "url": url.absoluteString] : [:]
+        }
         SidePanelPages.shared.drop(in: self)
         sidePanelShown = false
         sidePanel = nil
@@ -233,7 +356,7 @@ extension Browser {
     private func sidePanelReturns(to tab: Tab) {
         guard #available(macOS 15.4, *), sidePanel == nil,
               case .page(let id, let url, _)? = SidePanelPages.shared.bound(to: tab.id, in: self),
-              let context = Extensions.shared.contexts[id]
+              let context = Extensions.of(profileID).contexts[id]
         else { return }
         showSidePanel(context, url: url, for: tab.id)
     }
@@ -248,13 +371,19 @@ extension Browser {
     var sidePanelHeld: Bool {
         guard case .page(let id, _, _) = sidePanel, panelPanes().contains(where: { $0.shy })
         else { return false }
-        guard #available(macOS 15.4, *), let context = Extensions.shared.contexts[id] else { return true }
-        return Browser.holdsPanel(shy: true, letIn: Extensions.mayGoPrivate(context))
+        guard #available(macOS 15.4, *), let context = Extensions.of(profileID).contexts[id] else { return true }
+        return Browser.holdsPanel(shy: true, letIn: context.hasAccessToPrivateData)
     }
 
     /// The decision itself, away from a window: a private page on screen and
     /// an extension not let into private tabs hold its panel back.
     static func holdsPanel(shy: Bool, letIn: Bool) -> Bool { shy && !letIn }
+
+    /// Whether this extension's panel is held back from the pages in front.
+    @available(macOS 15.4, *)
+    func holdsPanel(of context: WKWebExtensionContext, for tab: Tab.ID? = nil) -> Bool {
+        Browser.holdsPanel(shy: panelPanes(tab).contains { $0.shy }, letIn: context.hasAccessToPrivateData)
+    }
 
     /// The pages a panel sits beside: the tab it was opened for, else the
     /// one in front, and in Split View the other half of its pair, since
@@ -317,8 +446,16 @@ final class SidePanelPages: NSObject {
     private var parked: [ObjectIdentifier: [(tab: Tab.ID, page: Page)]] = [:]
     static let keeps = 4
 
+    /// Each window's website, kept after the panel closed on it.
+    private var kept: [ObjectIdentifier: Page] = [:]
+
     /// The page up in this window's panel, for SidePanelView and the bench.
     func web(in browser: Browser) -> WKWebView? { pages[ObjectIdentifier(browser)]?.web }
+
+    /// Website panels follow the page frame rate. Extension panels use their own configuration.
+    var siteViews: [WKWebView] {
+        pages.values.compactMap { $0.owner == nil ? $0.web : nil } + kept.values.map(\.web)
+    }
 
     /// A website's page that arrived (committed) in this window's panel: what
     /// its line names, what goes to a tab and what follows a space switch.
@@ -399,6 +536,60 @@ final class SidePanelPages: NSObject {
     /// How many tabs' panels this window keeps behind, for the bench.
     func parkedCount(in browser: Browser) -> Int { parked[ObjectIdentifier(browser)]?.count ?? 0 }
 
+    /// The panel closed on a website: its page out of the window and kept,
+    /// silent. Where it was, or nil for one not worth keeping: it never
+    /// arrived, or keeps crashing.
+    func keepSite(in browser: Browser) -> URL? {
+        let key = ObjectIdentifier(browser)
+        guard let page = pages[key], let delegate = page.delegate as? SitePanelDelegate,
+              let arrived = delegate.arrived, !delegate.gaveUp else { return nil }
+        pages[key] = nil
+        // Paused first, so nothing plays by itself once it is back.
+        // Empty handlers, not nil: see Tab.discard (#1031).
+        page.web.pauseAllMediaPlayback {}
+        page.web.setAllMediaPlaybackSuspended(true) {}
+        page.web.closeAllMediaPresentations {}
+        page.web.removeFromSuperview()
+        kept[key] = page
+        return arrived
+    }
+
+    /// The kept website back in the panel, and where it is: only with the
+    /// sign-ins it had, and on `url`'s site if given.
+    func resumeSite(on url: URL?, in browser: Browser) -> URL? {
+        let key = ObjectIdentifier(browser)
+        guard let page = kept[key], let arrived = (page.delegate as? SitePanelDelegate)?.arrived,
+              page.web.configuration.websiteDataStore === browser.panelStore(browser.spaceID),
+              url == nil || PanelSites.same(arrived, as: url)
+        else { return nil }
+        kept[key] = nil
+        drop(in: browser)
+        page.web.setAllMediaPlaybackSuspended(false) {}
+        pages[key] = page
+        return arrived
+    }
+
+    /// The website a window keeps behind.
+    func keptSite(in browser: Browser) -> WKWebView? { kept[ObjectIdentifier(browser)]?.web }
+
+    func dropKept(in browser: Browser) {
+        kept.removeValue(forKey: ObjectIdentifier(browser)).map(close)
+    }
+
+    /// Every window's: memory is short.
+    func dropKept() {
+        kept.values.forEach(close)
+        kept = [:]
+    }
+
+    /// The setting off, sites or history cleared, a space deleted or its
+    /// sign-ins changed: no closed page stays behind, nor its address. Every
+    /// window's, being rare.
+    func forgetKept() {
+        dropKept()
+        Shared.prefs.panelLast = [:]
+    }
+
     private func close(_ page: Page) {
         page.web.stopLoading()
         page.web.navigationDelegate = nil
@@ -411,12 +602,15 @@ final class SidePanelPages: NSObject {
     /// private tab's store. No window opens from it without a click.
     func loadSite(_ url: URL, space: UUID, in browser: Browser) {
         drop(in: browser)
+        dropKept(in: browser)
         // The window's profile's store for that space: signed in where
         // this window's tabs are, never another profile's.
         Store.network()
         let configuration = Web.configuration(space: space, store: browser.panelStore(space))
+        FrameRate.apply(to: configuration.preferences)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 380, height: 600), configuration: configuration)
+        let make = { WKWebView(frame: NSRect(x: 0, y: 0, width: 380, height: 600), configuration: configuration) }
+        let web = if #available(macOS 15.4, *) { Extensions.page(configuration, make) } else { make() }
         let delegate = SitePanelDelegate(browser: browser)
         delegate.watch(web)
         web.navigationDelegate = delegate
@@ -427,6 +621,11 @@ final class SidePanelPages: NSObject {
         Web.inspectable(web)
         SidePanelPages.holdForFirstFrame(web)
         SidePanelPages.leaveKeys(web)
+        // The blocker, as on a tab's page (Tab.build): its lists and your
+        // own filters, on or off for the site it opens on (#2660). Left
+        // out, the panel loaded what every tab blocked.
+        Shield.shared.protect(web.configuration.userContentController)
+        Shield.shared.tune(web.configuration.userContentController, for: browser.curtain.host(of: url))
         web.load(URLRequest(url: url))
         pages[ObjectIdentifier(browser)] = Page(web: web, delegate: delegate)
     }
@@ -478,13 +677,14 @@ final class SidePanelPages: NSObject {
 
     /// A window gone for good: none of its tabs will bring a panel back.
     func forget(in browser: Browser) {
+        dropKept(in: browser)
         bound[ObjectIdentifier(browser)] = nil
         parked.removeValue(forKey: ObjectIdentifier(browser))?.forEach { close($0.page) }
     }
 
     /// An extension gone: its panels with it.
-    func forget(_ id: String) {
-        for browser in Browsers.all {
+    func forget(_ id: String, in browsers: [Browser]) {
+        for browser in browsers {
             if case .page(let shown, _, _) = browser.sidePanel, shown == id { browser.closeSidePanel() }
             bound[ObjectIdentifier(browser)] = bound[ObjectIdentifier(browser)]?.filter {
                 if case .page(let owner, _, _) = $0.value { return owner != id }
@@ -507,6 +707,10 @@ final class SidePanelPages: NSObject {
 private final class SitePanelDelegate: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     weak var browser: Browser?
     init(browser: Browser) { self.browser = browser }
+    /// Closed and kept out of sight: it opens nothing, and a crash ends it.
+    private func isKept(_ web: WKWebView) -> Bool {
+        browser.map { SidePanelPages.shared.keptSite(in: $0) === web } ?? false
+    }
 
     /// The window, for a page that asks its size: a site in the panel reads
     /// it as a tab's page does (see Browser.windowFrame, #666).
@@ -522,7 +726,17 @@ private final class SitePanelDelegate: NSObject, ObservableObject, WKNavigationD
     @Published private(set) var arrived: URL?
     private var watching: NSKeyValueObservation?
 
+    private var styleChanges: AnyCancellable?
+    private var styleScript: WKUserScript?
+    private var refreshStyleOnCommit = false
+
     func watch(_ web: WKWebView) {
+        styleChanges = SiteStyles.shared.changed.sink { [weak self, weak web] host in
+            guard let self, let web, let here = SiteStyles.host(of: arrived),
+                  host == nil || host == here else { return }
+            if web.isLoading { refreshStyleOnCommit = true }
+            applyStyle(to: web, host: here)
+        }
         watching = web.observe(\.url, options: [.new]) { [weak self] web, _ in
             let now = web.url
             DispatchQueue.main.async {
@@ -538,6 +752,52 @@ private final class SitePanelDelegate: NSObject, ObservableObject, WKNavigationD
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         arrived = webView.url
+        // Back and Forward can restore an old document without running its
+        // start scripts. Pick up edits made while it was away.
+        if refreshStyleOnCommit, let host = SiteStyles.host(of: arrived) {
+            applyStyle(to: webView, host: host)
+        }
+        refreshStyleOnCommit = false
+        let site = SiteStyles.host(of: arrived)
+        SiteFonts.hand(SiteStyles.shared.css(on: site), of: site, to: webView)
+    }
+
+    private func applyStyle(to web: WKWebView, host: String) {
+        let css = SiteStyles.shared.css(on: host) ?? ""
+        web.callInSearch(Self.onSite(SiteStyles.live), arguments: ["host": host, "css": css])
+        SiteFonts.hand(css, of: host, to: web)
+    }
+
+    /// Check the document itself too: a redirect or a live edit can race a load.
+    private static func onSite(_ body: String) -> String {
+        """
+        if ((location.protocol === 'https:' || location.protocol === 'http:') &&
+            location.hostname.toLowerCase().replace(/^www[.]/, '') === host) {
+            \(body)
+        }
+        """
+    }
+
+    private func prepareStyle(for url: URL?, in web: WKWebView) {
+        let host = SiteStyles.host(of: url)
+        let css = SiteStyles.shared.css(on: host)
+        guard styleScript != nil || css != nil else { return }
+        let controller = web.configuration.userContentController
+        if let styleScript {
+            let keep = controller.userScripts.filter { $0 !== styleScript }
+            controller.removeAllUserScripts()
+            keep.forEach(controller.addUserScript)
+            self.styleScript = nil
+        }
+        guard let host, let css else { return }
+        let source = "(function(host) { \(Self.onSite(SiteStyles.script(css))) })(\(SiteStyles.literal(host)));"
+        let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+        styleScript = script
+        controller.addUserScript(script)
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        prepareStyle(for: webView.url, in: webView)
     }
 
     @objc(_webView:renderingProgressDidChange:)
@@ -553,23 +813,67 @@ private final class SitePanelDelegate: NSObject, ObservableObject, WKNavigationD
         SidePanelPages.showFirstFrame(webView)
     }
 
+    /// Match the document that will load, including the last hop of a redirect.
+    /// A subframe must not replace the main page's set. The scripts themselves
+    /// still check each frame's address and run in their usual content world.
+    private var pageScripts: [WKUserScript] = []
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard navigationResponse.canShowMIMEType else { return decisionHandler(.cancel) }
+        if navigationResponse.isForMainFrame {
+            updateScripts(in: webView, for: navigationResponse.response.url)
+        }
+        decisionHandler(.allow)
+    }
+
+    private func updateScripts(in web: WKWebView, for url: URL?) {
+        var next = UserScripts.shared.scripts(for: url)
+        // Your filters' answers for this site, as a tab's page gets them
+        // (Tab's scripts, Shield.responseScript).
+        if let shield = Shield.shared.responseScript(for: url, in: web) { next.append(shield) }
+        guard !pageScripts.elementsEqual(next, by: ===) else { return }
+        let controller = web.configuration.userContentController
+        if !pageScripts.isEmpty {
+            // WebKit removes scripts in bulk. Keep anything the panel did not install here.
+            let old = Set(pageScripts.map(ObjectIdentifier.init))
+            let keep = controller.userScripts.filter { !old.contains(ObjectIdentifier($0)) }
+            controller.removeAllUserScripts()
+            keep.forEach(controller.addUserScript)
+        }
+        next.forEach(controller.addUserScript)
+        pageScripts = next
+    }
+
     /// Crashes in a row: the page is made again twice a minute at most, then
     /// left as it is (the panel's line still closes it or opens it in a tab).
     private var crashes = CrashCount()
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.shouldPerformDownload { return decisionHandler(.cancel) }
-        guard navigationAction.targetFrame?.isMainFrame == true else { return decisionHandler(.allow) }
+                 preferences: WKWebpagePreferences,
+                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        if navigationAction.shouldPerformDownload { return decisionHandler(.cancel, preferences) }
+        guard navigationAction.targetFrame?.isMainFrame == true else { return decisionHandler(.allow, preferences) }
         let url = navigationAction.request.url
-        if PanelSites.allowed(url) || url?.scheme?.lowercased() == "about" { return decisionHandler(.allow) }
-        decisionHandler(.cancel)
+        guard PanelSites.allowed(url) || url?.scheme?.lowercased() == "about" else { return decisionHandler(.cancel, preferences) }
+        refreshStyleOnCommit = navigationAction.navigationType == .backForward
+        prepareStyle(for: url, in: webView)
+        // The blocker on or off for where it is going, a site paused in
+        // its card as well, as for a tab (Browser's decidePolicyFor).
+        if let browser {
+            Shield.shared.tune(webView.configuration.userContentController, for: browser.curtain.host(of: url))
+        }
+        // Settings › Privacy › Tell sites not to sell or share your data,
+        // as for a tab: from this navigation, a switch moved since included
+        // (#2666). A store that keeps nothing always has it, as private tabs.
+        PrivacySignal.apply(to: preferences, shy: !webView.configuration.websiteDataStore.isPersistent)
+        decisionHandler(.allow, preferences)
     }
 
     /// A link to a new window: a tab, after a click in the panel.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if PanelSites.allowed(navigationAction.request.url), let url = navigationAction.request.url {
+        if !isKept(webView), PanelSites.allowed(navigationAction.request.url), let url = navigationAction.request.url {
             browser?.open(url, foreground: true)
         }
         return nil
@@ -591,6 +895,7 @@ private final class SitePanelDelegate: NSObject, ObservableObject, WKNavigationD
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if let browser, isKept(webView) { return SidePanelPages.shared.dropKept(in: browser) }
         guard crashes.another() else { return }
         reloads += 1
         webView.reload()
@@ -730,7 +1035,7 @@ private final class PanelDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
         // element.click() counts as a link too). A page setting `location`
         // over and over by itself would otherwise fill the window with tabs.
         guard #available(macOS 15.4, *), [.linkActivated, .formSubmitted].contains(navigationAction.navigationType),
-              let touch = base.host.flatMap({ Extensions.touched[$0] }),
+              let browser, let touch = base.host.flatMap({ Extensions.touched[Extensions.of(browser.profileID).scoped($0)] }),
               Date().timeIntervalSince(touch) < 1, touch != usedTouch
         else { return }
         usedTouch = touch
@@ -788,13 +1093,24 @@ enum PanelFrameFallback {
 /// What is in the side panel, filling the card the window gives it.
 struct SidePanelView: View {
     @ObservedObject var browser: Browser
+    /// A toolbar of its own this tall in place of its line (SidePanelToolbar).
+    var head: CGFloat = 0
 
     var body: some View {
         switch browser.sidePanel {
+        case .page where head > 0, .site where head > 0:
+            VStack(spacing: 0) {
+                // Its own toolbar for each page made, watching that page.
+                let web = SidePanelPages.shared.web(in: browser)
+                SidePanelToolbar(browser: browser, web: web, height: head)
+                    .id(web.map(ObjectIdentifier.init))
+                Rectangle().fill(Palette.hairline).frame(height: 1)
+                PanelPage(web: web)
+            }
         case .page(let id, _, _):
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    if #available(macOS 15.4, *), let icon = Extensions.shared.contexts[id]?.webExtension.icon(for: CGSize(width: 16, height: 16)) {
+                    if #available(macOS 15.4, *), let icon = Extensions.of(browser.profileID).contexts[id]?.webExtension.icon(for: CGSize(width: 16, height: 16)) {
                         Image(nsImage: icon).resizable().interpolation(.high).frame(width: 14, height: 14)
                     }
                     Text(Browser.extensionName(id))
@@ -917,6 +1233,9 @@ struct SidePanelBeside: View {
     let card: Bool
     /// As wide as it is drawn: the width asked for, or less in a narrow window.
     let width: CGFloat
+    /// Its own toolbar's height, beside the page's (SidePanelToolbar);
+    /// nought for the panel's usual line.
+    var head: CGFloat = 0
     /// The width while the handle is held, nil once it is let go, for the
     /// window to draw the panel and the page at (see HeldEdges).
     var onDrag: (CGFloat?) -> Void = { _ in }
@@ -930,7 +1249,7 @@ struct SidePanelBeside: View {
     var body: some View {
         HStack(spacing: 0) {
             if !onLeft { edge }
-            SidePanelView(browser: browser)
+            SidePanelView(browser: browser, head: head)
                 .background(Palette.ground)
                 .modifier(CardEdge(on: card))
                 .frame(width: width)
@@ -986,5 +1305,158 @@ struct SidePanelBeside: View {
                 start = nil
                 onDrag(nil)
             }
+    }
+}
+
+/// The side panel's own toolbar, with Settings' toolbar for the page beside
+/// the Side Panel and Show Side Panel's toolbar on: back, forward and reload
+/// for the panel's page, and where it is, as tall as the page's toolbar
+/// beside it so the two read as one row. A website's address can be typed
+/// over, and it goes into a tab of its own from here; an extension's page
+/// shows the extension's name instead. Close at the end, as on its line.
+struct SidePanelToolbar: View {
+    @ObservedObject var browser: Browser
+    @StateObject private var nav: Nav
+    let height: CGFloat
+    @State private var typed = ""
+    @FocusState private var typing: Bool
+
+    init(browser: Browser, web: WKWebView?, height: CGFloat) {
+        self.browser = browser
+        self.height = height
+        _nav = StateObject(wrappedValue: Nav(web))
+    }
+
+    /// The panel's page as it goes: where it is, and where it can go.
+    @MainActor final class Nav: ObservableObject {
+        let web: WKWebView?
+        @Published var back = false
+        @Published var forward = false
+        @Published var loading = false
+        @Published var url: URL?
+
+        init(_ web: WKWebView?) {
+            self.web = web
+            guard let web else { return }
+            web.publisher(for: \.canGoBack).receive(on: RunLoop.main).assign(to: &$back)
+            web.publisher(for: \.canGoForward).receive(on: RunLoop.main).assign(to: &$forward)
+            web.publisher(for: \.isLoading).receive(on: RunLoop.main).assign(to: &$loading)
+            // A website's address is the page that arrived (committed), as
+            // the panel's line names it: never one only on its way, which a
+            // page could start and hold to pass for another site.
+            if let site = web.navigationDelegate as? SitePanelDelegate {
+                site.$arrived.receive(on: RunLoop.main).assign(to: &$url)
+            } else {
+                web.publisher(for: \.url).receive(on: RunLoop.main).assign(to: &$url)
+            }
+        }
+    }
+
+    private var isSite: Bool {
+        if case .site = browser.sidePanel { return true }
+        return false
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            door("chevron.left", help: "Back", on: nav.back) { nav.web?.goBack() }
+            door("chevron.right", help: "Forward", on: nav.forward) { nav.web?.goForward() }
+            door(nav.loading ? "xmark" : "arrow.clockwise", help: nav.loading ? "Stop" : "Reload", on: nav.web != nil) {
+                if nav.loading { nav.web?.stopLoading() } else { nav.web?.reload() }
+            }
+            where_
+                .padding(.horizontal, 4)
+            if isSite {
+                Door(icon: "arrow.up.forward.square", help: "Open in a Tab") { browser.sitePanelToTab() }
+            }
+            Door(icon: "xmark", help: "Close") { browser.closeSidePanel() }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        // A press beside the controls moves the window, as on the page's
+        // toolbar beside it: the panel is at the window's top now.
+        .background(DragStrip(reserved: .greatestFiniteMagnitude, band: 30))
+    }
+
+    private func door(_ icon: String, help: String, on: Bool, _ action: @escaping () -> Void) -> some View {
+        Door(icon: icon, help: help, act: action)
+            .disabled(!on)
+            .opacity(on ? 1 : Helm.dimmed)
+    }
+
+    /// Where the panel's page is: a website's address, typed over to go
+    /// elsewhere; an extension's name.
+    @ViewBuilder private var where_: some View {
+        switch browser.sidePanel {
+        case .page(let id, _, _):
+            HStack(spacing: 6) {
+                if #available(macOS 15.4, *), let icon = Extensions.of(browser.profileID).contexts[id]?.webExtension.icon(for: CGSize(width: 16, height: 16)) {
+                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 14, height: 14)
+                }
+                Text(Browser.extensionName(id))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity)
+        default:
+            ZStack(alignment: .leading) {
+                TextField("Address", text: $typed)
+                    .textFieldStyle(.plain)
+                    .foregroundStyle(Palette.ink)
+                    .lineLimit(1)
+                    .focused($typing)
+                    .opacity(typing ? 1 : 0)
+                    .onSubmit(go)
+                    .onExitCommand { typing = false }
+                // At rest, the site alone, cut at its start rather than its
+                // end: a long host keeps the part that says whose it is in
+                // sight, so paypal.com.evil.example never reads as paypal.com.
+                if !typing {
+                    Text(shown.isEmpty ? "Address" : shown)
+                        .foregroundStyle(shown.isEmpty ? Color.secondary : Palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(SidePanelToolbar.restTruncation)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture { typing = true }
+                }
+            }
+            .font(.system(size: 12.5))
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+            // The whole address of the page that arrived to type over; let
+            // go, nothing typed is kept.
+            .onChange(of: typing) { _, now in typed = now ? SidePanelToolbar.editable(nav.url) : "" }
+        }
+    }
+
+    /// How the site is cut at rest when it doesn't fit: at its start.
+    static let restTruncation: Text.TruncationMode = .head
+
+    /// The site alone, as the panel's line shows it.
+    private var shown: String { SiteLine.Seen.name(nav.url) }
+
+    /// What the field holds to type over: the whole address that arrived.
+    static func editable(_ arrived: URL?) -> String { arrived?.absoluteString ?? "" }
+
+    /// Where typed text takes the panel's page: a website only, never a
+    /// script, a file, data or one of Search's own pages.
+    static func target(_ typed: String) -> URL? {
+        guard let url = Address.url(from: typed), PanelSites.allowed(url) else { return nil }
+        return url
+    }
+
+    /// What was typed, if it is a website: the panel's page goes there.
+    private func go() {
+        guard let url = SidePanelToolbar.target(typed) else {
+            NSSound.beep()
+            return
+        }
+        nav.web?.load(URLRequest(url: url))
+        typing = false
     }
 }

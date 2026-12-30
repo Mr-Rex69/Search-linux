@@ -68,6 +68,9 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     /// What was typed when the field was put away without going anywhere,
     /// for the next time, as ⌘T keeps its words.
     private var draft = ""
+    /// Typed with a private page in front in Search: it doesn't come back
+    /// with a regular one there (#2771), as ⌘T's doesn't.
+    private var draftIsPrivate = false
     /// The window whose profile answers what is typed, and that Return goes
     /// to: the one in front when the key was pressed.
     private weak var target: Browser?
@@ -227,7 +230,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         guard Shared.prefs.launcher, !up else { return }
         target = Browsers.front.flatMap { $0.isPopup ? nil : $0 } ?? Browsers.primary ?? SceneSlot.shared.browser
         up = true
-        typed = draft
+        typed = draftIsPrivate && target?.active?.shy != true ? "" : draft
         draft = ""
         guess()
         focusRequest += 1
@@ -243,6 +246,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         let before = previous
         previous = nil
         draft = keeping ? typed : ""
+        draftIsPrivate = target?.active?.shy == true
         up = false
         typed = ""
         offers = []
@@ -423,11 +427,9 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     /// The tab that already has `url`, among the same tabs as the rows
     /// (openTabs) but not only the three listed: Return goes there rather
     /// than opening the page a second time.
-    private func openTab(for url: URL, in target: Browser) -> (owner: Browser, id: Tab.ID)? {
+    private func openTab(for url: URL, in target: Browser) -> (owner: Browser, tab: Tab)? {
         for browser in windows(for: target) {
-            if let tab = browser.tabs.first(where: { !$0.shy && !$0.bench && Browser.samePage(url, $0.address) }) {
-                return (browser, tab.id)
-            }
+            if let tab = browser.openTab(for: url) { return (browser, tab) }
         }
         return nil
     }
@@ -502,7 +504,8 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         } else if let open = openTab(for: url, in: target) {
             // Already open — typed out, finished by the grey ending, or a row
             // lower than the open pages reach: that tab, not a second one.
-            go(to: open.id, in: open.owner)
+            open.tab.goToSection(of: url)
+            go(to: open.tab.id, in: open.owner)
         } else {
             Links.land(url)
         }

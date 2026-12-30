@@ -19,6 +19,12 @@ final class Lights: NSObject {
     /// measured from. Down the strip's middle, however tall it is.
     static var centre: CGPoint { CGPoint(x: 26, y: Metrics.strip / 2) }
 
+    /// Hovering over any button or the gaps between them lights the group.
+    static func hoverRect(_ frames: [CGRect]) -> CGRect? {
+        guard let first = frames.first else { return nil }
+        return frames.dropFirst().reduce(first) { $0.union($1) }.insetBy(dx: -2, dy: -2)
+    }
+
     private static var kept: [ObjectIdentifier: Lights] = [:]
 
     /// Starts looking after a window's lights, once. `moved` hears each time
@@ -53,6 +59,18 @@ final class Lights: NSObject {
         kept[ObjectIdentifier(window)] = Lights(window, centreX: centreX, vertical: vertical, drop: drop, moved: moved)
     }
 
+    /// The spacing AppKit gave `window`'s own three, read at its first
+    /// layout. Nil for a window not kept. Our own three in full screen
+    /// (FullScreenLights) use it: asking the window then finds ours (#2135).
+    /// So `keep` must run before any Row is in the window. Kept after, it
+    /// reads ours and keeps 20. ContentView.setUp (App.swift) does it right:
+    /// `dress` calls `keep` in the same turn it sets `browser.fullScreen`,
+    /// before SwiftUI can lay a Row.
+    static func spacing(in window: NSWindow) -> CGFloat? {
+        guard let lights = kept[ObjectIdentifier(window)], lights.window === window else { return nil }
+        return lights.spacing
+    }
+
     static func refresh(_ window: NSWindow?) {
         guard let window else { return }
         kept[ObjectIdentifier(window)]?.place()
@@ -71,6 +89,7 @@ final class Lights: NSObject {
     private var vertical: (NSWindow) -> Bool
     private var drop: (NSWindow) -> CGFloat
     private var placing = false
+    private var placedOnce = false
     /// A move heard while placing, to be looked at once the pass is over.
     /// Most are the pass's own, so a look follows nearly every pass that
     /// moves a button. But AppKit seems to lay the title bar out again
@@ -187,18 +206,26 @@ final class Lights: NSObject {
         }
 
         // A title bar as tall as the strip, so the buttons can sit lower in it.
+        var changed = false
         let height = band(window)
         var frame = container.frame
         if frame.height != height || frame.maxY != window.frame.height {
             frame.size.height = height
             frame.origin.y = window.frame.height - height
             container.frame = frame
+            changed = true
         }
         // Only the row moves; the spacing is AppKit's, from its first layout.
         for (index, button) in buttons.enumerated() {
             let origin = origin(of: button, at: index, in: bar, window)
-            if button.frame.origin != origin { button.setFrameOrigin(origin) }
+            if button.frame.origin != origin {
+                button.setFrameOrigin(origin)
+                changed = true
+            }
         }
-        moved()
+        if changed || !placedOnce {
+            placedOnce = true
+            moved()
+        }
     }
 }

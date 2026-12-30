@@ -12,8 +12,8 @@
     "Coverage and Issues",
     "Extension panels"
   ],
-  "version": 3,
-  "display": "1.2",
+  "version": 5,
+  "display": "1.4",
   "api": 1,
   "principal": "SearchDevToolsFull",
   "menu": [

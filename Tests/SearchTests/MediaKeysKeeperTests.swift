@@ -1,3 +1,4 @@
+import JavaScriptCore
 import XCTest
 @testable import Search
 
@@ -34,15 +35,62 @@ final class MediaKeysKeeperTests: XCTestCase {
         XCTAssertNil(keeper.left(), "nothing was kept")
     }
 
-    func testGoingToTheBackgroundHandsBackTheKeptTab() {
+    func testBriefSwitchBetweenWindowsKeepsAnOlderPause() throws {
         let (keeper, flip) = keeper(active: true)
         let tab = FakeTab()
         _ = keeper.paused(tab)
         XCTAssertFalse(keeper.handsBack(tab))
         flip()
-        XCTAssertTrue(keeper.left() === tab)
-        XCTAssertNil(keeper.left(), "handed back once")
+        keeper.resigned()
+        let first = try XCTUnwrap(keeper.grace)
+        XCTAssertEqual(tab.handed, 0)
+        flip()
+        keeper.cancelGrace()
+        XCTAssertFalse(first.isValid)
+        XCTAssertTrue(keeper.keeping)
+
+        flip()
+        keeper.resigned()
+        first.fire()
+        XCTAssertEqual(tab.handed, 0)
+        try XCTUnwrap(keeper.grace).fire()
+        XCTAssertEqual(tab.handed, 1)
         XCTAssertFalse(keeper.keeping)
+        XCTAssertNil(keeper.left())
+    }
+
+    func testQuietTimerExpiringDuringWindowSwitchWaitsForGrace() throws {
+        let (keeper, flip) = keeper(active: true)
+        let tab = FakeTab()
+        _ = keeper.paused(tab)
+        flip()
+        keeper.resigned()
+        XCTAssertFalse(keeper.handsBack(tab))
+        try XCTUnwrap(keeper.grace).fire()
+        XCTAssertEqual(tab.handed, 1)
+    }
+
+    func testResumingOrPausingAnotherWindowCancelsPendingRelease() throws {
+        let (keeper, flip) = keeper(active: true)
+        let first = FakeTab(), second = FakeTab()
+        _ = keeper.paused(first)
+        XCTAssertFalse(keeper.handsBack(first))
+        flip()
+        keeper.resigned()
+        let pending = try XCTUnwrap(keeper.grace)
+        keeper.played(first)
+        XCTAssertFalse(pending.isValid)
+        XCTAssertEqual(first.handed, 0)
+
+        flip()
+        _ = keeper.paused(first)
+        XCTAssertFalse(keeper.handsBack(first))
+        flip()
+        keeper.resigned()
+        let next = try XCTUnwrap(keeper.grace)
+        XCTAssertTrue(keeper.paused(second) === first)
+        XCTAssertFalse(next.isValid)
+        XCTAssertTrue(keeper.handsBack(second))
     }
 
     func testOnlyTheTabPausedLastKeepsThem() {
@@ -126,5 +174,53 @@ final class MediaKeysKeeperTests: XCTestCase {
         XCTAssertEqual(SettingsIndex.values(prefs)["media.keepKeys"] as? Bool, true)
         XCTAssertTrue(SettingsIndex.apply("media.keepKeys", false, to: prefs))
         XCTAssertFalse(prefs.keepsMediaKeys)
+    }
+
+    func testHeldElementUnmutesOnNewTrackLoadstartAndEmptied() throws {
+        let context = try XCTUnwrap(JSContext())
+        var jsError: String?
+        context.exceptionHandler = { _, e in jsError = e?.toString() }
+        context.evaluateScript("""
+        var window = this; window.top = window;
+        var docListeners = {};
+        function makeEl(id) {
+          var listeners = {};
+          return {
+            id: id, paused: false, ended: false, muted: false, webkitPresentationMode: 'inline',
+            addEventListener: function (t, f) { (listeners[t] = listeners[t] || []).push(f); },
+            fire: function (t, trusted) {
+              var e = { type: t, target: this, isTrusted: trusted !== false };
+              (docListeners[t] || []).forEach(function (f) { f(e); });
+              (listeners[t] || []).forEach(function (f) { f(e); });
+            }
+          };
+        }
+        var v1 = makeEl('v1'), v2 = makeEl('v2'), selfMuted = makeEl('selfMuted');
+        selfMuted.muted = true;
+        var document = {
+          visibilityState: 'hidden',
+          addEventListener: function (t, f) { (docListeners[t] = docListeners[t] || []).push(f); },
+          querySelectorAll: function () { return [v1, v2, selfMuted]; },
+          getElementsByTagName: function () { return [v1, v2, selfMuted]; }
+        };
+        window.addEventListener = function () {};
+        """)
+        context.evaluateScript(MediaKeys.watch)
+        // Both v1 and v2 played, then paused, then Search hushed them.
+        context.evaluateScript("""
+        v1.fire('play'); v2.fire('play'); selfMuted.fire('play');
+        v1.paused = true; v2.paused = true; selfMuted.paused = true;
+        window.__officeMedia();
+        """)
+        XCTAssertTrue(context.evaluateScript("v1.muted && v2.muted && selfMuted.muted").toBool())
+        // Synthetic events never unmute.
+        context.evaluateScript("v1.fire('emptied', false); v2.fire('loadstart', false);")
+        XCTAssertTrue(context.evaluateScript("v1.muted && v2.muted").toBool())
+        // Trusted emptied/loadstart (playlist moving to next track) restores sound before play().
+        context.evaluateScript("v1.fire('emptied', true); v2.fire('loadstart', true); selfMuted.fire('emptied', true);")
+        XCTAssertFalse(context.evaluateScript("v1.muted").toBool(), "held element unmutes on emptied")
+        XCTAssertFalse(context.evaluateScript("v2.muted").toBool(), "held element unmutes on loadstart")
+        XCTAssertTrue(context.evaluateScript("selfMuted.muted").toBool(), "page-muted element stays muted")
+        XCTAssertNil(jsError)
     }
 }

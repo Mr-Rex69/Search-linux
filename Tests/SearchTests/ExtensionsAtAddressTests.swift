@@ -8,6 +8,13 @@ final class ExtensionsAtAddressTests: XCTestCase {
         XCTAssertEqual(ExtensionsAtAddress.beside(width: 300), 5)
     }
 
+    func testArcColumnMovesExtensionsToTheirOwnRowOnlyWhenNarrow() {
+        XCTAssertEqual(ExtensionsAtAddress.beside(width: 176, arc: true), 2)
+        XCTAssertLessThan(ExtensionsAtAddress.beside(width: 168, arc: true), 2)
+        XCTAssertLessThan(ExtensionsAtAddress.beside(width: 151, arc: true), 2)
+        XCTAssertLessThan(ExtensionsAtAddress.beside(width: 176), 2)
+    }
+
     func testFiveColumnsAtMostAndFortyPointsAtLeast() {
         XCTAssertEqual(columns(10, width: 260), 5)
         XCTAssertEqual(columns(10, width: 600), 5, "never more than five")
@@ -36,6 +43,20 @@ final class ExtensionsAtAddressTests: XCTestCase {
         XCTAssertEqual(PinCarried.target(travel: CGSize(width: 0, height: ExtensionSlot.step), from: 0, cells: down), 1,
                        "carried down a step, it lands in the next cell")
         XCTAssertEqual(ExtensionSlot.cells(3).map(\.minY), [0, 0, 0], "the row is still a row")
+    }
+
+    /// At the foot of a narrowed column the pinned ones wrap to a second
+    /// row instead of hiding: `room` to a row, the rest under them, no
+    /// wider than the first row was.
+    func testPinnedOnesWrapToASecondRowAtTheFoot() {
+        let wrapped = ExtensionSlot.cells(4, perRow: 2)
+        XCTAssertEqual(wrapped.map(\.minX), [0, ExtensionSlot.step, 0, ExtensionSlot.step])
+        XCTAssertEqual(wrapped.map(\.minY), [0, 0, ExtensionSlot.step, ExtensionSlot.step])
+        XCTAssertEqual(PinCarried.target(travel: CGSize(width: ExtensionSlot.step, height: 0), from: 0, cells: wrapped), 1,
+                       "carried a step right, it lands in the next cell of the row")
+        XCTAssertEqual(PinCarried.target(travel: CGSize(width: 0, height: ExtensionSlot.step), from: 0, cells: wrapped), 2,
+                       "carried a step down, it lands in the cell under it")
+        XCTAssertEqual(ExtensionSlot.cells(4, perRow: 0).map(\.minX), [0, 0, 0, 0], "no room across still stacks, never crashes")
     }
 
     func testNoneMakesNoCells() {

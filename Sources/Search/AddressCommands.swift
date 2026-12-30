@@ -17,6 +17,7 @@ import Foundation
 enum AddressCommand: Equatable {
     case settings
     case newTab
+    case openBlankTab
     case newPrivateTab
     case newSpace
     case bookmarks
@@ -28,6 +29,9 @@ enum AddressCommand: Equatable {
     case menu(String)
     /// A Settings page, opened on that page.
     case page(SettingsPanel.Page)
+    /// An installed extension's button, pressed as a click on it in the row
+    /// would (Extensions.press), by its id and the name the row reads.
+    case extensionButton(id: String, name: String)
 
     /// The words, which run on Return when typed whole.
     static let allCases: [AddressCommand] = [
@@ -39,6 +43,7 @@ enum AddressCommand: Equatable {
         switch self {
         case .settings: return ["settings", "preferences"]
         case .newTab: return ["new tab"]
+        case .openBlankTab: return ["open blank tab"]
         case .newPrivateTab: return ["new private tab", "private tab"]
         case .newSpace: return ["new space"]
         case .bookmarks: return ["bookmarks"]
@@ -48,12 +53,13 @@ enum AddressCommand: Equatable {
         case .toggleSidebar: return ["toggle sidebar", "sidebar"]
         case .menu(let id): return [Command.named(id)?.title ?? id]
         case .page(let page): return ["\(page.title) Settings"]
+        case .extensionButton(_, let name): return ["Open \(name)"]
         }
     }
 
     var title: String {
         switch self {
-        case .menu, .page: return aliases[0]
+        case .menu, .page, .extensionButton: return aliases[0]
         default: return aliases[0].localizedCapitalized
         }
     }
@@ -70,7 +76,7 @@ enum AddressCommand: Equatable {
         case .passwords: return "app.passwords"
         case .toggleSidebar: return "view.sidebar"
         case .menu(let id): return id
-        case .newSpace, .page: return nil
+        case .openBlankTab, .newSpace, .page, .extensionButton: return nil
         }
     }
 
@@ -83,6 +89,9 @@ enum AddressCommand: Equatable {
         case .newSpace: return browser.prefs.usesSpaces
         case .menu(let id): return Self.offers(id, in: browser)
         case .page(let page): return page != .ai || AI.shipped
+        case .extensionButton(let id, _):
+            guard #available(macOS 15.4, *) else { return false }
+            return Extensions.of(browser.profileID).buttons.contains { $0.id == id && $0.enabled }
         default: return true
         }
     }
@@ -91,6 +100,7 @@ enum AddressCommand: Equatable {
         switch self {
         case .settings: browser.tuning = true
         case .newTab: browser.newTabByHand()
+        case .openBlankTab: browser.openBlankTabFromMenu()
         case .newPrivateTab: browser.newShyTab()
         case .newSpace: browser.askForSpace()
         case .bookmarks: browser.bookmarking = true
@@ -102,7 +112,29 @@ enum AddressCommand: Equatable {
         case .page(let page):
             browser.settingsPage = page
             browser.tuning = true
+        case .extensionButton(let id, _):
+            if #available(macOS 15.4, *) { Extensions.of(browser.profileID).press(id, in: browser) }
         }
+    }
+
+    /// Extensions whose button has every typed word at the start of a word
+    /// of its name or label: "bit" for Bitwarden, "dark re" for Dark
+    /// Reader. Only the ones loaded with a button that can be pressed on
+    /// this page, from two letters, and never for an address. Never the
+    /// row Return takes.
+    static func extensions(_ typed: String, in browser: Browser, limit: Int = 3) -> [AddressCommand] {
+        let needle = typed.trimmingCharacters(in: .whitespaces).lowercased()
+        guard #available(macOS 15.4, *), needle.count >= 2, Address.url(from: needle) == nil else { return [] }
+        let asked = needle.split(separator: " ")
+        var first: [AddressCommand] = [], rest: [AddressCommand] = []
+        for button in Extensions.of(browser.profileID).buttons where button.enabled {
+            let name = button.name.lowercased()
+            let words = (name + " " + button.label.lowercased()).split(separator: " ")
+            guard asked.allSatisfy({ typed in words.contains { $0.hasPrefix(typed) } }) else { continue }
+            let found = AddressCommand.extensionButton(id: button.id, name: button.name)
+            if name.hasPrefix(needle) { first.append(found) } else { rest.append(found) }
+        }
+        return Array((first + rest).prefix(limit))
     }
 
     /// The command whose words are all that was typed, if any. Only the
@@ -136,7 +168,7 @@ enum AddressCommand: Equatable {
     /// there is nothing found to step through, or they are shortcut-only.
     private static let unoffered: Set<String> = [
         "file.openAddress", "edit.findNext", "edit.findPrevious", Command.recentTabs, "tabs.search",
-        Command.downloadsPanel,
+        Command.downloadsPanel, Command.extensions,
     ]
     /// Those the menu greys out without a web page in front.
     private static let needsPage: Set<String> = [
@@ -149,7 +181,7 @@ enum AddressCommand: Equatable {
         "view.reader": "reader view", "tabs.mute": "mute", "view.float": "picture in picture pip",
         "view.inspector": "devtools developer tools", "bookmarks.add": "bookmark", "view.hide": "zapper",
         "view.style": "boost css", "view.developerMode": "dev localhost cache inspector",
-        "tabs.sleep": "discard suspend hibernate",
+        "tabs.sleep": "discard suspend hibernate", "view.look": "light theme appearance",
     ]
 
     /// A menu command, offered only where the menu has it, and enabled.
@@ -169,7 +201,10 @@ enum AddressCommand: Equatable {
         if Command.styles.contains(id), !prefs.sitesStyles || browser.active?.shy == true { return false }
         if id == "view.sitePanel", !prefs.sitesInPanel { return false }
         if id == "tabs.pinRow", !prefs.showsPinRows { return false }
+        if id == "tabs.pinHome", browser.active?.awayFromPin != true { return false }
         if id == "tabs.sleep", browser.activeSplit != nil { return false }
+        if id == "tabs.backHistory", browser.active?.pages(back: true).isEmpty != false { return false }
+        if id == "tabs.forwardHistory", browser.active?.pages(back: false).isEmpty != false { return false }
         if id == "view.foldGroups", !browser.canFoldAllGroups { return false }
         if id == "view.unfoldGroups", !browser.canUnfoldAllGroups { return false }
         if needsPage.contains(id), browser.active?.isWeb != true { return false }

@@ -43,7 +43,9 @@ struct PinDef: Codable, Equatable {
     var titled: Bool? = nil
     /// The pinned Split View's layout, its pages stacked as well as side by
     /// side (TabSplit.lanes), on its first pin only and only for those: a
-    /// row of pages is drawn from the pins alone, as it always was.
+    /// row of pages is drawn from the pins alone, as it always was. One kept
+    /// in every space has it however its pages lie, its sizes with it, for
+    /// every space to make it from (#2663).
     var shape: PairShape? = nil
 }
 
@@ -120,8 +122,19 @@ enum Pins {
     /// passed to the other windows when they differ from what was there.
     static func set(_ space: UUID, _ defs: [PinDef], from browser: Browser) {
         load()
-        guard (bySpace[space] ?? []) != defs else { return }
+        let old = bySpace[space] ?? []
+        guard old != defs else { return }
         bySpace[space] = defs.isEmpty ? nil : defs
+        // Unpinning, moving to another space, or becoming a square can
+        // remove an anchor without a row drag.
+        let folders = PinFolders.folders(space)
+        if folders.contains(where: { $0.afterPin != nil }) {
+            let removed = Set(old.lazy.filter { $0.listed == true }.map(\.id))
+                .subtracting(defs.lazy.filter { $0.listed == true }.map(\.id))
+            if !removed.isEmpty {
+                PinFolders.set(space, PinTree.leaving(removed, in: old, folders: folders), from: browser)
+            }
+        }
         save()
         NotificationCenter.default.post(name: changed, object: browser, userInfo: ["space": space])
     }

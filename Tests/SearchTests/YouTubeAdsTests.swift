@@ -224,6 +224,46 @@ final class YouTubeAdsTests: XCTestCase {
         XCTAssertEqual(run(c, "loads2.join()").toString(), "obj:e")
     }
 
+    func testShortsOpenedInsideThePageIsStartedAgainOnce() {
+        let c = context(host: "www.youtube.com")
+        c.evaluateScript("""
+        location.pathname = '/shorts/first'; location.search = '';
+        function URLSearchParams(q) { var m = {}; String(q).replace(/^\\?/, '').split('&').forEach(function (kv) { var p = kv.split('='); if (p[0]) m[p[0]] = p[1] || ''; }); this.m = m; }
+        URLSearchParams.prototype.get = function (k) { return k in this.m ? this.m[k] : null; };
+        var timers = [], clock = 1e12;
+        Date.now = function () { return clock; };
+        function setTimeout(f) { timers.push(f); }
+        function tick() { clock += 100; var now = timers; timers = []; now.forEach(function (f) { f(); }); }
+        function wait(ms) { for (var i = 0; i < ms / 100; i++) tick(); }
+        var loads = [];
+        var video = { paused: false, readyState: 0, currentTime: 0 };
+        var shown = null;
+        var player = {
+          getVideoData: function () { return { video_id: shown }; },
+          loadVideoById: function (a) { loads.push(typeof a === 'object' ? 'obj:' + a.videoId : a); },
+          querySelector: function () { return video; }
+        };
+        var document = {
+          getElementById: function (id) { return id === 'shorts-player' || id === 'movie_player' ? player : null; },
+          addEventListener: function () {}
+        };
+        function answer(id, ads) {
+          var a = { responseContext: {}, playabilityStatus: { status: 'OK' }, videoDetails: { videoId: id } };
+          if (ads) a.adPlacements = [{ a: 1 }];
+          return JSON.stringify(a);
+        }
+        """)
+        c.evaluateScript(YouTubeAds.page(hosts: YouTubeAds.hosts))
+        c.evaluateScript("new Response(answer('next', true)).json(); tick();")
+        XCTAssertEqual(run(c, "loads.length").toInt32(), 0)
+        c.evaluateScript("location.pathname = '/shorts/next'; shown = 'next'; wait(700);")
+        XCTAssertEqual(run(c, "loads.length").toInt32(), 0)
+        c.evaluateScript("wait(400);")
+        XCTAssertEqual(run(c, "loads.join()").toString(), "obj:next")
+        c.evaluateScript("location.pathname = '/shorts/live'; shown = 'live'; loads = []; video = { paused: false, readyState: 4, currentTime: 2 }; JSON.parse(answer('live', true)); wait(3000);")
+        XCTAssertEqual(run(c, "loads.length").toInt32(), 0)
+    }
+
     /// Prefetched thumbnails filling the watch cap, a reused <video> briefly
     /// holding the previous video's currentTime on a related click, and a
     /// cached prefetch navigated to >15s later via yt-navigate-finish all
@@ -518,6 +558,88 @@ final class YouTubeAdsTests: XCTestCase {
         XCTAssertEqual(run(c, "sent[0].body === plain").toBool(), true)
     }
 
+    /// SPA clicks and playlist next-video transitions call /youtubei/v1/get_watch
+    /// with a nested playerRequest whose params may be percent-encoded (%3D),
+    /// and receive an array/object containing playerResponse.playabilityStatus.
+    func testGetWatchRequestRephrasesNestedPlayerRequestAndPercentEncodedParams() {
+        let c = askingContext()
+        c.evaluateScript("""
+        function watchReq(id, params) {
+          var pr = {
+            videoId: id,
+            playbackContext: { contentPlaybackContext: { referer: 'https://www.youtube.com/watch?v=a' } }
+          };
+          if (params !== undefined) pr.params = params;
+          return JSON.stringify({
+            context: { client: { clientName: 'WEB', clientVersion: '2.2' } },
+            playerRequest: pr,
+            watchNextRequest: { videoId: id }
+          });
+        }
+        function watchReply(status, playability) {
+          var text = JSON.stringify([{ playerResponse: { responseContext: {}, playabilityStatus: { status: playability } } }]);
+          return { status: status, ok: status >= 200 && status < 300, text_: text,
+                   clone: function () { var t = this.text_; return { text: function () { return Promise.resolve(t); } }; } };
+        }
+        answers = [watchReply(200, 'OK')];
+        window.fetch('/youtubei/v1/get_watch?prettyPrint=false', { method: 'POST', body: watchReq('gw1', '8gEBYQ%3D%3D') }).then(function (r) { got = r; });
+        """)
+        XCTAssertEqual(run(c, "sent.length").toInt32(), 1)
+        c.evaluateScript("var gw = JSON.parse(sent[0].body);")
+        XCTAssertEqual(run(c, "gw.playerRequest.params").toString(), "8gEBYaABAaIGAS4%3D", "percent-encoded params keep their encoding with ask appended")
+        XCTAssertEqual(run(c, "gw.playerRequest.playbackContext.contentPlaybackContext.referer").toString(), "https://www.youtube.com/watch?v=a#reloadxhr")
+        XCTAssertEqual(run(c, "gw.watchNextRequest.videoId").toString(), "gw1")
+        // Unplayable get_watch response resends the original request untouched.
+        c.evaluateScript("""
+        answers = [watchReply(200, 'LOGIN_REQUIRED'), watchReply(200, 'LOGIN_REQUIRED')];
+        var gated = watchReq('gw2', '8gEDYWJj');
+        window.fetch('/youtubei/v1/get_watch?prettyPrint=false', { method: 'POST', body: gated }).then(function (r) { got = r; });
+        """)
+        XCTAssertEqual(run(c, "sent.length").toInt32(), 3)
+        XCTAssertEqual(run(c, "sent[2].body === gated").toBool(), true)
+    }
+
+    /// A held playlist video restarts via playVideoAt(idx) so the queue stays
+    /// intact; loadVideoById is never called, and ?t= or mismatched indices
+    /// are left alone.
+    func testHeldPlaylistVideoRestartsWithPlayVideoAtWithoutDroppingQueue() {
+        let c = context(host: "www.youtube.com")
+        c.evaluateScript("""
+        location.pathname = '/watch'; location.search = '?v=p2&list=PL1&index=2';
+        function URLSearchParams(q) { var m = {}; String(q).replace(/^\\?/, '').split('&').forEach(function (kv) { var p = kv.split('='); if (p[0]) m[p[0]] = p[1] || ''; }); this.m = m; }
+        URLSearchParams.prototype.get = function (k) { return k in this.m ? this.m[k] : null; };
+        var timers = [], clock = 1e12;
+        Date.now = function () { return clock; };
+        function setTimeout(f) { timers.push(f); }
+        function tick() { clock += 100; var now = timers; timers = []; now.forEach(function (f) { f(); }); }
+        function wait(ms) { for (var i = 0; i < ms / 100; i++) tick(); }
+        var loads = [], playedAt = [], shown = 'p2', list = ['p1', 'p2', 'p3'], idx = 1;
+        var video = { paused: false, readyState: 0, currentTime: 0, videoWidth: 0 };
+        var player = {
+          getVideoData: function () { return { video_id: shown }; },
+          getPlaylist: function () { return list; },
+          getPlaylistIndex: function () { return idx; },
+          playVideoAt: function (i) { playedAt.push(i); },
+          loadVideoById: function (id) { loads.push(id); },
+          querySelector: function () { return video; }
+        };
+        var document = { getElementById: function (id) { return id === 'movie_player' ? player : null; },
+                         addEventListener: function () {} };
+        function answer(id) {
+          return JSON.stringify({ responseContext: {}, playabilityStatus: { status: 'OK' }, adPlacements: [{ a: 1 }], videoDetails: { videoId: id } });
+        }
+        """)
+        c.evaluateScript(YouTubeAds.page(hosts: YouTubeAds.hosts))
+        c.evaluateScript("JSON.parse(answer('p2')); wait(1500);")
+        XCTAssertEqual(run(c, "playedAt.join(',')").toString(), "1", "held playlist item restarts with playVideoAt(idx)")
+        XCTAssertEqual(run(c, "loads.length").toInt32(), 0, "loadVideoById is never called on a playlist")
+
+        // With ?t= set, playVideoAt would lose the timestamp: skipped.
+        c.evaluateScript("location.search = '?v=p3&list=PL1&t=30'; shown = 'p3'; idx = 2; JSON.parse(answer('p3')); wait(1500);")
+        XCTAssertEqual(run(c, "playedAt.join(',')").toString(), "1")
+        XCTAssertEqual(run(c, "loads.length").toInt32(), 0)
+    }
+
     func testRulesBlockAdPathsAndNeverTheVideo() throws {
         let filters = YouTubeAds.rules
             .filter { ($0["action"] as? [String: Any])?["type"] as? String == "block" }
@@ -554,6 +676,47 @@ final class YouTubeAdsTests: XCTestCase {
         // A regular tile is never hidden by its name alone.
         for part in selector.components(separatedBy: ", ") where part.hasPrefix("ytd-rich-item-renderer") {
             XCTAssertTrue(part.contains(":has("), part)
+        }
+    }
+
+    func testAdStatusExceptionMatchesYouTubeFramesIncludingEmbeds() throws {
+        let rule = try XCTUnwrap(YouTubeAds.rules.first {
+            ($0["action"] as? [String: Any])?["type"] as? String == "ignore-previous-rules"
+        })
+        let trigger = try XCTUnwrap(rule["trigger"] as? [String: Any])
+        XCTAssertEqual(trigger["url-filter"] as? String, "^https?://static\\.doubleclick\\.net/instream/ad_status\\.js")
+        XCTAssertNil(trigger["if-domain"], "if-domain checks the main frame and misses embedded players (#1752)")
+        let framePatterns = try XCTUnwrap(trigger["if-frame-url"] as? [String])
+        let regexes = try framePatterns.map { try NSRegularExpression(pattern: $0) }
+        func matchesFrame(_ url: String) -> Bool {
+            regexes.contains { $0.firstMatch(in: url, range: NSRange(url.startIndex..., in: url)) != nil }
+        }
+        for url in [
+            "https://www.youtube.com/watch?v=iNSki_etMhI",
+            "https://youtube.com/watch?v=iNSki_etMhI",
+            "https://m.youtube.com/watch?v=iNSki_etMhI",
+            "https://www.youtube.com/embed/iNSki_etMhI",
+            "https://www.youtube-nocookie.com/embed/iNSki_etMhI",
+            "https://youtube-nocookie.com/embed/iNSki_etMhI",
+            "https://www.youtube.com:443/embed/iNSki_etMhI",
+        ] {
+            XCTAssertTrue(matchesFrame(url), url)
+        }
+        for url in [
+            "https://channel.panasonic.com/contents/24168",
+            "https://channel.panasonic.com/?url=https://www.youtube.com/embed/iNSki_etMhI",
+            "https://notyoutube.com/embed/iNSki_etMhI",
+            "https://youtube.com.example.com/embed/iNSki_etMhI",
+            "https://youtube-nocookie.com.example.com/embed/iNSki_etMhI",
+            "https://youtube.com:x@example.com/embed/iNSki_etMhI",
+            "https://www.youtube.com:1@example.com/embed/iNSki_etMhI",
+            "https://youtube-nocookie.com:x@example.com/embed/iNSki_etMhI",
+            "https://youtube.com.example.com:443/embed/iNSki_etMhI",
+            "https://example.com/?.youtube.com/embed/iNSki_etMhI",
+            "https://example.com/#.youtube.com/",
+            "https://example.com/youtube.com/embed/iNSki_etMhI",
+        ] {
+            XCTAssertFalse(matchesFrame(url), url)
         }
     }
 

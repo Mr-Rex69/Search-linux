@@ -3,16 +3,43 @@ import WebKit
 
 // A peek at a link, Arc's way: a modified click opens its page in a panel
 // over the one you are reading, which stays where it was underneath. Escape,
-// a click beside the panel or its cross puts it away; its other button keeps
-// it, as a tab beside this one, loaded as it is.
+// a click beside the panel or its cross puts away the one in front; its other
+// button keeps it, as a tab beside this one, loaded as it is. A new window
+// the peek's page opens on a click becomes another peek over it, the one
+// under fanned down and left (see PeekLayer).
 //
 // Settings › General turns peeking off; Settings › Shortcuts chooses the
 // click, Shift-click unless changed.
 //
 // The page is a tab of its own, only not in the row: keeping it is moving
 // it there, with nothing loaded twice.
+//
+// A window keeps a peek on each of its tabs: the stack in front, and the ones
+// waiting on their tabs (parkedPeeks), each shown again with its tab. With
+// Peek stays with its tab turned off, only one is kept, as before.
 
 extension Browser {
+    /// Every peeked page the window keeps: the one in front and the pages
+    /// under it, then those waiting on their tabs.
+    var allPeekPages: [Tab] {
+        parkedPeeks.values.flatMap { $0 } + peekBelow + [peekTab].compactMap { $0 }
+    }
+
+    /// Whether `tab` is a peek in front, or one of the pages under it.
+    func isFrontPeek(_ tab: Tab) -> Bool { tab === peekTab || peekBelow.contains { $0 === tab } }
+
+    /// The page a tab's peek badge shows: the top of its stack, in front or
+    /// waiting on it while another tab is in front.
+    func peekPage(for tab: Tab) -> Tab? {
+        if peekFrom == tab.id { return peekTab }
+        return parkedPeeks[tab.id]?.last
+    }
+
+    /// The peeked page a web view is, in front or waiting.
+    func peekPage(of webView: WKWebView) -> Tab? {
+        allPeekPages.first { $0.built === webView }
+    }
+
     /// Shown. With Settings › Keyboard & Mouse › Peek stays with its tab on,
     /// only while the tab it was opened from is on screen: another tab
     /// hides it, and coming back shows it again. Off, another tab puts it
@@ -31,51 +58,52 @@ extension Browser {
     /// left over the tab in front, it would pass for that tab's. Told
     /// whenever the tab in front, the pairs, Split View or the setting
     /// changes.
+    ///
+    /// Only the peek in front plays: the pages under it are in sight at its
+    /// edges, but they are not the page being read, and a video behind the
+    /// one in front stays still until it comes forward.
     func followPeek() {
-        guard let page = peekTab else { return }
-        let shown = peekInFront
-        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
-        if let web = page.built {
-            web.setAllMediaPlaybackSuspended(!shown) {}
-            // A view out of its window goes on capturing (see Tab.close).
-            // Search mutes capture nowhere else, so unmuting gives back
-            // only what this took.
-            let from: WKMediaCaptureState = shown ? .muted : .active
-            let to: WKMediaCaptureState = shown ? .active : .muted
-            if web.cameraCaptureState == from { web.setCameraCaptureState(to) {} }
-            if web.microphoneCaptureState == from { web.setMicrophoneCaptureState(to) {} }
+        guard let top = peekTab else { return }
+        let inFront = peekInFront
+        if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+        for page in peekBelow + [top] {
+            let shown = inFront && page === top
+            if let web = page.built {
+                web.setAllMediaPlaybackSuspended(!shown) {}
+                // A view out of its window goes on capturing (see Tab.close).
+                // Search mutes capture nowhere else, so unmuting gives back
+                // only what this took.
+                let from: WKMediaCaptureState = shown ? .muted : .active
+                let to: WKMediaCaptureState = shown ? .active : .muted
+                if web.cameraCaptureState == from { web.setCameraCaptureState(to) {} }
+                if web.microphoneCaptureState == from { web.setMicrophoneCaptureState(to) {} }
+            }
+            if !shown {
+                settleCapture(for: page)
+                if let web = page.built { cancelDisplay(for: web) }
+            }
         }
-        if !shown {
-            putAwayPeekField()
-            settleCapture(for: page)
-            if let web = page.built { cancelDisplay(for: web) }
-        }
-        if shown, let held = heldDialogs.removeValue(forKey: page.id) {
+        if !inFront { putAwayPeekField() }
+        // Its page crashed while it was hidden (pageProcessEnded): back now.
+        if inFront, top.stale { top.revive() }
+        if inFront, let held = heldDialogs.removeValue(forKey: top.id) {
             DispatchQueue.main.async { held.forEach { $0.present() } }
         }
     }
 
-    /// A modified click on a link, from a tab in the row.
+    /// A modified click on a link, from a tab in the row or from the peek in
+    /// front: over the page, or over the peek, as another peek on top.
     func peek(_ url: URL, from tab: Tab) {
-        if peekTab != nil { closePeek() }
+        if !isFrontPeek(tab) { prepareForNewPeek(from: tab) }
         if tab.pin != nil, let host = url.host()?.lowercased() { tab.peeked = (Vault.registrable(host), Date()) }
         // On the window's space, as the other new tabs are, so a peek has the
         // same sign-ins as the tab it came from rather than the front
         // window's; a private tab's peek is private, with a store of its own.
         let page = Tab(shy: tab.shy,
-                       configuration: tab.shy ? Web.configuration(shy: true) : Web.configuration(space: spaceID))
+                       configuration: Web.configuration(shy: tab.shy, space: spaceID))
         prepare(page)
         page.go(to: url)
-        withAnimation(Motion.settle) {
-            peekTab = page
-            peekFrom = tab.id
-        }
-        // Not in the row, so extensions are told of it here (see openedAside),
-        // once it is up: in front, it is its window's tab in front to them.
-        if #available(macOS 15.4, *) {
-            Extensions.shared.openedAside(page)
-            Extensions.shared.peekChanged(in: self)
-        }
+        showPeek(page, over: tab)
     }
 
     /// A plain click in a pin, on a link to another site, with Settings ›
@@ -149,26 +177,44 @@ extension Browser {
         ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host() != nil
     }
 
-    /// A new window a pin's page asked for on a click, in the peek: built on
-    /// the configuration WebKit hands over, whose view is given back to it,
-    /// so the page loads into it and the one that asked keeps it as its
-    /// opener. The click was checked before (see createWebViewWith).
+    /// A new window a page asked for on a click, in the peek: built on the
+    /// configuration WebKit hands over, whose view is given back to it, so
+    /// the page loads into it and the one that asked keeps it as its
+    /// opener. The click was checked before (see createWebViewWith). Asked
+    /// from the peek in front, it opens as another peek over it rather than
+    /// a tab the peek would cover; the stack keeps the tab in the row it was
+    /// first opened from (see showPeek).
     func peekWindow(_ configuration: WKWebViewConfiguration, from tab: Tab, going url: URL) -> Tab {
-        if peekTab != nil { closePeek() }
+        if !isFrontPeek(tab) { prepareForNewPeek(from: tab) }
         let page = Tab(shy: tab.shy, configuration: configuration)
         prepare(page)
         page.opener = tab.id
         page.setAddressOptimistically(url)
         if let host = url.host()?.lowercased() { tab.peeked = (Vault.registrable(host), Date()) }
-        withAnimation(Motion.settle) {
-            peekTab = page
-            peekFrom = tab.id
-        }
-        if #available(macOS 15.4, *) {
-            Extensions.shared.openedAside(page)
-            Extensions.shared.peekChanged(in: self)
-        }
+        showPeek(page, over: tab)
         return page
+    }
+
+    /// The page up, over `tab`: the peek in front goes under it, and the
+    /// stack moved down and left (see PeekLayer). Opened from a tab in the
+    /// row, that tab is the one the whole stack belongs to; opened from a
+    /// peek, the stack keeps the tab in the row it came from, so closing or
+    /// leaving that tab still closes all of it.
+    private func showPeek(_ page: Tab, over tab: Tab) {
+        if !isFrontPeek(tab) { peekFrom = tab.id }
+        // A field raised for the peek was about the page now going under it.
+        putAwayPeekField()
+        withAnimation(Motion.settle) {
+            if let current = peekTab { peekBelow.append(current) }
+            peekTab = page
+        }
+        // Not in the row, so extensions are told of it here (see openedAside),
+        // once it is up: in front, it is its window's tab in front to them.
+        if #available(macOS 15.4, *) { Extensions.of(profileID).openedAside(page) }
+        // The page under it stops playing, and this one takes over: the
+        // window's tab in front for extensions, media and questions.
+        followPeek()
+        followFind()
     }
 
     /// A pin's page going after a link it just peeked at, by script: Google's
@@ -190,54 +236,247 @@ extension Browser {
         typed = ""
     }
 
-    /// Put away: the page goes with the panel.
-    func closePeek() {
-        guard let page = peekTab else { return }
+    /// The stack in front put aside while its tab is left: its pages stay
+    /// open and where they were, their video and sound waiting, for the tab
+    /// to come back (see restorePeek). `notify` tells extensions the window's
+    /// tab in front changed; off while another peek takes its place in the
+    /// same breath.
+    func parkPeek(notify: Bool = true) {
+        guard let top = peekTab, let from = peekFrom else { return }
+        let stack = peekBelow + [top]
         putAwayPeekField()
         peekPinch = 0
         peekFill = false
+        for page in stack { quieten(page) }
         withAnimation(Motion.quick) {
+            parkedPeeks[from] = stack
+            peekBelow = []
             peekTab = nil
             peekFrom = nil
         }
+        if notify, #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+    }
+
+    /// A tab come back in front with a peek stack waiting on it: the stack
+    /// shown again, where it was, its top in front (see parkPeek).
+    func restorePeek(for id: Tab.ID) {
+        guard let stack = parkedPeeks.removeValue(forKey: id), let top = stack.last else { return }
+        withAnimation(Motion.quick) {
+            peekBelow = Array(stack.dropLast())
+            peekTab = top
+            peekFrom = id
+        }
+    }
+
+    /// The tab in front changed: the peek stack waiting on it comes back,
+    /// and the one in front over another tab waits on its own, when it stays
+    /// with its tab; turned off, that one goes (one peek at a time).
+    func switchPeeks(to id: Tab.ID) {
+        guard peekFrom != id, parkedPeeks[id] != nil else { return }
+        guard prefs.peekStays else {
+            closeParkedPeeks()
+            return
+        }
+        if peekTab != nil { parkPeek(notify: false) }
+        restorePeek(for: id)
+    }
+
+    /// Out of sight, a peeked page plays and hears nothing: its video and
+    /// sound wait and its camera and microphone are muted, as a hidden
+    /// peek's (see followPeek).
+    private func quieten(_ page: Tab) {
+        if let web = page.built {
+            web.setAllMediaPlaybackSuspended(true) {}
+            if web.cameraCaptureState == .active { web.setCameraCaptureState(.muted) {} }
+            if web.microphoneCaptureState == .active { web.setMicrophoneCaptureState(.muted) {} }
+        }
+        settleCapture(for: page)
+        if let web = page.built { cancelDisplay(for: web) }
+    }
+
+    /// The peeks out of the way before a new one opens over `tab`: the stack
+    /// over this tab is replaced, one over another waits on its own tab (or
+    /// goes, when it doesn't stay with it).
+    private func prepareForNewPeek(from tab: Tab) {
+        if peekTab != nil {
+            if peekFrom == tab.id {
+                closePeek()
+            } else if prefs.peekStays {
+                parkPeek()
+            } else {
+                closePeek()
+            }
+        }
+        if let waiting = parkedPeeks.removeValue(forKey: tab.id) {
+            for page in waiting { closePeekPage(page) }
+        }
+    }
+
+    /// A peeked page let go for good: its questions, capture, any display,
+    /// and the page itself. The panel's state is the caller's.
+    func closePeekPage(_ page: Tab) {
         heldDialogs.removeValue(forKey: page.id)?.forEach { $0.dismiss() }
         dropCertificateAsks(for: page.id)
         settleCapture(for: page)
         if let web = page.built { cancelDisplay(for: web) }
         page.close()
-        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
     }
 
-    /// Its tab's page gone to another window, picked there (see
-    /// Twins.takeLivePage): the peek goes with it, still open, as the tab is
-    /// the same tab there. Not closed, so nothing in it loads again. A
-    /// question up for it here is answered no, as hiding it answers one;
-    /// an alert, confirm, prompt or file chooser it was holding back goes
-    /// with it (handOverQuestions).
-    func handOverPeek() -> (page: Tab, held: [HeldQuestion])? {
-        guard let page = peekTab else { return nil }
+    /// A page in a waiting stack asked to close itself: it goes, and the
+    /// stack closes over it.
+    func removeParkedPeekPage(_ page: Tab) {
+        for (id, stack) in parkedPeeks {
+            guard let at = stack.firstIndex(where: { $0 === page }) else { continue }
+            var left = stack
+            left.remove(at: at)
+            if left.isEmpty { parkedPeeks.removeValue(forKey: id) } else { parkedPeeks[id] = left }
+            closePeekPage(page)
+            if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+            settlePeekMission()
+            return
+        }
+    }
+
+    /// One page of a peek stack put away for good, wherever it sits: in
+    /// front, under it, or waiting on its tab. The stack closes over it.
+    /// What a page closing itself does, and the × on a card in the Mission
+    /// Control.
+    func removePeekPage(_ page: Tab) {
+        if page === peekTab {
+            dismissPeek()
+        } else if let at = peekBelow.firstIndex(where: { $0 === page }) {
+            withAnimation(Motion.quick) { peekBelow.remove(at: at) }
+            closePeekPage(page)
+            if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+            settlePeekMission()
+        } else {
+            removeParkedPeekPage(page)
+        }
+    }
+
+    /// Every peek waiting on a tab, put away: another space, the window
+    /// closing, or the setting turned off.
+    func closeParkedPeeks() {
+        guard !parkedPeeks.isEmpty else { return }
+        let pages = parkedPeeks.values.flatMap { $0 }
+        parkedPeeks.removeAll()
+        for page in pages { closePeekPage(page) }
+        settlePeekMission()
+    }
+
+    /// Every peek the window keeps: the one in front and those waiting.
+    func closeAllPeeks() {
+        closePeek()
+        closeParkedPeeks()
+    }
+
+    /// A tab's peek stack, in front or waiting, goes with it.
+    func closePeek(for tab: Tab) {
+        if peekFrom == tab.id { closePeek() }
+        if let waiting = parkedPeeks.removeValue(forKey: tab.id) {
+            for page in waiting { closePeekPage(page) }
+            settlePeekMission()
+        }
+    }
+
+    /// Put away: the stack in front goes, and the page is back as it was.
+    /// The cross, Escape and a click beside the panel put away only the one
+    /// in front (see dismissPeek); this is for a tab closing, a space
+    /// changing, or another peek opened from the row.
+    func closePeek() {
+        let pages = peekBelow + [peekTab].compactMap { $0 }
+        guard !pages.isEmpty else { return }
         putAwayPeekField()
         peekPinch = 0
         peekFill = false
-        peekTab = nil
-        peekFrom = nil
-        dropCertificateAsks(for: page.id)
-        settleCapture(for: page)
-        if let web = page.built { cancelDisplay(for: web) }
-        let held = handOverQuestions(for: page.id)
-        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
-        return (page, held)
+        withAnimation(Motion.quick) {
+            peekBelow = []
+            peekTab = nil
+            peekFrom = nil
+        }
+        for page in pages { closePeekPage(page) }
+        if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+        settlePeekMission()
+        followFind()
     }
 
-    /// A peek handed over with its tab's page (see handOverPeek), over that
-    /// tab here: one at a time, as any new peek is.
-    func takePeek(_ page: Tab, held: [HeldQuestion], over tab: Tab) {
-        if peekTab != nil { closePeek() }
-        prepare(page)
-        takeQuestions(held, for: page.id)
-        peekTab = page
+    /// The peek in front put away: the one under it comes forward, and with
+    /// none left the page is back as it was. What Escape, the cross and a
+    /// click beside the panel do.
+    func dismissPeek() {
+        guard let page = peekTab else { return }
+        putAwayPeekField()
+        peekPinch = 0
+        peekFill = false
+        withAnimation(Motion.quick) {
+            if let under = peekBelow.popLast() {
+                peekTab = under
+            } else {
+                peekTab = nil
+                peekFrom = nil
+            }
+        }
+        closePeekPage(page)
+        if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+        // The page coming forward plays again, and its questions are asked.
+        followPeek()
+        settlePeekMission()
+        followFind()
+    }
+
+    /// Its tab's page gone to another window, picked there (see
+    /// Twins.takeLivePage): its whole peek stack goes with it, still open,
+    /// in the order it was — as the tab is the same tab there. Not closed,
+    /// so nothing in it loads again. A question up for one here is answered
+    /// no, as hiding it answers one; an alert, confirm, prompt or file
+    /// chooser it was holding back goes with it (handOverQuestions).
+    func handOverPeek(for id: Tab.ID) -> [(page: Tab, held: [HeldQuestion])]? {
+        let stack: [Tab]
+        var wasInFront = false
+        if peekFrom == id, let top = peekTab {
+            stack = peekBelow + [top]
+            wasInFront = true
+            putAwayPeekField()
+            peekPinch = 0
+            peekFill = false
+            peekBelow = []
+            peekTab = nil
+            peekFrom = nil
+        } else if let waiting = parkedPeeks.removeValue(forKey: id) {
+            stack = waiting
+        } else {
+            return nil
+        }
+        guard !stack.isEmpty else { return nil }
+        var handed: [(page: Tab, held: [HeldQuestion])] = []
+        for page in stack {
+            dropCertificateAsks(for: page.id)
+            settleCapture(for: page)
+            if let web = page.built { cancelDisplay(for: web) }
+            handed.append((page, handOverQuestions(for: page.id)))
+        }
+        if wasInFront {
+            if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+        }
+        settlePeekMission()
+        return handed
+    }
+
+    /// The peek stack handed over with its tab's page (see handOverPeek),
+    /// over that tab here: the ones another window had, in their order, over
+    /// the tab they belonged to.
+    func takePeek(_ pages: [(page: Tab, held: [HeldQuestion])], over tab: Tab) {
+        guard !pages.isEmpty else { return }
+        prepareForNewPeek(from: tab)
+        for entry in pages {
+            prepare(entry.page)
+            takeQuestions(entry.held, for: entry.page.id)
+        }
+        peekBelow = pages.dropLast().map(\.page)
+        peekTab = pages.last?.page
         peekFrom = tab.id
-        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
+        if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
+        followPeek()
     }
 
     /// A pinch spread past the line: the panel grows to the page's size,
@@ -275,122 +514,117 @@ extension Browser {
         var change = Transaction(animation: instant ? nil : Motion.quick)
         change.disablesAnimations = instant
         withTransaction(change) {
-            peekTab = nil
-            peekFrom = nil
+            peekTab = peekBelow.popLast()
             peekFill = false
+            if peekTab == nil { peekFrom = nil }
         }
-        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
+        if #available(macOS 15.4, *) { Extensions.of(profileID).peekChanged(in: self) }
         insert(page, at: place)
         if beside, prefs.splitView, let from, canJoin(page, beside: from) {
             pair(page, with: from, onLeft: false)
         } else {
             select(page)
         }
+        // The peek under it, if any, is over the tab this one came from and
+        // may have gone with the selection (see select); if it stays, it
+        // plays again as the page in front of it has gone.
+        followPeek()
+        settlePeekMission()
+    }
+
+    // MARK: - every peek laid out
+
+    /// Every peek stack in the window for the Mission Control: the one in
+    /// front first, then those waiting on their tabs in the row's order.
+    /// Each stack's pages are bottom first, as they lie.
+    var peekStacks: [PeekStack] {
+        var stacks: [PeekStack] = []
+        if let from = peekFrom, let top = peekTab, let owner = tabs.first(where: { $0.id == from }) {
+            stacks.append(PeekStack(owner: owner, pages: peekBelow + [top]))
+        }
+        let places = Dictionary(uniqueKeysWithValues: tabs.enumerated().map { ($1.id, $0) })
+        let waiting = parkedPeeks.filter { !$0.value.isEmpty && $0.key != peekFrom }
+            .sorted { (places[$0.key] ?? .max) < (places[$1.key] ?? .max) }
+        for (id, pages) in waiting {
+            guard let owner = tabs.first(where: { $0.id == id }) else { continue }
+            stacks.append(PeekStack(owner: owner, pages: pages))
+        }
+        return stacks
+    }
+
+    /// The peek's button that lays every peek in the window out as pictures,
+    /// like Mission Control. Nothing to lay out leaves the view shut.
+    func openPeekMission() {
+        guard !allPeekPages.isEmpty else { return }
+        putAwayPeekField()
+        peekMission = true
+    }
+
+    /// Put the Mission Control away: the peeks stay as they were.
+    func closePeekMission() {
+        guard peekMission else { return }
+        peekMission = false
+    }
+
+    /// A card picked in the Mission Control: that peek comes to the front of
+    /// the stack in front, or, if it waits on another tab, that tab comes
+    /// forward with its stack and the peek on top. Its neighbours keep their
+    /// order under it, and the view goes away.
+    func bringPeekToFront(_ page: Tab) {
+        guard allPeekPages.contains(where: { $0 === page }) else { return closePeekMission() }
+        closePeekMission()
+        if isFrontPeek(page) {
+            promotePeek(page)
+            return
+        }
+        guard let from = parkedPeeks.first(where: { $0.value.contains { $0 === page } })?.key,
+              let owner = tabs.first(where: { $0.id == from }) else { return }
+        if activeID != owner.id {
+            select(owner)
+        } else if peekFrom != owner.id {
+            if peekTab != nil { parkPeek(notify: false) }
+            restorePeek(for: owner.id)
+            followPeek()
+        }
+        if isFrontPeek(page) { promotePeek(page) }
+    }
+
+    /// `page`, already in the stack in front, made its top: the pages that
+    /// were over it go under it, their order kept.
+    private func promotePeek(_ page: Tab) {
+        guard isFrontPeek(page), page !== peekTab else { return }
+        var stack = peekBelow + [peekTab].compactMap { $0 }
+        guard let at = stack.firstIndex(where: { $0 === page }) else { return }
+        stack.remove(at: at)
+        stack.append(page)
+        putAwayPeekField()
+        withAnimation(Motion.settle) {
+            peekBelow = Array(stack.dropLast())
+            peekTab = page
+        }
+        followPeek()
+        followFind()
+    }
+
+    /// No peek left in the window while the Mission Control is up: it goes
+    /// with the last one.
+    private func settlePeekMission() {
+        guard peekMission, peekTab == nil, parkedPeeks.isEmpty else { return }
+        closePeekMission()
     }
 }
 
-/// The peek over the page: the page dimmed around it, and the panel.
-struct PeekLayer: View {
-    @ObservedObject var browser: Browser
-
-    var body: some View {
-        ZStack {
-            // The dimming only fades. Grown and shrunk with the panel, its
-            // edges travelled across the window as it came (Drice, 24 Sep 2026).
-            if browser.peekInFront {
-                Color.black.opacity(0.22)
-                    .contentShape(Rectangle())
-                    .onTapGesture { browser.closePeek() }
-                    .transition(.opacity)
-            }
-            if browser.peekInFront, let tab = browser.peekTab {
-                PeekPanel(browser: browser, tab: tab)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            }
-        }
-    }
+/// A tab's peek stack as the Mission Control lays it out: the tab the peeks
+/// were opened from, and their pages bottom first, as they lie in the stack.
+struct PeekStack: Identifiable {
+    let owner: Tab
+    let pages: [Tab]
+    var id: Tab.ID { owner.id }
 }
 
-/// The panel itself, in the middle of the page.
-struct PeekPanel: View {
-    @ObservedObject var browser: Browser
-    @ObservedObject var tab: Tab
-
-    /// Grown to the page it is about to become (Browser.peekFill), it wears
-    /// the page's corners, so nothing changes when it becomes the tab.
-    private var corner: CGFloat { browser.peekFill ? (browser.asCards ? Metrics.cardRadius : 0) : 12 }
-
-    var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                HStack(alignment: .top, spacing: 10) {
-                    // Solid underneath, as the page in the window is (see
-                    // Stage): until the page draws its first frame, the
-                    // panel was only its border over the page behind.
-                    Page(tab: tab)
-                        .background(Palette.ground)
-                        .overlay {
-                            if !tab.painted && tab.failure == nil {
-                                PeekSkeleton().transition(.opacity.animation(Motion.quick))
-                            }
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                                .strokeBorder(Palette.hairline, lineWidth: 1)
-                        )
-                        .shadow(color: .black.opacity(0.25), radius: 30, y: 10)
-                    if !browser.peekFill { VStack(spacing: 8) {
-                        Knob("xmark", help: "Close (esc)") { browser.closePeek() }
-                        // ⌥ on it keeps the page beside this one, with Split
-                        // View on, as the button under it does.
-                        Knob("arrow.up.left.and.arrow.down.right", help: "Open as a tab (⌘O or ⌘↩)") {
-                            browser.keepPeek(beside: NSEvent.modifierFlags.contains(.option))
-                        }
-                        if browser.prefs.splitView {
-                            Knob("rectangle.split.2x1", help: "Keep beside this page (⌥⌘↩)") { browser.keepPeek(beside: true) }
-                        }
-                    } }
-                }
-                .frame(width: geo.size.width * (browser.peekFill ? 1 : 0.82), height: geo.size.height * (browser.peekFill ? 1 : 0.86))
-                .offset(x: browser.peekFill ? 0 : 21)
-                .scaleEffect(browser.peekFill ? 1 : 1 + 0.04 * browser.peekPinch)
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-        }
-    }
-
-    private struct Knob: View {
-        let symbol: String
-        let help: String
-        let act: () -> Void
-        @State private var hovering = false
-
-        init(_ symbol: String, help: String, act: @escaping () -> Void) {
-            self.symbol = symbol
-            self.help = help
-            self.act = act
-        }
-
-        var body: some View {
-            Button(action: act) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Palette.ink)
-                    .frame(width: 28, height: 28)
-                    .background(hovering ? Palette.hover : Palette.ground, in: Circle())
-                    .overlay(Circle().strokeBorder(Palette.hairline, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .help(help)
-            .onHover { hovering = $0 }
-        }
-    }
-}
-
-/// The peek's icon, worn by the pin it was opened from while it is up: on
-/// a square's corner, at the end of a row. The letter of its site until
-/// the icon comes in.
+/// The peek's icon, worn by the tab it was opened from while it is open:
+/// on a square's or a tile's corner, at the end of a row. The letter of
+/// its site until the icon comes in.
 struct PeekBadge: View {
     @ObservedObject var page: Tab
     var size: CGFloat = 16

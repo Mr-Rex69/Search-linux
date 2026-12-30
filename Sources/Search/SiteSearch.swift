@@ -140,6 +140,7 @@ enum SiteSearch {
         guard found.count > 1 else { return found.first?.site }
         let whole = found.filter(\.whole)
         let pool = whole.isEmpty ? found : whole
+        guard pool.count > 1 else { return pool.first?.site }
         // History is read only when it has something to decide.
         let seen = visits(pool.map(\.site))
         func count(_ one: Found) -> Int { seen[one.site.host] ?? 0 }
@@ -278,7 +279,8 @@ enum SiteSearch {
         request.httpShouldHandleCookies = false
         // Redirected only within the site: nothing is read from one not visited.
         let configuration = URLSessionConfiguration.ephemeral
-        ProxyNetwork.stamp(configuration)
+        // Read for a page of Personal's: it goes the way that page did.
+        ProxyNetwork.stamp(configuration, for: Profile.personalID)
         let session = URLSession(configuration: configuration, delegate: SameSiteRedirects(host: host), delegateQueue: .main)
         session.dataTask(with: request) { data, response, _ in
             defer { session.finishTasksAndInvalidate() }

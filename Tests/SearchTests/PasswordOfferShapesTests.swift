@@ -243,6 +243,153 @@ final class PasswordOfferShapesTests: XCTestCase {
         "naïve çà ñ ß œ Ł ø €",
     ]
 
+    // MARK: - what is typed in a name box, never a password
+
+    /// What the page says of the box the caret is in, after a moment for its
+    /// messages to arrive.
+    private func focuses() async throws -> [[String: Any]] {
+        try await Task.sleep(nanoseconds: 150_000_000)
+        return listening?.heard.filter { $0["kind"] as? String == "focus" } ?? []
+    }
+
+    private func said(_ focuses: [[String: Any]]) -> [String] {
+        focuses.compactMap { $0["typed"] as? String }.filter { !$0.isEmpty }
+    }
+
+    /// The name box says what is in it as the caret comes, so the accounts
+    /// under it narrow to it.
+    func testANameBoxSaysWhatIsInIt() async throws {
+        let web = try await load(Self.signIn)
+        try await page(web, "var u = document.getElementById('user'); u.value = 'ana@example.com'; u.focus();")
+        let heard = try await focuses()
+        XCTAssertEqual(heard.last { $0["rect"] is [String: Any] }?["typed"] as? String, "ana@example.com", "\(heard)")
+    }
+
+    /// The page's own input events change nothing: only a real keystroke
+    /// does, and a test can't make one.
+    func testAPagesOwnInputEventIsNotHeard() async throws {
+        let web = try await load(Self.signIn)
+        try await page(web, "typeInto('user', 'ana@example.com');")
+        let heard = try await focuses()
+        XCTAssertTrue(heard.contains { $0["rect"] is [String: Any] }, "the box was judged a sign-in's: \(heard)")
+        XCTAssertEqual(said(heard), [], "\(heard)")
+    }
+
+    /// A one-box password step with its eye turned on: type="text", no
+    /// current-password. The box was a password's when the caret first came,
+    /// so it is never read as a name box, however it looks now.
+    func testAShownPasswordTypedIntoIsNeverSaid() async throws {
+        let web = try await load("""
+            <!doctype html><meta charset=utf-8><title>sign in</title>
+            <form><input id=pw type=password name=login_password placeholder="Password">
+            <button type=button>Sign in</button></form>
+            """)
+        try await page(web, """
+            var pw = document.getElementById('pw');
+            pw.focus();
+            pw.type = 'text';
+            pw.value = 'hunter22';
+            pw.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'hunter22', inputType: 'insertText' }));
+            pw.blur();
+            pw.focus();
+            """)
+        let heard = try await focuses()
+        XCTAssertEqual(said(heard), [], "\(heard)")
+        XCTAssertEqual(heard.last?["typed"] as? String, "")
+    }
+
+    /// One box for the name step, then the password step, without the caret
+    /// leaving it: what goes in once it is a password box is never said,
+    /// as the caret moves or anything is typed.
+    func testABoxSwitchedToAPasswordAfterFocusIsNeverSaid() async throws {
+        let web = try await load("""
+            <!doctype html><meta charset=utf-8><title>sign in</title>
+            <form><input id=box type=text autocomplete=username placeholder="Email">
+            <button type=button>Next</button></form>
+            <script>
+              function typeInto(id, text) {
+                var el = document.getElementById(id);
+                el.value = text;
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+              }
+            </script>
+            """)
+        try await page(web, "var b = document.getElementById('box'); b.value = 'ana'; b.focus();")
+        let before = try await focuses()
+        XCTAssertTrue(said(before).contains("ana"), "the name step's name: \(before)")
+        try await page(web, """
+            document.getElementById('box').type = 'password';
+            typeInto('box', 'hunter22');
+            window.dispatchEvent(new Event('scroll'));
+            document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+            """)
+        let heard = try await focuses()
+        XCTAssertFalse(said(heard).contains { $0.contains("hunter") }, "\(heard)")
+        XCTAssertEqual(heard.last?["typed"] as? String, "")
+    }
+
+    /// A text box that draws dots over what is typed, its type and
+    /// autocomplete saying nothing of a password.
+    func testADottedBoxIsNeverSaid() async throws {
+        let web = try await load("""
+            <!doctype html><meta charset=utf-8><title>sign in</title>
+            <form><input id=d type=text name=login placeholder="Login" style="-webkit-text-security: disc">
+            <button type=button>Sign in</button></form>
+            """)
+        try await page(web, "var d = document.getElementById('d'); d.value = 'hunter22'; d.focus();")
+        let heard = try await focuses()
+        XCTAssertEqual(said(heard), [], "\(heard)")
+    }
+
+    /// A password step that shows the password from the start: a text box,
+    /// never a password one, never dotted, its name a login's. What it says
+    /// of itself (Password) keeps it back.
+    func testAPasswordBoxShownFromTheStartIsNeverSaid() async throws {
+        let web = try await load("""
+            <!doctype html><meta charset=utf-8><title>sign in</title>
+            <form><input id=pw type=text name=login_password placeholder="Password">
+            <button type=button>Sign in</button></form>
+            """)
+        try await page(web, "var pw = document.getElementById('pw'); pw.value = 'hunter22'; pw.focus();")
+        let heard = try await focuses()
+        XCTAssertEqual(said(heard), [], "\(heard)")
+    }
+
+    /// The same, in the other languages a password box calls itself: never
+    /// said. And the same box asking for a name instead still says it, so
+    /// the page is taken for a sign-in and the words are what keep it back.
+    func testAPasswordBoxShownFromTheStartIsNeverSaidInAnyLanguage() async throws {
+        for label in ["Kullanıcı adı", "Şifre", "Mật khẩu", "كلمة المرور", "Passord", "Kennwort", "Parola", "Kata sandi"] {
+            let web = try await load("""
+                <!doctype html><meta charset=utf-8><title>sign in</title>
+                <form><input id=pw type=text name=login_2 placeholder="\(label)">
+                <button type=button>Sign in</button></form>
+                """)
+            try await page(web, "var pw = document.getElementById('pw'); pw.value = 'ana'; pw.focus();")
+            let heard = try await focuses()
+            if label == "Kullanıcı adı" {
+                XCTAssertEqual(heard.last { $0["rect"] is [String: Any] }?["typed"] as? String, "ana", "\(label): \(heard)")
+            } else {
+                XCTAssertEqual(said(heard), [], "\(label): \(heard)")
+            }
+        }
+    }
+
+    /// A site that marks every box new-password to keep password managers
+    /// away (blanket, Tests/FieldFixtures/blanket-new-password-name.html):
+    /// its name box still says its name.
+    func testANameBoxABlanketMarksNewPasswordStillSaysItsName() async throws {
+        let web = try await load("""
+            <!doctype html><meta charset=utf-8><title>sign in</title>
+            <form><input id=crew type=text placeholder="Crew ID" autocomplete=new-password>
+            <input id=pw type=password placeholder="Password" autocomplete=new-password>
+            <button type=button>Log in</button></form>
+            """)
+        try await page(web, "var c = document.getElementById('crew'); c.value = 'ana'; c.focus();")
+        let heard = try await focuses()
+        XCTAssertEqual(heard.last { $0["rect"] is [String: Any] }?["typed"] as? String, "ana", "\(heard)")
+    }
+
     // MARK: - the page
 
     private static func js(_ text: String) -> String {
@@ -257,6 +404,149 @@ final class PasswordOfferShapesTests: XCTestCase {
         }
         XCTFail("no sign-in offered: \(listening?.heard ?? [])")
         return nil
+    }
+
+    func testGenerationDeclinesAmbiguousOrIncompatibleForms() async throws {
+        let web = try await load("<!doctype html><form><input autocomplete=username></form>")
+        let result = try await search(web, """
+            const form = document.querySelector('form');
+            const first = '<input type=password autocomplete=new-password>';
+            const confirm = '<input type=password autocomplete=new-password>';
+            for (const html of [
+              '<input type=password autocomplete=current-password>',
+              '<input type=password autocomplete=new-password maxlength=12>',
+              '<input type=password autocomplete=new-password minlength=32>',
+              '<input type=password autocomplete=new-password value=mine>',
+              first + '<input type=password autocomplete=current-password>',
+              first + '<input type=password autocomplete=new-password hidden>',
+              first + '<input type=password value=mine>',
+              first + confirm + confirm
+            ]) {
+              form.innerHTML = '<input autocomplete=username>' + html;
+              form.elements[1].focus();
+            }
+            return true;
+            """)
+        XCTAssertEqual(result as? Bool, true)
+        try await Task.sleep(for: .milliseconds(50))
+        let messages = try XCTUnwrap(listening?.heard.filter { $0["kind"] as? String == "focus" })
+        XCTAssertFalse(messages.isEmpty)
+        XCTAssertTrue(messages.allSatisfy { $0["generate"] as? String == nil })
+    }
+
+    func testGenerationKeepsTheNewPasswordWhenTheCurrentOneIsCorrectedLast() async throws {
+        let web = try await load("""
+            <form onsubmit="event.preventDefault()">
+              <input type=hidden autocomplete=username value="ada@example.test">
+              <input id=old type=password autocomplete=current-password>
+              <input id=fresh type=password autocomplete=new-password>
+            </form>
+            """)
+        try await page(web, "document.getElementById('fresh').focus()")
+        try await Task.sleep(for: .milliseconds(50))
+        let token = try XCTUnwrap(listening?.heard.compactMap { $0["generate"] as? String }.last)
+        let filled = try await search(web, "return window.__officeForms.generate(token, 'synthetic-new')", ["token": token])
+        XCTAssertEqual(filled as? Bool, true)
+        try await page(web, """
+            const old = document.getElementById('old');
+            old.value = 'corrected-old';
+            old.dispatchEvent(new Event('input', { bubbles: true }));
+            old.form.requestSubmit();
+            """)
+        try await Task.sleep(for: .milliseconds(50))
+        let offer = try XCTUnwrap(listening?.heard.last { $0["kind"] as? String == "submit" })
+        XCTAssertEqual(offer["user"] as? String, "ada@example.test")
+        XCTAssertEqual(offer["password"] as? String, "synthetic-new")
+    }
+
+    func testNamelessGenerationRequiresAnAccountAndSkipsMismatchedValues() async throws {
+        let web = try await load("""
+            <form onsubmit="event.preventDefault()">
+              <input type=password autocomplete=current-password>
+              <input id=fresh type=password autocomplete=new-password>
+              <input id=again type=password autocomplete=new-password>
+            </form>
+            """)
+        try await page(web, """
+            const fresh = document.getElementById('fresh');
+            fresh.focus();
+            fresh.value = 'first';
+            fresh.dispatchEvent(new Event('input', { bubbles: true }));
+            const again = document.getElementById('again');
+            again.value = 'different';
+            again.dispatchEvent(new Event('input', { bubbles: true }));
+            again.form.requestSubmit();
+            """)
+        try await Task.sleep(for: .milliseconds(50))
+        let messages = try XCTUnwrap(listening?.heard)
+        XCTAssertTrue(messages.contains { $0["kind"] as? String == "focus" })
+        XCTAssertTrue(messages.contains { $0["needsAccount"] as? Bool == true })
+        XCTAssertFalse(messages.contains { $0["kind"] as? String == "submit" })
+    }
+
+    func testChangeDoesNotOfferAHiddenNewPasswordOverTheVisibleCurrentOne() async throws {
+        let web = try await load("""
+            <form onsubmit="event.preventDefault()">
+              <input autocomplete=username value="ada@example.test">
+              <input id=old type=password autocomplete=current-password>
+              <input id=fresh type=password autocomplete=new-password hidden>
+            </form>
+            """)
+        try await page(web, """
+            for (const id of ['old', 'fresh']) {
+              const field = document.getElementById(id);
+              field.value = id;
+              field.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            document.querySelector('form').requestSubmit();
+            """)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(try XCTUnwrap(listening).heard.contains { $0["kind"] as? String == "submit" })
+    }
+
+    func testNamelessChangeForgetsThePickAfterAnEditResetOrFieldReplacement() async throws {
+        for change in ["old.dispatchEvent(new Event('input', { bubbles: true }))", "old.form.reset()",
+                       "old.replaceWith(old.cloneNode())", "fresh.replaceWith(fresh.cloneNode())"] {
+            let web = try await load("""
+                <form onsubmit="event.preventDefault()">
+                  <input id=old type=password autocomplete=current-password>
+                  <input id=fresh type=password autocomplete=new-password>
+                </form>
+                """)
+            try await page(web, "document.getElementById('old').focus()")
+            let filled = try await search(web, "return window.__officeForms.fill('ada', 'previous', true)")
+            XCTAssertEqual(filled as? Bool, true)
+            try await page(web, """
+                const old = document.getElementById('old'), fresh = document.getElementById('fresh');
+                \(change);
+                const current = document.getElementById('fresh');
+                current.value = 'replacement';
+                current.dispatchEvent(new Event('input', { bubbles: true }));
+                current.form.requestSubmit();
+                """)
+            let sent = try await submitted()
+            XCTAssertEqual(sent?["user"] as? String, "")
+            XCTAssertEqual(sent?["updateOnly"] as? Bool, true)
+        }
+    }
+
+    func testGenerationRechecksTheOriginalControlsAndSitePattern() async throws {
+        for change in ["p.replaceWith(p.cloneNode())", "c.value = 'mine'", "p.pattern = '[0-9]+'",
+                       "p.addEventListener('input', () => c.type = 'text')"] {
+            let web = try await load("""
+                <form><input autocomplete=username>
+                <input id=p autocomplete=new-password type=password>
+                <input id=c autocomplete=new-password type=password></form>
+                """)
+            try await page(web, "document.getElementById('p').focus()")
+            try await Task.sleep(for: .milliseconds(50))
+            let token = try XCTUnwrap(listening?.heard.compactMap { $0["generate"] as? String }.last)
+            try await page(web, "let p = document.getElementById('p'), c = document.getElementById('c'); " + change)
+            let filled = try await search(web, "return window.__officeForms.generate(token, 'synthetic-value')", ["token": token])
+            XCTAssertEqual(filled as? Bool, false)
+            let exposed = try await page(web, "return document.getElementById('c').value === 'synthetic-value'")
+            XCTAssertEqual(exposed as? Bool, false)
+        }
     }
 
     private func load(_ html: String) async throws -> WKWebView {
