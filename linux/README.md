@@ -136,7 +136,9 @@ Userscripts can be imported as local `.js` files and injected at document start 
 
 ### Downloads
 
-The downloads manager persists download metadata (source URL, destination, and completion/failure state) across restarts. It does not preserve live progress; unfinished items are marked interrupted on the next launch. Downloaded files remain in the selected download directory.
+Open **Downloads** with **Ctrl+Shift+J**. Filter by name, site, path or status. Open a finished file or show it in the file manager. A failed web transfer can be retried in its original space. Retrying starts a new download. Removing one entry or clearing finished matches keeps files and active transfers intact.
+
+Normal downloads keep their source, destination, time, size and completion state in the local profile. An unfinished entry is marked interrupted on restart. A private tab shows only its own downloads and stores no download history in the profile. Files that you save from a private tab remain on disk.
 
 ### Keyboard shortcuts
 

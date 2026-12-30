@@ -111,14 +111,14 @@ static DownloadItem *wait_for_download(Browser *browser, WebKitDownload *downloa
     gint64 end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
     while (g_get_monotonic_time() < end) {
         g_main_context_iteration(NULL, FALSE);
-        for (guint i = 0; i < browser->downloads->len; i++) {
-            DownloadItem *item = g_ptr_array_index(browser->downloads, i);
-            if (item->download == download && (item->finished || item->failed)) return item;
-        }
+        DownloadItem *item = downloads_lookup(&browser->downloads, download);
+        if (item && !item->download && (item->finished || item->failed)) return item;
         g_usleep(1000);
     }
     g_error("Download did not finish");
 }
+
+static void widget_picture(GtkWidget *window, const char *name);
 
 static void test_space_download(Browser *browser, Space *work) {
     g_autofree char *dir = g_build_filename(browser->data_dir, "test downloads", NULL);
@@ -136,7 +136,7 @@ static void test_space_download(Browser *browser, Space *work) {
     g_autofree char *copy = NULL;
     g_assert_true(g_file_get_contents(item->path, &copy, NULL, NULL));
     g_assert_cmpstr(copy, ==, "local fixture");
-    g_autofree char *safe = download_unique_path(browser, dir, "../..");
+    g_autofree char *safe = download_unique_path(&browser->downloads, dir, "../..");
     g_autofree char *safe_expected = g_build_filename(dir, "download", NULL);
     g_assert_cmpstr(safe, ==, safe_expected);
     g_autoptr(WebKitDownload) cancelled = webkit_web_view_download_uri(current_view(browser), uri);
@@ -144,6 +144,26 @@ static void test_space_download(Browser *browser, Space *work) {
     item = wait_for_download(browser, cancelled);
     g_assert_true(item->failed);
     g_assert_false(item->finished);
+    Downloads *downloads = &browser->downloads;
+    show_downloads(NULL, browser);
+    g_assert_nonnull(downloads->window);
+    g_assert_cmpuint(downloads->items->len, ==, 2);
+    widget_picture(downloads->window, "downloads.png");
+    gtk_editable_set_text(GTK_EDITABLE(downloads->search), "not present");
+    g_assert_true(gtk_widget_get_visible(downloads->empty));
+    gtk_editable_set_text(GTK_EDITABLE(downloads->search), "completed SAMPLE");
+    g_assert_false(gtk_widget_get_visible(downloads->empty));
+    g_signal_emit_by_name(downloads->clear, "clicked");
+    g_assert_cmpuint(downloads->items->len, ==, 1);
+    g_assert_true(g_file_test(expected, G_FILE_TEST_IS_REGULAR));
+    g_assert_true(gtk_widget_get_visible(downloads->empty));
+    gtk_window_close(GTK_WINDOW(downloads->window));
+    g_assert_null(downloads->window);
+    show_downloads(NULL, browser);
+    g_assert_false(gtk_widget_get_visible(downloads->empty));
+    g_signal_emit_by_name(downloads->clear, "clicked");
+    g_assert_cmpuint(downloads->items->len, ==, 0);
+    downloads_close(downloads);
 }
 
 static void received_script(GObject *object, GAsyncResult *result, gpointer data) {
@@ -367,6 +387,71 @@ static void test_sleep(Browser *browser, const char *base) {
     wait_for_load(current_view(browser), "Local file");
 }
 
+static GtkWidget *find_tooltip(GtkWidget *root, const char *tooltip) {
+    if (g_strcmp0(gtk_widget_get_tooltip_text(root), tooltip) == 0) return root;
+    for (GtkWidget *child = gtk_widget_get_first_child(root); child;
+         child = gtk_widget_get_next_sibling(child)) {
+        GtkWidget *found = find_tooltip(child, tooltip);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static void test_download_context(Browser *browser, const char *base) {
+    Downloads *downloads = &browser->downloads;
+    g_autofree char *uri = g_strconcat(base, "first", NULL);
+    g_autoptr(WebKitDownload) transfer = webkit_web_view_download_uri(current_view(browser), uri);
+    webkit_download_cancel(transfer);
+    DownloadItem *cancelled = wait_for_download(browser, transfer);
+    g_assert_true(cancelled->failed);
+    show_downloads(NULL, browser);
+    GtkWidget *retry = find_tooltip(downloads->list, "Retry download");
+    g_assert_nonnull(retry);
+    g_assert_true(gtk_widget_get_visible(retry));
+    g_signal_emit_by_name(retry, "clicked");
+    gint64 end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < end) {
+        g_main_context_iteration(NULL, FALSE);
+        DownloadItem *latest = g_ptr_array_index(downloads->items, 0);
+        if (latest != cancelled && !latest->download) break;
+        g_usleep(1000);
+    }
+    DownloadItem *latest = g_ptr_array_index(downloads->items, 0);
+    g_assert_true(latest != cancelled);
+    g_assert_true(latest->finished);
+    g_assert_cmpuint(latest->bytes, >, 0);
+    g_assert_nonnull(latest->group);
+    g_assert_true(g_key_file_has_group(browser->state, latest->group));
+    g_assert_cmpstr(latest->space, ==, browser->spaces->active->id);
+    g_autofree char *kept = g_strdup(latest->path);
+
+    new_private_tab(NULL, browser);
+    g_assert_null(downloads->window);
+    show_downloads(NULL, browser);
+    g_assert_true(gtk_widget_get_visible(downloads->empty));
+    g_autofree char *secret = g_strconcat(base, "second?private-download-marker", NULL);
+    g_autoptr(WebKitDownload) private = webkit_web_view_download_uri(current_view(browser), secret);
+    DownloadItem *private_item = wait_for_download(browser, private);
+    g_assert_true(private_item->finished);
+    g_assert_cmpint(private_item->private_tab, ==, current_tab(browser)->id);
+    g_assert_null(private_item->group);
+    g_assert_false(gtk_widget_get_visible(downloads->empty));
+    g_assert_null(latest->row);
+    g_autofree char *snapshot = g_key_file_to_data(browser->state, NULL, NULL);
+    g_assert_null(strstr(snapshot, "private-download-marker"));
+    close_tab(NULL, current_tab(browser)->page);
+    g_assert_null(downloads->window);
+    g_assert_cmpuint(downloads->items->len, ==, 2);
+    show_downloads(NULL, browser);
+    GtkWidget *remove = find_tooltip(downloads->list, "Remove from history");
+    g_assert_nonnull(remove);
+    g_signal_emit_by_name(remove, "clicked");
+    g_assert_cmpuint(downloads->items->len, ==, 1);
+    g_assert_true(g_file_test(kept, G_FILE_TEST_IS_REGULAR));
+    downloads_clear_finished(downloads);
+    downloads_close(downloads);
+}
+
 static void test_spaces(Browser *browser) {
     g_assert_false(gtk_widget_get_visible(browser->space_panel.button));
     BrowserTab *home = current_tab(browser);
@@ -391,6 +476,7 @@ static void test_spaces(Browser *browser) {
     test_space_download(browser, work);
     g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
     g_autofree char *base = start_fixture_server(server);
+    test_download_context(browser, base);
     test_sleep(browser, base);
     BrowserTab *second = current_tab(browser);
     g_assert_true(second != first);

@@ -57,6 +57,7 @@ browser_sources = files(
   'src/engine_suggest.c',
   'src/shortcuts.c',
   'src/preferences.c',
+  'src/downloads.c',
   'src/site_card.c',
   'src/home_page.c',
   'src/home_settings.c',
@@ -269,3 +270,13 @@ shortcuts_tests = executable(
   dependencies: [gtk],
 )
 test('Keyboard shortcut assignment and conflicts', shortcuts_tests)
+
+downloads_tests = executable(
+  'downloads-tests',
+  'tests/downloads_tests.c',
+  'src/downloads.c',
+  'src/address.c',
+  include_directories: include_directories('src'),
+  dependencies: [gtk, webkit],
+)
+test('Download history, private scope and destinations', downloads_tests)
