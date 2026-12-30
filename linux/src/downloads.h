@@ -33,6 +33,7 @@ struct DownloadItem {
 void downloads_init(Downloads *downloads, GKeyFile *state, void (*changed)(gpointer, const char *),
                     gboolean (*retry)(gpointer, DownloadItem *), gpointer data);
 void downloads_scope(Downloads *downloads, int private_tab, const char *space);
+gboolean downloads_forget_space(Downloads *downloads, const char *space);
 void downloads_forget_private(Downloads *downloads, int tab_id);
 void downloads_open(Downloads *downloads, GtkWindow *parent);
 void downloads_close(Downloads *downloads);

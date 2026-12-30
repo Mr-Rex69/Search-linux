@@ -105,15 +105,51 @@ static void read_space(Spaces *spaces, GKeyFile *state, const char *id) {
     g_ptr_array_add(spaces->items, space);
 }
 
+Space *spaces_home(const Spaces *spaces) {
+    for (guint i = 0; i < spaces->items->len; i++) {
+        Space *space = g_ptr_array_index(spaces->items, i);
+        if (space->home) return space;
+    }
+    return NULL;
+}
+
+Space *spaces_after_removal(const Spaces *spaces, const Space *victim) {
+    if (!victim || spaces->items->len < 2 || !g_ptr_array_find(spaces->items, victim, NULL)) return NULL;
+    if (!victim->home) return spaces_home(spaces);
+    return g_ptr_array_index(spaces->items, g_ptr_array_index(spaces->items, 0) == victim ? 1 : 0);
+}
+
+gboolean spaces_remove(Spaces *spaces, Space *space, GKeyFile *state) {
+    Space *fallback = spaces_after_removal(spaces, space);
+    if (!fallback) return FALSE;
+    if (spaces->active == space) spaces->active = fallback;
+    if (space->home) fallback->home = TRUE;
+    space_routes_forget(state, space->id);
+    g_autofree char *group = g_strconcat("space-", space->id, NULL);
+    g_key_file_remove_group(state, group, NULL);
+    if (!space->shared) g_key_file_set_boolean(state, "space-cleanup", space->id, TRUE);
+    g_ptr_array_remove(spaces->items, space);
+    spaces_write(spaces, state);
+    return TRUE;
+}
+
 Spaces *spaces_read(GKeyFile *state) {
     Spaces *spaces = g_new0(Spaces, 1);
     spaces->items = g_ptr_array_new_with_free_func(space_free);
     g_auto(GStrv) ids = g_key_file_get_string_list(state, "spaces", "order", NULL, NULL);
     for (guint i = 0; ids && ids[i]; i++) read_space(spaces, state, ids[i]);
-    if (!spaces_find(spaces, PERSONAL_SPACE_ID)) read_space(spaces, state, PERSONAL_SPACE_ID);
+    /* Profiles made before a home was recorded use Personal. A promoted
+     * space retains its own storage regardless of its position in the list. */
+    g_autofree char *home_id = g_key_file_get_string(state, "spaces", "home", NULL);
+    Space *home = spaces_find(spaces, home_id);
+    if (!home) {
+        read_space(spaces, state, PERSONAL_SPACE_ID);
+        home = spaces_find(spaces, PERSONAL_SPACE_ID);
+    }
+    home->home = TRUE;
     g_autofree char *active = g_key_file_get_string(state, "spaces", "active", NULL);
     spaces->active = spaces_find(spaces, active);
-    if (!spaces->active) spaces->active = spaces_find(spaces, PERSONAL_SPACE_ID);
+    if (!spaces->active) spaces->active = home;
     return spaces;
 }
 
@@ -131,6 +167,7 @@ void spaces_write(const Spaces *spaces, GKeyFile *state) {
     }
     g_key_file_set_string_list(state, "spaces", "order", order, spaces->items->len);
     g_key_file_set_string(state, "spaces", "active", spaces->active->id);
+    g_key_file_set_string(state, "spaces", "home", spaces_home(spaces)->id);
 }
 
 static char *route_host(const char *address) {

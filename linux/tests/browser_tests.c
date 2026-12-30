@@ -893,14 +893,18 @@ static void test_windows(Browser *browser) {
     g_assert_null(strstr(single, "Secret window"));
 }
 
-static GtkWidget *fixture_dialog(Browser *browser, const char *title) {
+static GtkWidget *child_dialog(GtkWidget *parent, const char *title) {
     GListModel *windows = gtk_window_get_toplevels();
     for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
         g_autoptr(GtkWindow) window = g_list_model_get_item(windows, i);
-        if (gtk_window_get_transient_for(window) == GTK_WINDOW(browser->window) &&
+        if (gtk_window_get_transient_for(window) == GTK_WINDOW(parent) &&
             !g_strcmp0(gtk_window_get_title(window), title)) return GTK_WIDGET(window);
     }
     g_error("Missing dialog %s", title);
+}
+
+static GtkWidget *fixture_dialog(Browser *browser, const char *title) {
+    return child_dialog(browser->window, title);
 }
 
 static void test_space_moves(Browser *profile) {
@@ -1007,6 +1011,88 @@ static void test_space_moves(Browser *profile) {
     soup_server_disconnect(server);
 }
 
+static void checked_store(GObject *object, GAsyncResult *result, gpointer data) {
+    g_autoptr(GError) error = NULL;
+    GList *entries = webkit_website_data_manager_fetch_finish(
+        WEBKIT_WEBSITE_DATA_MANAGER(object), result, &error);
+    g_assert_no_error(error);
+    *(int *)data = g_list_length(entries);
+    g_list_free_full(entries, (GDestroyNotify)webkit_website_data_unref);
+}
+
+static int stored_sites(WebKitWebsiteDataManager *manager) {
+    int count = -1;
+    webkit_website_data_manager_fetch(manager, WEBKIT_WEBSITE_DATA_LOCAL_STORAGE,
+                                      NULL, checked_store, &count);
+    while (count == -1) g_main_context_iteration(NULL, TRUE);
+    return count;
+}
+
+static void test_remove_space(Browser *browser) {
+    g_test_message("Delete a space across windows without clearing shared sign-ins or saved files");
+    BrowserTab *before = current_tab(browser);
+    Space *home = spaces_home(browser->spaces);
+    Space *temporary = spaces_add(browser->spaces, "Temporary", FALSE, NULL);
+    g_autofree char *id = g_strdup(temporary->id);
+    while (spaces_move(browser->spaces, temporary, -1)) {}
+    switch_space(browser, temporary);
+    Browser *other = another_window(browser, -1);
+    omnibox_hide(&other->omnibox);
+    g_assert_true(other->spaces->active == temporary);
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autofree char *base = start_fixture_server(server);
+    g_autofree char *first = g_strconcat(base, "first", NULL);
+    WebKitWebView *view = current_view(other);
+    webkit_web_view_load_uri(view, first);
+    wait_for_load(view, "Sleep back");
+    g_autoptr(JSCValue) fixture = run_script(view, "localStorage.setItem('test','yes'); true");
+    g_assert_true(jsc_value_to_boolean(fixture));
+    g_autoptr(WebKitNetworkSession) session = g_object_ref(webkit_web_view_get_network_session(view));
+    WebKitWebsiteDataManager *manager = webkit_network_session_get_website_data_manager(session);
+    g_assert_cmpint(stored_sites(manager), >, 0);
+    set_tab_pinned(current_tab(other), TRUE);
+    add_tab(other, first);
+    wait_for_load(current_view(other), "Sleep back");
+    close_tab(NULL, current_tab(other)->page);
+    g_assert_cmpint(g_queue_get_length(&other->closed_tabs), ==, 1);
+    g_assert_true(open_link(view, first, LINK_PREVIEW));
+    wait_for_load(front_view(other), "Sleep back");
+    g_assert_true(space_route_set(browser->state, "sample.test", temporary));
+    space_panel_manage(&browser->space_panel);
+    GtkWidget *editor = fixture_dialog(browser, "Spaces");
+    GtkWidget *edit = find_named(editor, "edit-space");
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(edit), "space-id"), ==, id);
+    g_signal_emit_by_name(edit, "clicked");
+    GtkWidget *remove = find_named(editor, "remove-space");
+    g_assert_true(gtk_widget_get_visible(remove));
+    g_signal_emit_by_name(remove, "clicked");
+    GtkWidget *confirmation = child_dialog(editor, "Remove space");
+    gtk_window_close(GTK_WINDOW(confirmation));
+    g_assert_true(spaces_find(browser->spaces, id) == temporary);
+    g_signal_emit_by_name(remove, "clicked");
+    confirmation = child_dialog(editor, "Remove space");
+    g_signal_emit_by_name(find_named(confirmation, "confirm-removal"), "clicked");
+    g_assert_null(spaces_find(browser->spaces, id));
+    g_assert_true(current_tab(browser) == before);
+    g_assert_true(browser->spaces->active == home);
+    g_assert_true(other->spaces->active == home);
+    g_assert_null(link_preview_view(&other->preview));
+    g_assert_true(g_queue_is_empty(&other->closed_tabs));
+    g_assert_cmpint(gtk_notebook_get_n_pages(GTK_NOTEBOOK(other->tabs)), ==, 1);
+    g_assert_false(g_key_file_has_key(browser->state, "space-routes", "sample.test", NULL));
+    while (!g_queue_is_empty(&browser->pending_cleanup)) g_main_context_iteration(NULL, TRUE);
+    g_assert_false(g_key_file_has_key(browser->state, "space-cleanup", id, NULL));
+    g_assert_false(g_hash_table_contains(browser->space_sessions, id));
+    g_assert_cmpint(stored_sites(manager), ==, 0);
+    save_now(browser);
+    g_autofree char *saved = g_key_file_to_data(browser->state, NULL, NULL);
+    g_assert_null(strstr(saved, id));
+    g_autofree char *file = g_build_filename(browser->data_dir, "test downloads", "sample (1).txt", NULL);
+    g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+    gtk_window_close(GTK_WINDOW(other->window));
+    soup_server_disconnect(server);
+}
+
 static void test_close_primary(Browser *browser) {
     Browser *other = another_window(browser, -1);
     gtk_window_close(GTK_WINDOW(browser->window));
@@ -1079,6 +1165,7 @@ static void browser_session(void) {
     test_preferences(&browser);
     test_windows(&browser);
     test_space_moves(&browser);
+    test_remove_space(&browser);
     guint closed_before_private = g_queue_get_length(&browser.closed_tabs);
     g_key_file_set_boolean(browser.state, "settings", "suggest-online", TRUE);
     new_private_tab(NULL, &browser);

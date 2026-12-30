@@ -17,8 +17,20 @@ typedef struct {
     GtkWidget *color;
     GtkWidget *submit;
     GtkWidget *error;
-    Space *editing;
+    GtkWidget *remove;
+    char *editing;
 } SpaceEditor;
+
+static void editor_free(gpointer data) {
+    SpaceEditor *editor = data;
+    g_free(editor->editing);
+    g_free(editor);
+}
+
+/* A different window can delete the space while this dialog is open. */
+static Space *button_space(SpacePanel *panel, GtkButton *button) {
+    return spaces_find(panel->spaces, g_object_get_data(G_OBJECT(button), "space-id"));
+}
 
 static GtkWidget *name_box(const Space *space, int max_width) {
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -46,7 +58,8 @@ static GtkWidget *list_scroll(GtkWidget *rows, int max_height) {
 }
 
 static void select_space(GtkButton *button, SpacePanel *panel) {
-    Space *space = g_object_get_data(G_OBJECT(button), "space");
+    Space *space = button_space(panel, button);
+    if (!space) return;
     GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(button));
     if (root == GTK_ROOT(panel->parent))
         gtk_menu_button_popdown(GTK_MENU_BUTTON(panel->button));
@@ -71,14 +84,16 @@ static GtkWidget *space_button(SpacePanel *panel, guint index) {
         gtk_box_append(GTK_BOX(box), hint);
     }
     gtk_widget_set_tooltip_text(button, space->name);
-    g_object_set_data(G_OBJECT(button), "space", space);
+    g_object_set_data_full(G_OBJECT(button), "space-id", g_strdup(space->id), g_free);
     g_signal_connect(button, "clicked", G_CALLBACK(select_space), panel);
     return button;
 }
 
 static void start_edit(GtkButton *button, SpaceEditor *editor) {
-    Space *space = button ? g_object_get_data(G_OBJECT(button), "space") : NULL;
-    editor->editing = space;
+    Space *space = button ? button_space(editor->panel, button) : NULL;
+    g_free(editor->editing);
+    editor->editing = space ? g_strdup(space->id) : NULL;
+    gtk_widget_set_visible(editor->remove, space && editor->panel->spaces->items->len > 1);
     gtk_editable_set_text(GTK_EDITABLE(editor->name), space ? space->name : "");
     gtk_editable_set_text(GTK_EDITABLE(editor->folder),
                           space && space->download_dir ? space->download_dir : "");
@@ -94,7 +109,11 @@ static void start_edit(GtkButton *button, SpaceEditor *editor) {
 static void save_space(GtkButton *button, SpaceEditor *editor) {
     (void)button;
     SpacePanel *panel = editor->panel;
-    Space *space = editor->editing;
+    Space *space = spaces_find(panel->spaces, editor->editing);
+    if (editor->editing && !space) {
+        gtk_label_set_text(GTK_LABEL(editor->error), "This space was removed in another window.");
+        return;
+    }
     const char *name = gtk_editable_get_text(GTK_EDITABLE(editor->name));
     const char *folder = gtk_editable_get_text(GTK_EDITABLE(editor->folder));
     g_autoptr(GError) error = NULL;
@@ -114,7 +133,8 @@ static void save_space(GtkButton *button, SpaceEditor *editor) {
 static void render_rows(SpaceEditor *editor);
 
 static void move_space(GtkButton *button, SpaceEditor *editor) {
-    Space *space = g_object_get_data(G_OBJECT(button), "space");
+    Space *space = button_space(editor->panel, button);
+    if (!space) return;
     int step = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "step"));
     SpacePanel *panel = editor->panel;
     if (spaces_move(panel->spaces, space, step)) {
@@ -141,16 +161,76 @@ static void render_rows(SpaceEditor *editor) {
             GtkWidget *button = gtk_button_new_from_icon_name(icons[j]);
             gtk_widget_set_tooltip_text(button, names[j]);
             gtk_widget_add_css_class(button, "flat");
-            g_object_set_data(G_OBJECT(button), "space", space);
+            g_object_set_data_full(G_OBJECT(button), "space-id", g_strdup(space->id), g_free);
             if (j < 2) {
                 gtk_widget_set_sensitive(button, j ? i + 1 < panel->spaces->items->len : i > 0);
                 g_object_set_data(G_OBJECT(button), "step", GINT_TO_POINTER(j ? 1 : -1));
                 g_signal_connect(button, "clicked", G_CALLBACK(move_space), editor);
-            } else g_signal_connect(button, "clicked", G_CALLBACK(start_edit), editor);
+            } else {
+                gtk_widget_set_name(button, "edit-space");
+                g_signal_connect(button, "clicked", G_CALLBACK(start_edit), editor);
+            }
             gtk_box_append(GTK_BOX(row), button);
         }
         gtk_box_append(GTK_BOX(editor->rows), row);
     }
+}
+
+static void confirm_removal(GtkButton *button, SpaceEditor *editor) {
+    GtkWindow *dialog = GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(button)));
+    SpacePanel *panel = editor->panel;
+    Space *space = spaces_find(panel->spaces, editor->editing);
+    g_autoptr(GError) error = NULL;
+    if (space && panel->remove(panel->data, space, &error)) {
+        gtk_window_destroy(dialog);
+        gtk_window_destroy(editor->window);
+        return;
+    }
+    gtk_window_destroy(dialog);
+    gtk_label_set_text(GTK_LABEL(editor->error), error ? error->message : "This space can no longer be removed.");
+}
+
+static void ask_removal(GtkButton *button, SpaceEditor *editor) {
+    (void)button;
+    SpacePanel *panel = editor->panel;
+    Space *space = spaces_find(panel->spaces, editor->editing);
+    Space *next = spaces_after_removal(panel->spaces, space);
+    if (!next) return;
+    GtkWindow *window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_title(window, "Remove space");
+    gtk_window_set_transient_for(window, editor->window);
+    gtk_window_set_destroy_with_parent(window, TRUE);
+    gtk_window_set_modal(window, TRUE);
+    gtk_window_set_default_size(window, 396, -1);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_window_set_child(window, box);
+    g_autofree char *message = g_strdup_printf(
+        "Remove “%s” from all windows? This closes its tabs and pins, including unsaved edits, "
+        "and removes its link rules and download history. Downloaded files stay on disk.\n\n"
+        "%s Windows showing this space will switch to “%s”.",
+        space->name, space->shared ? "Shared sign-ins will be kept." :
+        "This space’s separate website data and sign-ins will be cleared.", next->name);
+    GtkWidget *label = gtk_label_new(message);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    gtk_box_append(GTK_BOX(box), label);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(gtk_window_destroy), window);
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_window_set_default_widget(window, cancel);
+    GtkWidget *remove = gtk_button_new_with_label("Remove space");
+    gtk_widget_set_name(remove, "confirm-removal");
+    gtk_widget_add_css_class(remove, "destructive-action");
+    g_signal_connect(remove, "clicked", G_CALLBACK(confirm_removal), editor);
+    gtk_box_append(GTK_BOX(actions), remove);
+    gtk_box_append(GTK_BOX(box), actions);
+    gtk_window_present(window);
 }
 
 void space_panel_manage(SpacePanel *panel) {
@@ -159,7 +239,7 @@ void space_panel_manage(SpacePanel *panel) {
     editor->panel = panel;
     GtkWindow *window = GTK_WINDOW(gtk_window_new());
     editor->window = window;
-    g_object_set_data_full(G_OBJECT(window), "editor", editor, g_free);
+    g_object_set_data_full(G_OBJECT(window), "editor", editor, editor_free);
     gtk_window_set_title(window, "Spaces");
     gtk_window_set_transient_for(window, panel->parent);
     gtk_window_set_destroy_with_parent(window, TRUE);
@@ -193,9 +273,7 @@ void space_panel_manage(SpacePanel *panel) {
     editor->folder = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(editor->folder), "Downloads folder (optional full path)");
     gtk_box_append(GTK_BOX(box), editor->folder);
-    Space *first = spaces_find(panel->spaces, PERSONAL_SPACE_ID);
-    g_autofree char *label = g_strdup_printf("Share sign-ins with %s", first->name);
-    editor->share = gtk_check_button_new_with_label(label);
+    editor->share = gtk_check_button_new_with_label("Share profile sign-ins");
     gtk_box_append(GTK_BOX(box), editor->share);
     editor->error = gtk_label_new("");
     gtk_label_set_wrap(GTK_LABEL(editor->error), TRUE);
@@ -203,6 +281,11 @@ void space_panel_manage(SpacePanel *panel) {
     gtk_box_append(GTK_BOX(box), editor->error);
     GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    editor->remove = gtk_button_new_with_label("Remove space…");
+    gtk_widget_set_name(editor->remove, "remove-space");
+    gtk_widget_add_css_class(editor->remove, "destructive-action");
+    g_signal_connect(editor->remove, "clicked", G_CALLBACK(ask_removal), editor);
+    gtk_box_append(GTK_BOX(buttons), editor->remove);
     GtkWidget *reset = gtk_button_new_with_label("New space");
     g_signal_connect(reset, "clicked", G_CALLBACK(start_edit), editor);
     gtk_box_append(GTK_BOX(buttons), reset);
@@ -237,11 +320,12 @@ void space_panel_update(SpacePanel *panel) {
 }
 
 void space_panel_init(SpacePanel *panel, GtkWindow *parent, Spaces *spaces, GKeyFile *state,
-                      SpaceChanged change, gpointer data) {
+                      SpaceChanged change, SpaceRemove remove, gpointer data) {
     panel->parent = parent;
     panel->spaces = spaces;
     panel->state = state;
     panel->change = change;
+    panel->remove = remove;
     panel->data = data;
     panel->button = gtk_menu_button_new();
     gtk_menu_button_set_has_frame(GTK_MENU_BUTTON(panel->button), FALSE);

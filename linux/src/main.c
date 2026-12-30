@@ -89,6 +89,8 @@ struct Browser {
     Spaces *spaces;
     SpacePanel space_panel;
     GHashTable *space_sessions;
+    GQueue pending_cleanup;
+    GHashTable *attempted_cleanup;
     gboolean restoring;
     WebKitUserContentFilterStore *filter_store;
     WebKitUserContentFilter *content_filter;
@@ -277,6 +279,8 @@ static gboolean write_window(Browser *browser, guint index) {
     return TRUE;
 }
 
+static void queue_space_cleanup(Browser *profile);
+
 static gboolean flush_session(gpointer data) {
     Browser *profile = ((Browser *)data)->profile;
     profile->save_timeout = 0;
@@ -297,6 +301,7 @@ static gboolean flush_session(gpointer data) {
     g_autoptr(GError) error = NULL;
     if (!g_key_file_save_to_file(profile->state, profile->state_path, &error))
         g_warning("Could not save browser state: %s", error->message);
+    else queue_space_cleanup(profile);
     return G_SOURCE_REMOVE;
 }
 
@@ -4016,6 +4021,53 @@ static WebKitNetworkSession *network_for_space(Browser *browser, const Space *sp
     return session;
 }
 
+/* Clear only the WebKit store of a removed, isolated UUID. The marker
+ * survives a crash. A failed cleanup gets one retry on each later launch. */
+static void clear_next_store(Browser *profile);
+
+static void store_cleared(GObject *source, GAsyncResult *result, gpointer data) {
+    Browser *profile = data;
+    g_autofree char *id = g_queue_pop_head(&profile->pending_cleanup);
+    g_autoptr(GError) error = NULL;
+    Browser *active = active_browser(profile);
+    if (webkit_website_data_manager_clear_finish(WEBKIT_WEBSITE_DATA_MANAGER(source), result, &error)) {
+        g_key_file_remove_key(profile->state, "space-cleanup", id, NULL);
+        if (active) save_session(active);
+        else g_key_file_save_to_file(profile->state, profile->state_path, NULL);
+    } else if (active) {
+        gtk_label_set_text(GTK_LABEL(active->status), "Could not clear website data. Search will retry next launch.");
+    }
+    g_hash_table_remove(profile->space_sessions, id);
+    if (g_queue_is_empty(&profile->pending_cleanup)) g_application_release(G_APPLICATION(profile->app));
+    else clear_next_store(profile);
+}
+
+static void clear_next_store(Browser *profile) {
+    Space removed = {.id = g_queue_peek_head(&profile->pending_cleanup)};
+    WebKitNetworkSession *session = network_for_space(profile, &removed);
+    WebKitWebsiteDataManager *manager = webkit_network_session_get_website_data_manager(session);
+    WebKitFaviconDatabase *icons = webkit_website_data_manager_get_favicon_database(manager);
+    if (icons) webkit_favicon_database_clear(icons);
+    webkit_website_data_manager_clear(manager, WEBKIT_WEBSITE_DATA_ALL, 0, NULL, store_cleared, profile);
+}
+
+static void queue_space_cleanup(Browser *profile) {
+    g_auto(GStrv) ids = g_key_file_get_keys(profile->state, "space-cleanup", NULL, NULL);
+    gboolean idle = g_queue_is_empty(&profile->pending_cleanup);
+    for (int i = 0; ids && ids[i]; i++) {
+        const char *id = ids[i];
+        if (!g_uuid_string_is_valid(id) || spaces_find(profile->spaces, id) ||
+            !g_key_file_get_boolean(profile->state, "space-cleanup", id, NULL) ||
+            g_hash_table_contains(profile->attempted_cleanup, id)) continue;
+        g_hash_table_add(profile->attempted_cleanup, g_strdup(id));
+        g_queue_push_tail(&profile->pending_cleanup, g_strdup(id));
+    }
+    if (idle && !g_queue_is_empty(&profile->pending_cleanup)) {
+        g_application_hold(G_APPLICATION(profile->app));
+        clear_next_store(profile);
+    }
+}
+
 static void ensure_view(BrowserTab *tab) {
     if (tab && !tab->view) create_view(tab, NULL);
 }
@@ -4351,6 +4403,55 @@ static void present_space(Browser *browser, BrowserTab *preferred) {
     switch_tab(tabs, selected->page, tab_position(selected), browser);
 }
 
+static void remove_space_tabs(Browser *browser, Space *space, Space *fallback) {
+    if (browser->spaces->active == space) {
+        browser->spaces->active = fallback;
+        if (!browser->closing) present_space(browser, NULL);
+    }
+    if (browser->closing) return;
+    browser->restoring = TRUE;
+    GtkNotebook *tabs = GTK_NOTEBOOK(browser->tabs);
+    for (int i = gtk_notebook_get_n_pages(tabs) - 1; i >= 0; i--) {
+        BrowserTab *tab = tab_at(browser, i);
+        if (!g_strcmp0(tab->state->space_id, space->id)) gtk_notebook_remove_page(tabs, i);
+    }
+    browser->restoring = FALSE;
+    for (GList *item = browser->closed_tabs.head; item; ) {
+        GList *next = item->next;
+        SessionTab *tab = item->data;
+        if (!g_strcmp0(tab->space_id, space->id)) {
+            g_queue_delete_link(&browser->closed_tabs, item);
+            session_tab_free(tab);
+        }
+        item = next;
+    }
+}
+
+static gboolean remove_space(gpointer data, Space *space, GError **error) {
+    Browser *browser = data;
+    Browser *profile = browser->profile;
+    Space *fallback = spaces_after_removal(browser->spaces, space);
+    if (!fallback || browser->closing) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Keep at least one space.");
+        return FALSE;
+    }
+    if (!downloads_forget_space(&profile->downloads, space->id)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                            "Wait for downloads in this space to finish or cancel them first.");
+        return FALSE;
+    }
+    for (guint i = 0; i < profile->windows->len; i++)
+        remove_space_tabs(g_ptr_array_index(profile->windows, i), space, fallback);
+    spaces_remove(browser->spaces, space, profile->state);
+    for (guint i = 0; i < profile->windows->len; i++) {
+        Browser *other = g_ptr_array_index(profile->windows, i);
+        if (!other->closing) space_panel_update(&other->space_panel);
+    }
+    g_clear_handle_id(&profile->save_timeout, g_source_remove);
+    flush_session(profile);
+    return TRUE;
+}
+
 static void switch_space(gpointer data, Space *space) {
     Browser *browser = data;
     GPtrArray *windows = browser->profile->windows;
@@ -4607,7 +4708,7 @@ static void restore_session(Browser *browser, guint index) {
     BrowserTab *preferred = NULL;
     for (guint i = 0; i < session->len; i++) {
         SessionTab *state = g_ptr_array_index(session, i);
-        if (!state->space_id) state->space_id = g_strdup(PERSONAL_SPACE_ID);
+        if (!state->space_id) state->space_id = g_strdup(spaces_home(browser->spaces)->id);
         if (!spaces_find(browser->spaces, state->space_id)) continue;
         BrowserTab *tab = open_tab(browser, state, FALSE);
         if (i == active) preferred = tab;
@@ -6626,7 +6727,7 @@ static void build_controls(Browser *browser) {
     gtk_button_set_child(GTK_BUTTON(browser->address), location);
     gtk_box_append(GTK_BOX(controls), browser->address);
     space_panel_init(&browser->space_panel, GTK_WINDOW(browser->window),
-                     browser->spaces, browser->state, switch_space, browser);
+                     browser->spaces, browser->state, switch_space, remove_space, browser);
     gtk_box_append(GTK_BOX(controls), browser->tabs);
     browser->top_add = action_button(browser, "tab-new-symbolic", "New tab", G_CALLBACK(new_tab));
     gtk_box_append(GTK_BOX(controls), browser->top_add);
@@ -6798,6 +6899,7 @@ static void activate(GtkApplication *app, gpointer user_data) {
     show_browser_window(profile, 0);
     for (guint i = 1; i < count; i++) another_window(profile, (int)i);
     if (count > 1) gtk_window_present(GTK_WINDOW(profile->window));
+    queue_space_cleanup(profile);
 }
 
 static char *profile_slug_from_environment(void) {
@@ -6905,6 +7007,7 @@ static void startup(GtkApplication *app, Browser *browser) {
     /* Complete the legacy bookmark migration before a tile creates Home. */
     g_strfreev(bookmark_folders_load(browser, NULL));
     browser->space_sessions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+    browser->attempted_cleanup = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     downloads_init(&browser->downloads, browser->state, downloads_changed, retry_download, browser);
     read_preferences(browser);
 
@@ -6971,6 +7074,8 @@ static void clear_browser(Browser *browser) {
     if (browser->content_filter) webkit_user_content_filter_unref(browser->content_filter);
     if (browser->network_session) g_object_unref(browser->network_session);
     g_clear_pointer(&browser->space_sessions, g_hash_table_unref);
+    g_clear_pointer(&browser->attempted_cleanup, g_hash_table_unref);
+    g_queue_clear_full(&browser->pending_cleanup, g_free);
     if (browser->http_session) g_object_unref(browser->http_session);
     if (browser->filter_store) g_object_unref(browser->filter_store);
     if (browser->filter_entries) g_ptr_array_unref(browser->filter_entries);

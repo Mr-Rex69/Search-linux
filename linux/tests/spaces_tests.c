@@ -36,6 +36,41 @@ static void invalid_ids(void) {
     g_assert_cmpstr(spaces->active->id, ==, PERSONAL_SPACE_ID);
 }
 
+static void removal(void) {
+    g_autoptr(GKeyFile) state = g_key_file_new();
+    g_autoptr(Spaces) spaces = spaces_read(state);
+    Space *personal = spaces_home(spaces);
+    g_assert_false(spaces_remove(spaces, personal, state));
+    Space *work = spaces_add(spaces, "Work", FALSE, NULL);
+    g_autofree char *id = g_strdup(work->id);
+    g_autofree char *key = g_strconcat("space-", id, NULL);
+    Space *school = spaces_add(spaces, "School", TRUE, NULL);
+    spaces_write(spaces, state);
+    g_assert_true(spaces_after_removal(spaces, personal) == work);
+    g_assert_true(spaces_remove(spaces, personal, state));
+    g_assert_false(g_key_file_has_group(state, "space-personal"));
+    g_assert_false(g_key_file_has_group(state, "space-cleanup"));
+    g_assert_true(spaces_home(spaces) == work);
+    g_assert_true(spaces->active == work);
+    g_assert_cmpuint(spaces->items->len, ==, 2);
+    g_assert_true(spaces_move(spaces, school, -1));
+    spaces_write(spaces, state);
+    g_autoptr(Spaces) restored = spaces_read(state);
+    g_assert_cmpuint(restored->items->len, ==, 2);
+    g_assert_null(spaces_find(restored, PERSONAL_SPACE_ID));
+    g_assert_cmpstr(spaces_home(restored)->id, ==, id);
+    g_assert_false(spaces_home(restored)->shared);
+    g_assert_true(space_route_set(state, "example.org", work));
+    g_key_file_set_string(state, "settings", "external-space", id);
+    g_assert_true(spaces_remove(spaces, work, state));
+    g_assert_false(g_key_file_has_group(state, key));
+    g_assert_true(g_key_file_get_boolean(state, "space-cleanup", id, NULL));
+    g_assert_false(g_key_file_has_key(state, "settings", "external-space", NULL));
+    g_assert_false(g_key_file_has_key(state, "space-routes", "example.org", NULL));
+    g_assert_true(spaces->active == school);
+    g_assert_false(spaces_remove(spaces, school, state));
+}
+
 static void route_names(void) {
     const char *input[][2] = {
         {"  https://www.Notion.so/page?x=1 ", "notion.so"},
@@ -86,6 +121,7 @@ int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/spaces/round-trip", space_round_trip);
     g_test_add_func("/spaces/invalid-ids", invalid_ids);
+    g_test_add_func("/spaces/removal", removal);
     g_test_add_func("/spaces/route-names", route_names);
     g_test_add_func("/spaces/route-target", routing);
     return g_test_run();

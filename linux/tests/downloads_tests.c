@@ -67,6 +67,32 @@ static void scope(void) {
     downloads_free(&downloads);
 }
 
+static void forget_space(void) {
+    int writes = 0;
+    Downloads downloads = {0};
+    g_autoptr(GKeyFile) state = g_key_file_new();
+    downloads_init(&downloads, state, changed, NULL, &writes);
+    for (int i = 0; i < 3; i++) {
+        DownloadItem *item = g_new0(DownloadItem, 1);
+        item->owner = &downloads;
+        item->space = g_strdup(i == 1 ? "keep" : "remove");
+        item->group = g_strdup_printf("download-%d", i);
+        g_key_file_set_string(state, item->group, "space", item->space);
+        item->finished = i != 0;
+        g_ptr_array_add(downloads.items, item);
+    }
+    g_assert_false(downloads_forget_space(&downloads, "remove"));
+    g_assert_cmpuint(downloads.items->len, ==, 3);
+    DownloadItem *first = g_ptr_array_index(downloads.items, 0);
+    first->failed = TRUE;
+    g_assert_true(downloads_forget_space(&downloads, "remove"));
+    g_assert_cmpuint(downloads.items->len, ==, 1);
+    g_assert_true(g_key_file_has_group(state, "download-1"));
+    g_assert_false(g_key_file_has_group(state, "download-0"));
+    g_assert_false(g_key_file_has_group(state, "download-2"));
+    downloads_free(&downloads);
+}
+
 static void paths(void) {
     int writes = 0;
     Downloads downloads = {0};
@@ -94,6 +120,7 @@ int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/downloads/history", restored);
     g_test_add_func("/downloads/scope", scope);
+    g_test_add_func("/downloads/forget-space", forget_space);
     g_test_add_func("/downloads/paths", paths);
     return g_test_run();
 }

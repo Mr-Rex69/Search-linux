@@ -279,6 +279,22 @@ void downloads_scope(Downloads *downloads, int private_tab, const char *space) {
     downloads->space = g_strdup(space);
 }
 
+/* Check the whole list before changing anything, including transfers that
+ * are hidden by a search or by the selected tab's privacy scope. */
+gboolean downloads_forget_space(Downloads *downloads, const char *space) {
+    if (!space || !*space) return FALSE;
+    for (guint i = 0; i < downloads->items->len; i++) {
+        DownloadItem *item = g_ptr_array_index(downloads->items, i);
+        if (!g_strcmp0(item->space, space) && (item->download || !done(item))) return FALSE;
+    }
+    for (guint i = downloads->items->len; i > 0; i--) {
+        DownloadItem *item = g_ptr_array_index(downloads->items, i - 1);
+        if (!g_strcmp0(item->space, space)) remove_item(item);
+    }
+    refresh(downloads);
+    return TRUE;
+}
+
 void downloads_forget_private(Downloads *downloads, int tab_id) {
     if (!tab_id) return;
     if (downloads->private_tab == tab_id) downloads_close(downloads);

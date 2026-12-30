@@ -9,6 +9,7 @@ typedef struct {
     char *name;
     char *download_dir;
     gboolean shared;
+    gboolean home;
     guint color;
 } Space;
 
@@ -22,6 +23,9 @@ void spaces_write(const Spaces *spaces, GKeyFile *state);
 void spaces_free(Spaces *spaces);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(Spaces, spaces_free)
 Space *spaces_find(const Spaces *spaces, const char *id);
+Space *spaces_home(const Spaces *spaces);
+Space *spaces_after_removal(const Spaces *spaces, const Space *victim);
+gboolean spaces_remove(Spaces *spaces, Space *space, GKeyFile *state);
 Space *spaces_add(Spaces *spaces, const char *name, gboolean shared, GError **error);
 gboolean spaces_edit(Spaces *spaces, Space *space, const char *name,
                      const char *download_dir, GError **error);
